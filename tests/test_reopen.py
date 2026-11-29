@@ -193,7 +193,9 @@ def test_reopen_keeps_windows_and_reuses_a_shell_in_the_folder(monkeypatch, tmp_
     a, b = front.tabs[2].current_session, front.tabs[3].current_session
     assert a.typed == [f"cd {one} && claude --resume {A}\n"]
     assert b.typed == [f"cd {one} && claude --resume {B}\n"]
-    assert restored.typed == [f"cd {two} && codex resume {C}\n"] and busy.typed == []
+    # The reused shell first drops any text typed but not run (Ctrl-C), so the command runs alone.
+    assert restored.typed == [reopen.CANCEL_LINE, f"cd {two} && codex resume {C}\n"] and busy.typed == []
+    assert a.typed[0] != reopen.CANCEL_LINE  # a new tab needs no Ctrl-C
     assert a.session_id in pins and b.session_id in hidden and hidden[b.session_id] == states.IDLE
     assert a.activated and not b.activated  # the first tab that is not hidden comes to the front
 

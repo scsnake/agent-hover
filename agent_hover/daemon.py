@@ -612,8 +612,14 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
                 fresh = True
             used.add(window.window_id)
             todo.append((session, e, match is not None))
-    if fresh:
-        await asyncio.sleep(0.8)  # let the new shells start, so they read the typed text at their prompt
+    if any(reused for _, _, reused in todo):
+        # A reused shell can hold text typed but not run: Ctrl-C drops it (zsh, bash, fish, also
+        # in vi mode) and gives a new prompt, so the resume command never joins that text.
+        for session, _, reused in todo:
+            if reused:
+                await session.async_send_text(reopen.CANCEL_LINE)
+    if todo and (fresh or any(reused for _, _, reused in todo)):
+        await asyncio.sleep(0.8)  # new shells start, reused ones print their new prompt
     first = None
     for session, e, reused in todo:
         await session.async_send_text(reopen.line(e))
@@ -936,6 +942,7 @@ async def run(conn, args):
                     saved.append(e)
             saved.sort(key=lambda e: (order.get(e["window"], len(order)), e["window"], e["index"]))
             saver.update(saved, now)
+            offer.expire(now)
             if offer.sessions:  # reopened by hand (search, Closed): a hook event in this run
                 offer.drop({(recs[s].get("agent"), recs[s].get("agent_session")) for s in listed
                             if recs[s].get("ts", 0) > started})

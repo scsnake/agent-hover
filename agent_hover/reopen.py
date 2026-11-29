@@ -25,6 +25,7 @@ HISTORY_MAX = 100
 CHECK_AFTER_S = 75.0  # after a start, wait this long before the offer: seeding, and a stale record ends (daemon.AGENT_GONE_S)
 OFFER_DAYS = 3.0  # an offer nobody answered goes away after this many days
 AGENTS = ("claude", "codex")  # agents with a resume command
+CANCEL_LINE = "\x03"  # Ctrl-C: a reused shell drops a line typed but not run
 SHELLS = {"zsh", "bash", "fish", "sh", "dash", "tcsh", "csh", "ksh", "nu", "login"}
 
 
