@@ -125,11 +125,20 @@ MODEL_OPTIONS = {"claude": {"--model"}, "codex": {"-m", "--model"}}
 MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,79}")
 
 
-def same_model(saved, used):
+# Claude Code model aliases -> the model families they can run (opusplan: Opus to plan, else Sonnet).
+CLAUDE_ALIASES = {"opus": {"opus"}, "sonnet": {"sonnet"}, "haiku": {"haiku"}, "fable": {"fable"},
+                  "opusplan": {"opus", "sonnet"}}
+
+
+def same_model(agent, saved, used):
     """True if the saved --model value already names the model the session used last: the same
-    ID, the same with a suffix such as [1m] (Claude's 1M context), or an alias in it (opus)."""
-    base = re.sub(r"\[[^\]]*\]$", "", saved)
-    return used == base or bool(re.fullmatch(r"[a-z]+", base) and f"-{base}-" in f"-{used}-")
+    ID, the same with a suffix such as [1m] (Claude's 1M context), or a Claude alias of its
+    family (opus for claude-opus-5-5). Codex model names must match exactly."""
+    base = re.sub(r"\[[^\]]*\]$", "", saved) if agent == "claude" else saved
+    if used == base:
+        return True
+    families = CLAUDE_ALIASES.get(base, set()) if agent == "claude" else set()
+    return any(f"-{family}-" in f"-{used}-" for family in families)
 
 
 def resume_args(agent, argv, model=None):
@@ -147,7 +156,7 @@ def resume_args(agent, argv, model=None):
             continue
         if use and name in MODEL_OPTIONS.get(agent, ()):
             saved = group[0].split("=", 1)[1] if "=" in group[0] else group[0][2:] if len(group) == 1 else group[-1]
-            if not same_model(saved, use):
+            if not same_model(agent, saved, use):
                 group = [name, use]
         out += group
     return out

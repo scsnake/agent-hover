@@ -108,6 +108,19 @@ def test_codex_resume_uses_the_last_model():
         name = "--model" if argv[1].startswith("--") else "-m"
         assert commands.resume_args("codex", argv, "gpt-b") == [name, "gpt-b", "-s", "read-only"]
     assert commands.resume_args("codex", ["codex", "-m", "gpt-b"], "gpt-b") == ["-m", "gpt-b"]
+    # No alias rule for Codex: a model whose name contains the saved one is another model.
+    assert commands.resume_args("codex", ["codex", "-m", "fugu"], "fugu-ultra") == ["-m", "fugu-ultra"]
+
+
+def test_claude_aliases_only_known_ones():
+    # A known alias of the same family stays; opusplan runs Opus and Sonnet.
+    assert commands.resume_args("claude", ["claude", "--model", "opusplan"], "claude-sonnet-5-5") == [
+        "--model", "opusplan"]
+    assert commands.resume_args("claude", ["claude", "--model", "opusplan"], "claude-fable-5-2") == [
+        "--model", "claude-fable-5-2"]
+    # Not a known alias: only an exact match keeps it.
+    assert commands.resume_args("claude", ["claude", "--model", "claude"], "claude-opus-5-5") == [
+        "--model", "claude-opus-5-5"]
 
 
 def test_last_model_from_transcripts(monkeypatch, tmp_path):
