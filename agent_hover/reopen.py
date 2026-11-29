@@ -103,6 +103,7 @@ def missing(prev, live, check=None):
     """The sessions of prev that no tab shows now (live: {(agent, agent session)}), that no
     process runs, and that have a transcript to resume. First of each session only."""
     saved = commands.load()
+    given_check = check is not None
     check = check or (lambda e: not running(e["agent"], e["agent_session"], saved)
                       and search.transcript(e["agent"], e["agent_session"]) is not None)
     out, seen = [], set()
@@ -116,7 +117,9 @@ def missing(prev, live, check=None):
             continue
         seen.add(key)
         if check(e):
-            out.append(e)
+            # The saved name may be the folder: a restored tab's shell renamed it before the save.
+            title = search.session_title(e["agent"], e["agent_session"]) if not given_check else ""
+            out.append({**e, "name": title or e.get("name", "")})
     return out
 
 

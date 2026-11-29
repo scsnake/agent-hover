@@ -111,7 +111,10 @@ async def seed_agents(app, known, checked):
                     rec, reseed = None, True
                     checked.pop(sid, None)
                 if rec is not None:
-                    if checked.get(sid) not in (None, pid):  # the job changed: did the agent quit?
+                    # Did the agent quit? Look when the job changed, and at the first look of this run:
+                    # after a logout or reboot, iTerm2 restores the tab with the same ID and a new shell,
+                    # and the old seeded record must not keep a gone agent in the list.
+                    if checked.get(sid) != pid:
                         if not detect_agent(await s.async_get_variable("processTitle"),
                                             await s.async_get_variable("commandLine")):
                             latest = states.read_state(sid) or {}

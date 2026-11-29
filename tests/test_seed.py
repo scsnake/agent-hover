@@ -105,3 +105,33 @@ def test_codex_app_server_session_end_ends_at_once_when_codex_quit(tmp_path, mon
     asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
     new = daemon.states.read_state("S")
     assert (new["state"], new["event"]) == ("ended", "agent_gone")  # no AGENT_GONE_S wait
+
+
+def test_seeded_record_ends_when_a_restored_tab_runs_a_shell(tmp_path, monkeypatch):
+    # After a logout, iTerm2 restores the tab with the same ID and a new shell. The daemon starts
+    # fresh (checked is empty): the old seeded record must end, not stay "idle" for ever.
+    import asyncio
+    import time
+
+    monkeypatch.setattr(daemon.states, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon, "claude_session", lambda pid: None)
+    rec = daemon.seed_record("S", "claude", "✳ x", "/w", time.time() - 3600)
+    daemon.states.write_state("S", {**rec, "agent_session": SID})
+    shell = Sess("S", 80, title="zsh", cmd="-zsh")
+    app = type("A", (), {"terminal_windows": [Win([shell])]})()
+    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), {}))
+    assert daemon.states.read_state("S")["state"] == "ended"
+
+
+def test_seeded_record_kept_while_its_agent_runs(tmp_path, monkeypatch):
+    import asyncio
+    import time
+
+    monkeypatch.setattr(daemon.states, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon, "claude_session", lambda pid: None)
+    rec = daemon.seed_record("S", "claude", "✳ x", "/w", time.time() - 3600)
+    daemon.states.write_state("S", rec)
+    app = type("A", (), {"terminal_windows": [Win([Sess("S", 90)])]})()
+    checked = {}
+    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    assert daemon.states.read_state("S")["state"] == "idle" and checked["S"] == 90
