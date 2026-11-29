@@ -59,3 +59,16 @@ def test_panel_rows_carry_the_sleep_since_their_last_event(tmp_path, monkeypatch
     daemon.write_panel(rows, apply=True, asleep=lambda t0, t1: max(0.0, min(t1, NOW - 60) - max(t0, NOW - 3000)))
     got = {r["session"]: r["asleep_s"] for r in json.loads((tmp_path / "panel.json").read_text())["rows"]}
     assert got == {"a": 2940, "b": 40}  # b: its last 100 s, of which 40 asleep
+
+
+def test_long_history_is_kept_and_counted(tmp_path):
+    # A row waiting for 10 days, the Mac asleep 20 h of each day: all of it counts.
+    s = sleeps.Sleeps(tmp_path / "sleeps.json")
+    day = 86400.0
+    for d in range(10):
+        s.add(NOW + d * day, NOW + d * day + 20 * 3600, now=NOW + 10 * day)
+    assert len(s.items) == 10
+    assert s.asleep(NOW, NOW + 10 * day) == 10 * 20 * 3600
+    assert s.asleep(NOW + 9 * day + 3600, NOW + 10 * day) == 19 * 3600  # starts inside the last sleep
+    loaded = sleeps.Sleeps(tmp_path / "sleeps.json")
+    assert loaded.items == s.items and loaded.asleep(NOW, NOW + 10 * day) == 10 * 20 * 3600
