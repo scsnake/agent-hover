@@ -21,7 +21,7 @@ from pathlib import Path
 
 import iterm2
 
-from agent_hover import agents, commands, marks, quota, remote, search, states, subagents
+from agent_hover import agents, commands, marks, quota, remote, reopen, search, states, subagents
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, detect_agent, process_table, seed_record, title_state,
@@ -196,12 +196,14 @@ def load_update():
     return data if isinstance(data, dict) else {}
 
 
-def write_panel(rows, apply, update=False):
-    """Snapshot for the hover panel: visible agent tabs by group, buried ones last."""
+def write_panel(rows, apply, update=False, reopen_offer=None):
+    """Snapshot for the hover panel: visible agent tabs by group, buried ones last. reopen_offer:
+    sessions open before a restart, for the panel's reopen line (reopen.Offer.panel)."""
     rows.sort(key=lambda r: (r["buried"], GROUP_ORDER.get(r["state"], 9), -r["since"]))
     states.HOME.mkdir(parents=True, exist_ok=True)
     tmp = PANEL_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"ts": time.time(), "apply": apply, "update": update, "rows": rows}))
+    tmp.write_text(json.dumps({"ts": time.time(), "apply": apply, "update": update, "rows": rows,
+                               "reopen": reopen_offer}))
     tmp.replace(PANEL_FILE)
 
 
@@ -420,7 +422,7 @@ def write_peek_lines(sid, lines):
 
 
 async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
-                          pins=None):
+                          pins=None, offer=None, recs=None):
     """Clicks from the hover panel: raise the tab (unbury if needed), select it and bring
     iTerm2 to the front. The click counts as a focus, not a pin: the normal rules apply
     from then on, so an idle tab is buried again after idle_park_s without focus.
@@ -432,6 +434,8 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
     Not in dry run: there nothing would raise it again.
     "resume" (a closed agent in the panel's search): see open_resume_tab.
     "close" (the stale line's close icon, after the panel's confirm dialog): see close_tab.
+    "reopen" / "reopen_discard" (the panel's reopen line): reopen or forget the sessions open
+    before a restart ("sessions": their agent session IDs; none: all). See reopen_tabs.
     A remote row (session "host:tmux-..."): "peek" reads its tmux pane, "raise" see raise_remote."""
     buried_now = {x.session_id for x in app.buried_sessions}
     hidden = {} if hidden is None else hidden
@@ -475,6 +479,17 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
             continue
         if req.get("action") == "resume":
             await open_resume_tab(app, req)
+            continue
+        if req.get("action") in ("reopen", "reopen_discard") and offer is not None:
+            ids = req.get("sessions")
+            entries = offer.pick(set(ids) if isinstance(ids, list) else None)
+            if req["action"] == "reopen":
+                handled = await reopen_tabs(app, entries, recs or {}, pins, hidden,
+                                            focus.session if focus is not None else None)
+            else:
+                handled = {(e["agent"], e["agent_session"]) for e in entries}
+                log("reopen_discard", n=len(handled))
+            offer.drop(handled)
             continue
         if req.get("action") == "close" and sid and not far:
             why = await close_tab(app, sid, req.get("last"), ours)
@@ -538,6 +553,83 @@ async def open_resume_tab(app, req):
     await session.async_activate(select_tab=True, order_window_front=True)
     await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
     log("resume_request", ok=True, agent=agent, agent_session=sid, new_session=session.session_id)
+
+
+async def plain_shells(app, recs, skip=None):
+    """Tabs with one pane that runs only a shell and no agent: [(window, session, folder)], in
+    window order. iTerm2 may restore its windows after a restart with such a shell in each tab."""
+    out = []
+    for w in windows(app):
+        for t in w.tabs:
+            if len(t.all_sessions) != 1 or t.current_session is None:
+                continue
+            s = t.current_session
+            r = recs.get(s.session_id)
+            if s.session_id == skip or (r and r.get("state") != states.ENDED):
+                continue
+            try:
+                job, path = await s.async_get_variable("jobName"), await s.async_get_variable("path")
+            except Exception:  # noqa: BLE001 - a closed session
+                continue
+            if (job or "").lstrip("-") in reopen.SHELLS and path:
+                out.append((w, s, path))
+    return out
+
+
+async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
+    """Reopen saved agent sessions after a restart (the panel's reopen line). The tabs of one old
+    window go to one window: the front window for the first, a new window for each other. A plain
+    shell tab in the session's folder is used first (not the focused tab). Each tab runs cd and the
+    resume command; a pin or hide comes back. Entries come from reopen.json, never from a request.
+    Returns the (agent, agent session) keys handled, also the ones skipped (folder gone)."""
+    shells = await plain_shells(app, recs, skip=focused)
+    used, todo, fresh, handled = set(), [], False, set()
+    for group in reopen.groups(entries):
+        window = None
+        for e in group:
+            key = (e.get("agent"), e.get("agent_session"))
+            handled.add(key)
+            cwd = str(e.get("cwd") or "")
+            if key[0] not in reopen.AGENTS or not states.UUID_RE.fullmatch(str(key[1])) or not Path(cwd).is_dir():
+                log("reopen_skip", agent=key[0], agent_session=key[1], cwd=cwd)
+                continue
+            match = next((x for x in shells if x[2] == cwd and (window is None or x[0].window_id == window.window_id)),
+                         None)
+            if match is not None:
+                shells.remove(match)
+                window, session = window or match[0], match[1]
+            elif window is None:
+                front = app.current_terminal_window
+                if front is not None and front.window_id not in used:
+                    window = front
+                    session = (await window.async_create_tab()).current_session
+                else:
+                    window = await iterm2.Window.async_create(app.connection)
+                    session = window.current_tab.current_session
+                fresh = True
+            else:
+                session = (await window.async_create_tab()).current_session
+                fresh = True
+            used.add(window.window_id)
+            todo.append((session, e, match is not None))
+    if fresh:
+        await asyncio.sleep(0.8)  # let the new shells start, so they read the typed text at their prompt
+    first = None
+    for session, e, reused in todo:
+        await session.async_send_text(reopen.line(e))
+        sid, mark = session.session_id, {"agent": e["agent"], "agent_session": e["agent_session"]}
+        if e.get("hidden") is not None:
+            hidden.put(sid, value=states.IDLE, **mark)  # a resumed agent starts idle: stays hidden until it changes
+        else:
+            if e.get("pinned"):
+                pins.put(sid, **mark)
+            first = first or session
+        log("reopen", agent=e["agent"], agent_session=e["agent_session"], new_session=sid, reused=reused,
+            pinned=bool(e.get("pinned")), hidden=e.get("hidden") is not None)
+    if first is not None:
+        await first.async_activate(select_tab=True, order_window_front=True)
+        await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
+    return handled
 
 
 REMOTE_VAR = "user.remoteTmux"  # on a local tab that the daemon opened for a remote tmux session
@@ -679,6 +771,12 @@ async def run(conn, args):
     # Pins and hides, saved by tab and agent session: they come back after an iTerm2 restore.
     pins = load_pins()
     hidden = load_hidden()  # session -> its state when the person hid it (panel): buried until that changes
+    # The sessions open before a restart: saved each change; offered once at a start (reopen.py).
+    saver, offer = reopen.Recorder(), reopen.Offer()
+    offer.expire(started)
+    reopen_on = not (isinstance(states.load_config().get("daemon"), dict)
+                     and states.load_config()["daemon"].get("reopen") is False)
+    reopen_at = started + reopen.CHECK_AFTER_S if reopen_on and saver.prev else None
     deferring = False  # automatic unburies wait while the person types
     since = {}  # session -> (state, time the daemon first saw that state)
     names, names_ts = {}, 0.0
@@ -753,8 +851,8 @@ async def run(conn, args):
                 pins.sync(real, live, now, keep=remote.split_sid)
                 hidden.sync(real, live, now, moved=rest_state_moved)
             for sid in list(hidden):
-                if sid not in live:
-                    continue  # gone, or not found again yet: sync drops it after marks.GONE_S
+                if sid not in live or sid not in real:
+                    continue  # gone, or not found again yet (sync drops it after marks.GONE_S); no record yet (reopen)
                 state = real.get(sid, {}).get("state")
                 if state != hidden[sid]:
                     hidden.pop(sid)  # it waits, ends its turn, or starts work: show it by the rules
@@ -764,7 +862,8 @@ async def run(conn, args):
 
             if pending_requests():
                 t = time.monotonic()
-                await handle_requests(app, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins)
+                await handle_requests(app, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
+                                      offer, real)
                 parts["requests"] = time.monotonic() - t
                 await app.async_refresh()
                 await focus.refresh(app)
@@ -825,6 +924,27 @@ async def run(conn, args):
                             names[sid] = name
                 names_ts = now
                 parts["names"] = time.monotonic() - t
+            # The open sessions, saved for a reopen after a restart; and the offer of the last restart.
+            order = {w.window_id: i for i, w in enumerate(windows(app))}
+            saved = []
+            for sid in listed:
+                window, index = (where[sid][0].window_id, where[sid][3]) if sid in where else (
+                    ours.get(sid, {}).get("window", ""), ours.get(sid, {}).get("index", 0))
+                e = reopen.entry(real.get(sid, recs[sid]), names.get(sid), window, index,
+                                 pinned=sid in pins, hidden=hidden[sid] if sid in hidden else None)
+                if e:
+                    saved.append(e)
+            saved.sort(key=lambda e: (order.get(e["window"], len(order)), e["window"], e["index"]))
+            saver.update(saved, now)
+            if offer.sessions:  # reopened by hand (search, Closed): a hook event in this run
+                offer.drop({(recs[s].get("agent"), recs[s].get("agent_session")) for s in listed
+                            if recs[s].get("ts", 0) > started})
+            if reopen_at is not None and now >= reopen_at:
+                reopen_at = None
+                live_keys = {(recs[s].get("agent"), recs[s].get("agent_session")) for s in listed}
+                found = await asyncio.to_thread(reopen.missing, saver.prev, live_keys)
+                new = offer.merge(found, saver.ended, now)
+                log("reopen_offer", n=len(new), before=len(saver.prev), ended=saver.ended)
             if update_on and now - update_ts > UPDATE_EVERY_S:
                 found = await asyncio.to_thread(check_update)
                 # A failed check (no network after wake, for example) is tried again in an hour.
@@ -974,7 +1094,8 @@ async def run(conn, args):
                           "subagents": subs.get(sid),
                           "unseen": recs[sid]["state"] == states.DONE and not focus.has(sid)
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
-                        args.apply, update=bool(update_on and update.get("available")))
+                        args.apply, update=bool(update_on and update.get("available")),
+                        reopen_offer=offer.panel() if reopen_on else None)
 
             d = decide(tabs, now, cfg, focus.changed_ts, counts)
             for sid in release:

@@ -28,6 +28,7 @@ Keep only a few AI coding agent tabs visible in **iTerm2**. The other agent tabs
 | Pin | Hover a row and click the pin icon at its end (or right-click → **Pin**). A pinned tab is never hidden and is listed first. Pins stay after an iTerm2 crash or upgrade restore |
 | Hide now | Hover a row and click the eye-slash icon (or right-click → **Hide now**). The tab is hidden at once, also the tab you use. It comes back when its state changes (it waits for you, or ends its turn), or when you click its row. Hiding a pinned tab unpins it. After an iTerm2 restore, a hidden tab is hidden again. Not in dry run |
 | Search | Click the magnifier. Filter by tab name and agent folder, and optionally by chat text. Agents closed in the last 7 days show under **Closed**; a click opens a new tab in that folder with the resume command typed (press Enter to run it) |
+| Reopen after a restart | After a reboot, a logout or an iTerm2 quit, the agents stop. The daemon saves the open Claude Code and Codex sessions, so at its next start the pill shows **↻ N** and the list starts with **Reopen N agents**. A click lists them, each with a checkbox. **Reopen** opens a tab per session in its folder and runs its resume command (with its options). The tabs of one old window go to one window, and a plain shell tab that iTerm2 restored in the same folder is used first (never the tab you use). Pins and hides come back. Sessions that ended in the last 60 s before the restart count as open. **Discard** forgets the list (the sessions stay in the search). Also `./run.sh reopen`. agy sessions: not reopened |
 | Edge bar | Drag the pill against the right edge of the screen, push a little past it and hold for a moment (a blue border appears), then release. It becomes a thin bar in the color of the most urgent state. Hover it to see the panel; drag it away from the edge to undock |
 | Model | Hover a row to see the agent and its model (also a custom provider, for example Codex with a local model) |
 | Safe typing | An automatic unbury waits until you stop typing for 3 s, so your keys never go to the wrong agent |
@@ -119,7 +120,7 @@ Copy `config.example.json` to `~/.agent-hover/config.json` and change what you n
              "hotkey": "ctrl+opt+space", "fold_idle_h": 12, "fold_waiting_h": 24, "closed_days": 7,
              "dock_px": 4, "dock_delay_ms": 500, "magnet_px": 24},
   "daemon": {"n_active": 5, "idle_min": 20, "working_park_s": 0,
-             "cpu_hot_pct": 50, "cpu_hot_min": 2, "notify_limit_reset": true},
+             "cpu_hot_pct": 50, "cpu_hot_min": 2, "notify_limit_reset": true, "reopen": true},
   "agents": {"extra": []},
   "remote": {"hosts": []},
   "update_check": false
@@ -139,6 +140,7 @@ Copy `config.example.json` to `~/.agent-hover/config.json` and change what you n
 - `daemon.working_park_s`: hide a working tab this many seconds after you leave it. Default `0`: a working tab is hidden only when more than `n_active` agent tabs are visible (working tabs go last).
 - `daemon.cpu_hot_pct`, `daemon.cpu_hot_min`: the red flame shows when an agent that is not working uses at least this % CPU for this many minutes. `cpu_hot_pct: 0` turns it off.
 - `daemon.notify_limit_reset`: when a Codex tab waits on a usage limit, hover its agent mark to see when the limit resets. At the reset time, a macOS notification says the agent can continue (Codex does not go on by itself), and the agent mark blinks the first time you open the list after it (for 30 s, or until you click the panel). `false` turns the notification off. The first notification may ask you to allow notifications for Script Editor.
+- `daemon.reopen`: `false` turns off the reopen offer after a restart. The daemon still saves the open sessions in `~/.agent-hover/sessions.json` (the offer is in `reopen.json`, kept 3 days).
 - `update_check`: `true` checks once a day for a newer version. The pill then shows **↑ update**, and `./run.sh doctor` says so. Run `./run.sh update` to get it. Off by default.
 - Logs in `~/.agent-hover/log/` move to `<name>.1` at 5 MB; one old file is kept.
 - `agents.extra`: more job names to find (for example `qwen`). Such an agent also needs hooks that call `agent_hover/hook.py <name>` with Claude-style events.
@@ -211,6 +213,7 @@ Hover Peek runs `tmux capture-pane -p`. Only a click changes something. If a loc
 | `./run.sh log` | Follow the decision log |
 | `./run.sh panel` / `panel-stop` | Start / stop the panel |
 | `./run.sh search [--chat] [--closed] WORD` | Find agent tabs by name, folder, chat text; `--closed` adds recently closed agents with their resume command |
+| `./run.sh reopen [--all\|--discard]` | Agents open before a restart: list them, reopen all, or forget them |
 | `./run.sh remote script` / `remote check NAME` | Print the read-only script for remote hosts / run one scan on a host and list its agent panes |
 
 ## What it changes, and how to undo it
@@ -268,6 +271,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<tab>.json
 | `agent_hover/states.py` | Hook event → state; state files; question text |
 | `agent_hover/rules.py` | When to bury and unbury (pure logic) |
 | `agent_hover/marks.py` | Pins and hides, kept by tab and agent session ID (`pins.json`, `hidden.json`) |
+| `agent_hover/reopen.py` | Open sessions saved for a reopen after a restart (`sessions.json`, `reopen.json`) |
 | `agent_hover/daemon.py` | The iTerm2 daemon |
 | `agent_hover/search.py` | Search by name, folder, chat text; model from the transcript |
 | `agent_hover/config_edit.py` | Install, uninstall and restore of the hook entries |

@@ -28,6 +28,7 @@
 | 釘選 | 游標移到某列，點列尾的圖釘圖示（或按右鍵 → **Pin**）。釘選的分頁不會被隱藏，並排在最前面。iTerm2 當機或更新後還原，釘選仍會保留 |
 | 立即隱藏 | 游標移到某列，點眼睛斜線圖示（或按右鍵 → **Hide now**）。分頁立即隱藏，正在用的分頁也可以。狀態改變時（等待你，或結束這一輪）或你點該列時，它會回來。隱藏釘選的分頁會取消釘選。iTerm2 還原後，隱藏的分頁會再次隱藏。乾跑模式不提供 |
 | 搜尋 | 點放大鏡。可依分頁名稱、代理資料夾篩選，也可選擇搜尋對話內容。最近 7 天關閉的代理列在 **Closed** 下方；點一下會在該資料夾開新分頁，並輸入恢復對話的指令（按 Enter 才執行） |
+| 重新開機後還原 | 重新開機、登出或結束 iTerm2 後，代理都會停止。背景程式會保存開著的 Claude Code 與 Codex 工作階段，所以下次啟動時，膠囊會顯示 **↻ N**，清單第一行是 **Reopen N agents**。點一下會列出它們，每個都有勾選框。按 **Reopen** 會在各自的資料夾開一個分頁，並執行恢復對話的指令（含原本的選項）。同一個舊視窗的分頁會放在同一個視窗；iTerm2 在同一資料夾還原的一般 shell 分頁會優先使用（你正在用的分頁除外）。釘選與隱藏也會還原。重新開機前 60 秒內結束的工作階段也算開著。按 **Discard** 會忘掉這份清單（工作階段仍可從搜尋找到）。也可用 `./run.sh reopen`。agy 工作階段不會還原 |
 | 邊緣細條 | 把膠囊拖到螢幕右邊緣，再往外推一點並停一下（出現藍框），然後放開，它會變成一條細條，顏色代表最緊急的狀態。滑鼠移上去就會展開面板；把它拖離邊緣即可還原 |
 | 模型 | 滑鼠停在某列，會顯示代理與所用的模型（也包含自訂供應商，例如 Codex 接本機模型） |
 | 安全輸入 | 自動叫回分頁前，會等你停止打字 3 秒，避免按鍵送到錯的代理 |
@@ -119,7 +120,7 @@
              "hotkey": "ctrl+opt+space", "fold_idle_h": 12, "fold_waiting_h": 24, "closed_days": 7,
              "dock_px": 4, "dock_delay_ms": 500, "magnet_px": 24},
   "daemon": {"n_active": 5, "idle_min": 20, "working_park_s": 0,
-             "cpu_hot_pct": 50, "cpu_hot_min": 2, "notify_limit_reset": true},
+             "cpu_hot_pct": 50, "cpu_hot_min": 2, "notify_limit_reset": true, "reopen": true},
   "agents": {"extra": []},
   "remote": {"hosts": []},
   "update_check": false
@@ -139,6 +140,7 @@
 - `daemon.working_park_s`：你離開工作中的分頁這麼多秒後就隱藏它。預設 `0`：只有在可見的代理分頁超過 `n_active` 時，工作中的分頁才會隱藏（且最後才輪到它）。
 - `daemon.cpu_hot_pct`、`daemon.cpu_hot_min`：代理沒在工作，但 CPU 用量至少這個百分比、持續這麼多分鐘時，顯示紅色火焰。`cpu_hot_pct: 0` 表示關閉。
 - `daemon.notify_limit_reset`：Codex 分頁因用量上限而等待時，把滑鼠停在它的代理標記上，即可看到重置時間。到了重置時間，macOS 會跳出通知，告訴你代理可以繼續（Codex 不會自己繼續）；之後你第一次展開清單時，該代理標記會閃爍 30 秒，或直到你在面板上點一下。`false` 表示不通知。第一次通知時，系統可能會要求你允許 Script Editor 的通知。
+- `daemon.reopen`：`false` 表示重新啟動後不提供還原。背景程式仍會把開著的工作階段存在 `~/.agent-hover/sessions.json`（還原清單在 `reopen.json`，保留 3 天）。
 - `update_check`：設為 `true` 時每天檢查一次新版本。有新版時膠囊會顯示 **↑ update**，`./run.sh doctor` 也會提示。執行 `./run.sh update` 即可更新。預設關閉。
 - `~/.agent-hover/log/` 裡的紀錄檔超過 5 MB 會改名為 `<名稱>.1`，只保留一個舊檔。
 - `agents.extra`：要額外辨識的程式名稱（例如 `qwen`）。這類代理也需要設定 hook，以 Claude 格式的事件呼叫 `agent_hover/hook.py <名稱>`。
@@ -211,6 +213,7 @@
 | `./run.sh log` | 持續顯示決策記錄 |
 | `./run.sh panel` / `panel-stop` | 啟動／停止面板 |
 | `./run.sh search [--chat] [--closed] 關鍵字` | 依名稱、資料夾、對話內容找代理分頁；`--closed` 會加上最近關閉的代理與恢復指令 |
+| `./run.sh reopen [--all\|--discard]` | 重新啟動前開著的代理：列出、全部還原或忘掉 |
 | `./run.sh remote script` / `remote check 名稱` | 印出遠端主機用的唯讀腳本／在主機上掃描一次並列出代理窗格 |
 
 ## 會改什麼，以及如何復原
@@ -268,6 +271,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<分頁>.json
 | `agent_hover/states.py` | hook 事件 → 狀態；狀態檔；問題文字 |
 | `agent_hover/rules.py` | 何時隱藏與叫回（純邏輯） |
 | `agent_hover/marks.py` | 釘選與隱藏，依分頁與代理工作階段 ID 保存（`pins.json`、`hidden.json`） |
+| `agent_hover/reopen.py` | 保存開著的工作階段，供重新啟動後還原（`sessions.json`、`reopen.json`） |
 | `agent_hover/daemon.py` | iTerm2 背景程式 |
 | `agent_hover/search.py` | 依名稱、資料夾、對話搜尋；從對話紀錄讀出模型 |
 | `agent_hover/config_edit.py` | 安裝、移除、還原 hook 項目 |

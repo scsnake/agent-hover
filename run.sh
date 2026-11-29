@@ -12,6 +12,7 @@
 #   ./run.sh panel       build (if needed) and start the hover panel
 #   ./run.sh panel-stop  stop the hover panel
 #   ./run.sh search [--chat] [--closed] WORD   find agent tabs by name, folder (and chat text)
+#   ./run.sh reopen [--all|--discard]   agents open before a restart: list, reopen all, or forget them
 #   ./run.sh update      git pull --ff-only, uv sync, restart what was running
 #   ./run.sh remote script|check NAME   remote tmux hosts: the read-only script, or one test scan
 set -euo pipefail
@@ -149,6 +150,10 @@ case "${1:-up}" in
     shift
     .venv/bin/python -m agent_hover.search "$@"
     ;;
+  reopen)
+    shift
+    .venv/bin/python -m agent_hover.reopen "$@"
+    ;;
   remote)
     shift
     .venv/bin/python -m agent_hover.remote "$@"
@@ -253,5 +258,5 @@ PY
       sleep 10
     done
     ;;
-  *) sed -n '2,15p' "$0"; exit 2 ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
 esac

@@ -1,0 +1,237 @@
+import asyncio
+import json
+
+from agent_hover import daemon, marks, reopen, states
+
+A = "11111111-1111-4111-8111-111111111111"
+B = "22222222-2222-4222-8222-222222222222"
+C = "33333333-3333-4333-8333-333333333333"
+
+
+def e(aid, window="W1", index=0, agent="claude", cwd="/tmp", **kw):
+    return {"agent": agent, "agent_session": aid, "cwd": cwd, "name": aid[:4], "window": window, "index": index, **kw}
+
+
+# --- what is saved ---------------------------------------------------------------------------
+
+def test_entry_needs_a_resumable_agent_session():
+    rec = {"agent": "claude", "agent_session": A, "cwd": "/x"}
+    assert reopen.entry(rec, "n", "W", 2, pinned=True) == {
+        "agent": "claude", "agent_session": A, "cwd": "/x", "name": "n", "window": "W", "index": 2, "pinned": True}
+    assert reopen.entry({**rec, "agent": "agy"}, "n", "W", 0) is None  # no resume command for agy
+    assert reopen.entry({**rec, "agent_session": None}, "n", "W", 0) is None  # seeded, no hook event yet
+    assert reopen.entry(rec, "n", "W", 0, hidden="done")["hidden"] == "done"
+
+
+def test_before_end_skips_the_restart_cascade():
+    # The agents end one by one in the last seconds of a reboot: take the list from before.
+    full, fewer = [e(A), e(B)], [e(B)]
+    data = {"heartbeat": 1000.0, "history": [{"ts": 100.0, "sessions": full}, {"ts": 990.0, "sessions": fewer},
+                                             {"ts": 995.0, "sessions": []}]}
+    assert reopen.before_end(data) == (full, 1000.0)
+
+
+def test_before_end_keeps_a_close_long_before_the_end():
+    # A tab closed by hand 10 min before the daemon went away (no cascade seen): not reopened.
+    data = {"heartbeat": 1000.0, "history": [{"ts": 100.0, "sessions": [e(A), e(B)]},
+                                             {"ts": 400.0, "sessions": [e(B)]}]}
+    assert reopen.before_end(data) == ([e(B)], 1000.0)
+
+
+def test_before_end_short_run_and_empty():
+    assert reopen.before_end({}) == ([], 0.0)
+    data = {"heartbeat": 1000.0, "history": [{"ts": 980.0, "sessions": [e(A)]}, {"ts": 999.0, "sessions": []}]}
+    assert reopen.before_end(data)[0] == [e(A)]  # the run was shorter than SETTLE_S: its first list
+
+
+def test_recorder_saves_changes_and_heartbeat(tmp_path):
+    path = tmp_path / "sessions.json"
+    r = reopen.Recorder(path)
+    assert r.prev == []
+    r.update([e(A)], 1000.0)
+    assert json.loads(path.read_text())["heartbeat"] == 1000.0
+    r.update([e(A)], 1003.0)  # no change, heartbeat not due: not written
+    assert json.loads(path.read_text())["heartbeat"] == 1000.0
+    r.update([e(A)], 1000.0 + reopen.HEARTBEAT_S)
+    assert json.loads(path.read_text())["heartbeat"] == 1000.0 + reopen.HEARTBEAT_S
+    r.update([e(A), e(B)], 2000.0)
+    r.update([e(B)], 2000.0 + reopen.HISTORY_S + 5)
+    hist = json.loads(path.read_text())["history"]
+    assert [h["ts"] for h in hist] == [2000.0, 2000.0 + reopen.HISTORY_S + 5]  # old changes pruned, last old kept
+    # The next run reads the list from before its own writes. The last change came at the last
+    # heartbeat (within SETTLE_S of the end): it counts as the restart, so A is in the list.
+    assert reopen.Recorder(path).prev == [e(A), e(B)]
+
+
+def test_missing_leaves_out_open_running_and_repeated_sessions(monkeypatch):
+    prev = [e(A), e(B), e(B, window="W2"), e(C), {"agent": "claude", "agent_session": "x; rm -rf ~"}]
+    out = reopen.missing(prev, {("claude", A)}, check=lambda x: x["agent_session"] != C)
+    assert [x["agent_session"] for x in out] == [B]
+
+
+def test_running_compares_the_saved_command_line(monkeypatch):
+    saved = {A: {"agent": "claude", "pid": 42, "argv": ["claude", "--model", "opus"]}}
+    monkeypatch.setattr(reopen.commands, "process_argv", lambda pid: ["claude", "--model", "opus"])
+    assert reopen.running("claude", A, saved)
+    monkeypatch.setattr(reopen.commands, "process_argv", lambda pid: ["vim"])  # the pid is reused after a reboot
+    assert not reopen.running("claude", A, saved)
+    assert not reopen.running("claude", B, saved)
+
+
+def test_offer_merge_drop_expire(tmp_path):
+    path = tmp_path / "reopen.json"
+    o = reopen.Offer(path)
+    assert o.merge([e(A), e(B)], 900.0, 1000.0) == [e(A), e(B)]
+    assert o.merge([e(B, name="new"), e(C)], 950.0, 1100.0) == [e(C)]  # B is offered already
+    assert reopen.Offer(path).panel()["sessions"][1]["name"] == B[:4]
+    assert [x["agent_session"] for x in o.pick({C, A})] == [A, C]
+    assert o.drop({("claude", A)}) and not o.drop({("claude", A)})
+    o.expire(1100.0 + reopen.OFFER_DAYS * 86400 + 1)
+    assert o.sessions == [] and not path.exists() and o.panel() is None
+
+
+def test_groups_and_typed_line(monkeypatch):
+    monkeypatch.setattr(reopen.commands, "load", lambda: {})
+    g = reopen.groups([e(A, "W1", 3), e(B, "W2", 0), e(C, "W1", 1)])
+    assert [[x["agent_session"] for x in grp] for grp in g] == [[C, A], [B]]
+    assert reopen.line(e(A, cwd="/my app")) == f"cd '/my app' && claude --resume {A}\n"
+    assert reopen.line(e(A, agent="codex", cwd="/x")) == f"cd /x && codex resume {A}\n"
+
+
+def test_marks_put(tmp_path):
+    m = marks.Marks(tmp_path / "hidden.json")
+    m.put("T9", value="idle", agent="claude", agent_session=A)
+    assert m["T9"] == "idle"
+    assert json.loads((tmp_path / "hidden.json").read_text()) == [
+        {"tab": "T9", "agent": "claude", "agent_session": A, "value": "idle"}]
+
+
+# --- the reopen in iTerm2 --------------------------------------------------------------------
+
+class FakeSession:
+    n = 0
+
+    def __init__(self, job="zsh", path=None):
+        FakeSession.n += 1
+        self.session_id = f"S{FakeSession.n}"
+        self.vars = {"jobName": job, "path": path}
+        self.typed, self.activated = [], False
+
+    async def async_get_variable(self, name):
+        return self.vars.get(name)
+
+    async def async_send_text(self, text):
+        self.typed.append(text)
+
+    async def async_activate(self, select_tab=True, order_window_front=True):
+        self.activated = True
+
+
+class FakeTab:
+    def __init__(self, session=None):
+        self.current_session = session or FakeSession()
+        self.all_sessions = [self.current_session]
+
+
+class FakeWindow:
+    n = 0
+
+    def __init__(self, tabs=()):
+        FakeWindow.n += 1
+        self.window_id = f"W{FakeWindow.n}"
+        self.tabs = list(tabs) or [FakeTab()]
+
+    @property
+    def current_tab(self):
+        return self.tabs[0]
+
+    async def async_create_tab(self):
+        self.tabs.append(FakeTab())
+        return self.tabs[-1]
+
+
+class FakeApp:
+    connection = None
+
+    def __init__(self, wins):
+        self.terminal_windows = wins
+        self.current_terminal_window = wins[0] if wins else None
+
+    async def async_activate(self, raise_all_windows=True, ignoring_other_apps=False):
+        pass
+
+
+def reopen_in(app, entries, monkeypatch, tmp_path, recs=None, focused=None):
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(daemon.asyncio, "sleep", lambda s: real_sleep(0))
+    monkeypatch.setattr(reopen.commands, "load", lambda: {})
+
+    async def new_window(conn):
+        w = FakeWindow()
+        app.terminal_windows.append(w)
+        return w
+    monkeypatch.setattr(daemon.iterm2.Window, "async_create", new_window)
+    pins, hidden = marks.Marks(tmp_path / "pins.json"), marks.Marks(tmp_path / "hidden.json")
+    done = asyncio.run(daemon.reopen_tabs(app, entries, recs or {}, pins, hidden, focused))
+    return done, pins, hidden
+
+
+def test_reopen_keeps_windows_and_reuses_a_shell_in_the_folder(monkeypatch, tmp_path):
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    restored = FakeSession(path=str(two))  # iTerm2 restored this tab with a new shell in "two"
+    busy = FakeSession(job="node", path=str(one))  # a dev server: never used
+    front = FakeWindow([FakeTab(busy), FakeTab(restored)])
+    app = FakeApp([front])
+    entries = [e(A, "old1", 0, cwd=str(one), pinned=True), e(B, "old1", 1, cwd=str(one), hidden="done"),
+               e(C, "old2", 0, agent="codex", cwd=str(two))]
+    done, pins, hidden = reopen_in(app, entries, monkeypatch, tmp_path)
+    assert done == {("claude", A), ("claude", B), ("codex", C)}
+    # Window old1 -> new tabs in the front window; old2 -> its folder's restored shell (front too).
+    assert len(front.tabs) == 4 and len(app.terminal_windows) == 1
+    a, b = front.tabs[2].current_session, front.tabs[3].current_session
+    assert a.typed == [f"cd {one} && claude --resume {A}\n"]
+    assert b.typed == [f"cd {one} && claude --resume {B}\n"]
+    assert restored.typed == [f"cd {two} && codex resume {C}\n"] and busy.typed == []
+    assert a.session_id in pins and b.session_id in hidden and hidden[b.session_id] == states.IDLE
+    assert a.activated and not b.activated  # the first tab that is not hidden comes to the front
+
+
+def test_reopen_second_window_is_new_and_bad_folder_is_skipped(monkeypatch, tmp_path):
+    front = FakeWindow()
+    focused = front.tabs[0].current_session
+    focused.vars["path"] = str(tmp_path)  # the tab in use is never typed into
+    app = FakeApp([front])
+    entries = [e(A, "old1", cwd=str(tmp_path)), e(B, "old2", cwd=str(tmp_path)),
+               e(C, "old3", cwd=str(tmp_path / "gone"))]
+    done, _, _ = reopen_in(app, entries, monkeypatch, tmp_path, focused=focused.session_id)
+    assert done == {("claude", A), ("claude", B), ("claude", C)}  # C: folder gone, dropped from the offer
+    assert focused.typed == []
+    assert len(app.terminal_windows) == 2 and len(front.tabs) == 2
+    assert app.terminal_windows[1].tabs[0].current_session.typed == [f"cd {tmp_path} && claude --resume {B}\n"]
+
+
+def test_reopen_request_uses_only_the_offer(monkeypatch, tmp_path):
+    folder = tmp_path / "f"
+    folder.mkdir()
+    offer = reopen.Offer(tmp_path / "reopen.json")
+    offer.merge([e(A, cwd=str(folder)), e(B, cwd=str(folder))], 1.0, 2.0)
+    req_dir = tmp_path / "requests"
+    req_dir.mkdir()
+    monkeypatch.setattr(daemon, "REQUEST_DIR", req_dir)
+    # A request names session IDs only: an ID not offered, and any other field, do nothing.
+    (req_dir / "1.json").write_text(json.dumps({"action": "reopen", "sessions": [A, C], "cwd": "/etc"}))
+    app = FakeApp([FakeWindow()])
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(daemon.asyncio, "sleep", lambda s: real_sleep(0))
+    monkeypatch.setattr(reopen.commands, "load", lambda: {})
+    pins, hidden = marks.Marks(tmp_path / "pins.json"), marks.Marks(tmp_path / "hidden.json")
+    app.buried_sessions = []
+    asyncio.run(daemon.handle_requests(app, {}, {}, hidden=hidden, pins=pins, offer=offer, recs={}))
+    typed = [t.current_session.typed for t in app.terminal_windows[0].tabs]
+    assert typed == [[], [f"cd {folder} && claude --resume {A}\n"]]
+    assert [x["agent_session"] for x in offer.sessions] == [B]
+    (req_dir / "2.json").write_text(json.dumps({"action": "reopen_discard"}))
+    asyncio.run(daemon.handle_requests(app, {}, {}, hidden=hidden, pins=pins, offer=offer, recs={}))
+    assert offer.sessions == [] and not (tmp_path / "reopen.json").exists()

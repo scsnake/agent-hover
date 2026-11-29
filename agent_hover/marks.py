@@ -59,6 +59,15 @@ class Marks:
             self.items[sid] = {"tab": sid}
             self.save()
 
+    def put(self, sid, value=None, agent=None, agent_session=None):
+        """A mark on a new tab that will run this agent session (a reopen after a restart)."""
+        e = {"tab": sid, "agent": agent, "agent_session": agent_session}
+        if value is not None:
+            e["value"] = value
+        self.items[sid] = e
+        self.gone.pop(sid, None)
+        self.save()
+
     def pop(self, sid, default=None):
         if sid not in self.items:
             return default

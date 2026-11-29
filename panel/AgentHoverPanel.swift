@@ -154,11 +154,25 @@ struct Quota: Decodable {
     let ts: Double?           // time of the data: the agent's last turn or status line
 }
 
+/// Agent sessions that were open before a restart (reboot, logout, iTerm2 quit), from the daemon
+/// (agent_hover/reopen.py). The panel offers to reopen them.
+struct ReopenOffer: Decodable {
+    struct Item: Decodable {
+        let agent: String
+        let agent_session: String
+        let name: String?
+        let cwd: String?
+    }
+    let ended: Double?  // the last heartbeat of the run before
+    let sessions: [Item]
+}
+
 struct Snapshot: Decodable {
     let ts: Double
     let apply: Bool
     let update: Bool?  // the opt-in update check found a newer version (./run.sh update)
     let rows: [Row]
+    let reopen: ReopenOffer?
 }
 
 // Sizes follow config.json "panel": {"font_size": 12, "list_width": 440}; 12 is the base size.
@@ -413,6 +427,44 @@ final class ClosedRowView: NSView {
             ]))
         }
         s.draw(in: NSRect(x: pad + fs(32), y: y, width: bounds.width - rightW - pad * 2 - fs(40), height: fs(16)))
+    }
+}
+
+/// The line at the top of the list when agents were open before a restart. A click opens the
+/// confirm dialog (Controller.confirmReopen).
+final class ReopenLineView: NSView {
+    let count: Int
+    let ended: Double?
+    let onClick: () -> Void
+    private var hover = false
+
+    init(count: Int, ended: Double?, frame: NSRect, onClick: @escaping () -> Void) {
+        self.count = count
+        self.ended = ended
+        self.onClick = onClick
+        super.init(frame: frame)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) { onClick() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hover {
+            NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 5, yRadius: 5).fill()
+        }
+        let y = (bounds.height - fs(15)) / 2
+        drawCentered(text("↻", .systemBlue, bold: true), centerX: pad + fs(20), y: y)
+        let s = NSMutableAttributedString(attributedString: text(
+            "Reopen \(count) agent\(count > 1 ? "s" : "") open before the restart", .labelColor))
+        if let t = ended, t > 0 { s.append(text("  \(age(t).trimmingCharacters(in: .whitespaces)) ago · click to choose", infoColor, size: 11)) }
+        s.draw(at: NSPoint(x: pad + fs(32), y: y))
     }
 }
 
@@ -1050,7 +1102,8 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         barView.onDragMove = { [weak self] raw in self?.dragMoved(raw) ?? raw }
         barView.onDragEnd = { [weak self] in self?.dragEnded() }
         pill.onClick = { [weak self] in
-            if let self = self, let r = self.pillRow { self.raise(r) }
+            guard let self = self else { return }
+            if let r = self.pillRow { self.raise(r) } else if let o = self.reopenOffer { self.confirmReopen(o) }
         }
         // performDrag can return before the move ends, so also save on each window move.
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) {
@@ -1888,6 +1941,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         if out.length == 0 { out.append(text("○ \(snap.rows.count) agents", infoColor)) }
         if !snap.apply { out.append(text("  dry run", dimColor, size: 10)) }
         if snap.update == true { out.append(text("  ↑ update", .systemBlue, size: 10)) }
+        if let n = snap.reopen?.sessions.count, n > 0 { out.append(text("  ↻ \(n)", .systemBlue, bold: true)) }
         return out
     }
 
@@ -1907,18 +1961,19 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         foldView = nil
         closedViews.forEach { $0.removeFromSuperview() }
         closedViews = []
+        let offer = expanded && fresh && !searchMode ? reopenOffer : nil
         let all = expanded && fresh ? sorted(rowsWithPendingPins(snapshot?.rows ?? [])) : []  // no stale list when the daemon is off
         var rows = filtered(all)
         // Search shows every match; otherwise stale rows go after one fold line.
         let stale = searchMode ? [] : rows.filter { isStale($0.0) }
         if !stale.isEmpty { rows = rows.filter { !isStale($0.0) } + (foldOpen ? stale : []) }
         let foldAt = rows.count - (foldOpen ? stale.count : 0)  // index of the fold line
-        let open = !all.isEmpty || searchMode
+        let open = !all.isEmpty || searchMode || offer != nil
         let barH: CGFloat = searchMode ? fs(30) : 0
         let width = open ? max(pillW, listWidth) : pillW
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
         let closed = searchMode && chatQuery == query && query.count >= 2 ? closedResults : []
-        let lines = rows.count + (stale.isEmpty ? 0 : 1) + (closed.isEmpty ? 0 : closed.count + 1)
+        let lines = rows.count + (stale.isEmpty ? 0 : 1) + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1)
         let docH = lines == 0 ? 0 : CGFloat(lines) * rowHeight + 6
         // A long list stops at the screen's visible height; the rest scrolls.
         let maxListH = max(rowHeight * 3, (screen?.visibleFrame.height ?? 800) - pillHeight - barH - 16)
@@ -1951,6 +2006,15 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         scroll.frame = NSRect(x: 0, y: 0, width: width, height: listH)
         listView.frame = NSRect(x: 0, y: 0, width: width, height: max(docH, listH))
         var y: CGFloat = 2
+        if let o = offer {
+            let v = ReopenLineView(count: o.sessions.count, ended: o.ended,
+                                   frame: NSRect(x: 0, y: y, width: width, height: rowHeight)) {
+                [weak self] in self?.confirmReopen(o)
+            }
+            listView.addSubview(v)
+            closedViews.append(v)
+            y += rowHeight
+        }
         func addFold() {
             let f = FoldView(count: stale.count, open: foldOpen, frame: NSRect(x: 0, y: y, width: width, height: rowHeight)) {
                 [weak self] in
@@ -2034,6 +2098,60 @@ final class Controller: NSObject, NSSearchFieldDelegate {
     func resume(_ hit: ClosedHit) {
         sendRequest("resume", "", extra: ["agent": hit.agent, "agent_session": hit.agentSession, "cwd": hit.cwd])
         collapse()
+    }
+
+    /// The sessions open before a restart, if the daemon offers any.
+    var reopenOffer: ReopenOffer? {
+        guard fresh, let o = snapshot?.reopen, !o.sessions.isEmpty else { return nil }
+        return o
+    }
+
+    /// The reopen line: a dialog lists the sessions (each with a checkbox, all on). Reopen: the
+    /// daemon opens a tab per session and runs its resume command. Discard: forget the list.
+    func confirmReopen(_ offer: ReopenOffer) {
+        let alert = NSAlert()
+        let n = offer.sessions.count
+        alert.messageText = "Reopen \(n) agent\(n > 1 ? "s" : "")?"
+        alert.informativeText = "These Claude Code and Codex sessions were open before the restart. "
+            + "Each one opens in a tab in its folder, with its resume command running. Pins and hides come back."
+        let boxes = offer.sessions.map { item -> NSButton in
+            let folder = (item.cwd ?? "").isEmpty ? "" : "  ·  " + ((item.cwd ?? "") as NSString).lastPathComponent
+            let name = (item.name ?? "").isEmpty ? "?" : item.name!
+            let b = NSButton(checkboxWithTitle: "\(name)\(folder)  (\(item.agent))", target: nil, action: nil)
+            b.state = .on
+            b.lineBreakMode = .byTruncatingTail
+            return b
+        }
+        let stack = NSStackView(views: boxes)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        let width: CGFloat = 380
+        for b in boxes { b.widthAnchor.constraint(lessThanOrEqualToConstant: width).isActive = true }
+        let fit = stack.fittingSize
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: min(fit.height, 300)))
+        scrollView.hasVerticalScroller = fit.height > 300
+        scrollView.drawsBackground = false
+        stack.frame = NSRect(x: 0, y: 0, width: width, height: fit.height)
+        scrollView.documentView = stack
+        alert.accessoryView = scrollView
+        alert.addButton(withTitle: "Reopen")  // Return
+        alert.addButton(withTitle: "Not Now").keyEquivalent = "\u{1b}"  // Esc
+        alert.addButton(withTitle: "Discard")  // forget the list; the sessions stay in the search
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        NSApp.deactivate()
+        switch answer {
+        case .alertFirstButtonReturn:
+            let ids = zip(offer.sessions, boxes).filter { $0.1.state == .on }.map { $0.0.agent_session }
+            if !ids.isEmpty { sendRequest("reopen", "", extra: ["sessions": ids]) }
+            collapse()
+        case .alertThirdButtonReturn:
+            sendRequest("reopen_discard", "")
+        default:
+            break
+        }
     }
 
     /// The hotkey: open the list in search mode, also on another Space; again: close it.
