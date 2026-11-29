@@ -135,3 +135,16 @@ def test_seeded_record_kept_while_its_agent_runs(tmp_path, monkeypatch):
     checked = {}
     asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
     assert daemon.states.read_state("S")["state"] == "idle" and checked["S"] == 90
+
+
+def test_buried_agent_tab_is_seeded(tmp_path, monkeypatch):
+    # A tab hidden (buried) before the daemon started must be found too: else it is missing from
+    # the panel and from sessions.json, and a restart loses it.
+    import asyncio
+
+    monkeypatch.setattr(daemon.states, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon, "claude_session", lambda pid: {"pid": pid, "sessionId": SID, "cwd": "/w/x"})
+    app = type("A", (), {"terminal_windows": [Win([Sess("V", 50)])], "buried_sessions": [Sess("B", 51)]})()
+    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), {}))
+    assert daemon.states.read_state("B")["agent_session"] == SID
+    assert (tmp_path / "V.json").exists()

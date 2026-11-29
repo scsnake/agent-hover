@@ -237,3 +237,29 @@ def test_reopen_request_uses_only_the_offer(monkeypatch, tmp_path):
     (req_dir / "2.json").write_text(json.dumps({"action": "reopen_discard"}))
     asyncio.run(daemon.handle_requests(app, {}, {}, hidden=hidden, pins=pins, offer=offer, recs={}))
     assert offer.sessions == [] and not (tmp_path / "reopen.json").exists()
+
+
+def test_reopen_prefers_the_old_tab_and_leaves_other_old_tabs(monkeypatch, tmp_path):
+    # After a logout iTerm2 restores tabs with their old IDs. Two shells in one folder: each
+    # session goes back to its own tab, not to the first shell in that folder.
+    d = tmp_path / "scripts"
+    d.mkdir()
+    other, mine = FakeSession(path=str(d)), FakeSession(path=str(d))
+    front = FakeWindow([FakeTab(other), FakeTab(mine)])
+    app = FakeApp([front])
+    entries = [e(A, "o1", 0, cwd=str(d), tab=mine.session_id), e(B, "o1", 1, cwd=str(d), tab="GONE")]
+    reopen_in(app, entries, monkeypatch, tmp_path)
+    assert mine.typed[-1] == f"cd {d} && claude --resume {A}\n"
+    assert other.typed[-1] == f"cd {d} && claude --resume {B}\n"  # B's old tab is gone: folder match
+    # A third session whose old tab still exists elsewhere does not take "mine" by folder.
+    mine2, spare = FakeSession(path=str(d)), FakeSession(path=str(d))
+    front2 = FakeWindow([FakeTab(spare), FakeTab(mine2)])
+    app2 = FakeApp([front2])
+    reopen_in(app2, [e(C, "o1", 0, cwd=str(d)), e(A, "o1", 1, cwd=str(d), tab=mine2.session_id)],
+              monkeypatch, tmp_path)
+    assert spare.typed[-1].endswith(f"--resume {C}\n") and mine2.typed[-1].endswith(f"--resume {A}\n")
+
+
+def test_entry_saves_the_tab_id():
+    rec = {"agent": "claude", "agent_session": A, "cwd": "/x"}
+    assert reopen.entry(rec, "n", "W", 0, tab="T1")["tab"] == "T1"

@@ -66,98 +66,100 @@ def notify(title, text):
 
 
 async def seed_agents(app, known, checked):
-    """Add agent tabs (job claude/codex) that have no state file yet, and keep seeded Claude tabs
+    """Add agent tabs (job claude/codex), visible or buried, that have no state file yet, and keep seeded Claude tabs
     up to date from Claude's own session file (session ID, folder, busy / idle / waiting).
 
     known: the state records. checked: session -> jobPid already looked at, so a tab with no
     record is read again only when its job changes."""
     now = time.time()
-    for w in windows(app):
-        for t in w.tabs:
-            for s in t.all_sessions:
-                sid = s.session_id
-                rec = known.get(sid)
-                pid = await s.async_get_variable("jobPid")
-                reseed = False
-                if rec is not None and rec.get("event") != "seed":
-                    # The hooks report this tab. Safety net: a record from another agent, or
-                    # "ended", while an agent is the tab's foreground job (for example a nested
-                    # `claude -p` ended inside a Codex tab) must not hide that agent: seed it again.
-                    # Read the tab again when its job or the record's agent or state changes.
-                    key = (pid, rec.get("agent"), rec.get("state"))
-                    if checked.get(sid) == key:
-                        continue
-                    checked[sid] = key
-                    agent = detect_agent(await s.async_get_variable("processTitle"),
-                                         await s.async_get_variable("commandLine"))
-                    ended_long = rec.get("state") == states.ENDED and now - rec.get("ts", now) > ENDED_GRACE_S
-                    if not agent and rec.get("state") != states.ENDED:
-                        # No agent in the tab, but the record says one runs: it quit with no
-                        # SessionEnd (crash, kill). After AGENT_GONE_S, mark the record ended.
-                        # A Codex SessionEnd from its app-server kept the state: end it now.
-                        if now - rec.get("ts", now) > AGENT_GONE_S or rec.get("event") == "SessionEnd":
-                            if (states.read_state(sid) or {}).get("ts") == rec.get("ts"):
-                                states.write_state(sid, {**rec, "state": states.ENDED, "ts": now,
-                                                         "event": "agent_gone", "detail": ""})
-                                log("agent_gone", session=sid, agent=rec.get("agent"), was_state=rec.get("state"))
-                        else:
-                            checked.pop(sid, None)  # look again at the next scan
-                        continue
-                    if not agent or (agent == rec.get("agent") and not ended_long):
-                        if rec.get("state") == states.ENDED and not ended_long:
-                            checked.pop(sid, None)  # look again after the grace time
-                        continue
-                    log("reseed", session=sid, agent=agent, was_agent=rec.get("agent"), was_state=rec.get("state"))
-                    rec, reseed = None, True
-                    checked.pop(sid, None)
-                if rec is not None:
-                    # Did the agent quit? Look when the job changed, and at the first look of this run:
-                    # after a logout or reboot, iTerm2 restores the tab with the same ID and a new shell,
-                    # and the old seeded record must not keep a gone agent in the list.
-                    if checked.get(sid) != pid:
-                        if not detect_agent(await s.async_get_variable("processTitle"),
-                                            await s.async_get_variable("commandLine")):
-                            latest = states.read_state(sid) or {}
-                            if latest.get("event") == "seed":
-                                states.write_state(sid, {**latest, "state": states.ENDED, "ts": now,
-                                                         "event": "seed_end", "detail": ""})
-                                log("seed_end", session=sid)
-                            checked[sid] = pid
-                            continue
+    # Also the buried (hidden) tabs: an agent hidden by hand, or by an older run, must be known
+    # too, or it is missing from the panel and from the sessions saved for a reopen.
+    tabs = [s for w in windows(app) for t in w.tabs for s in t.all_sessions]
+    tabs += [] if ONLY_WINDOWS else list(getattr(app, "buried_sessions", []) or [])
+    for s in tabs:
+        sid = s.session_id
+        rec = known.get(sid)
+        pid = await s.async_get_variable("jobPid")
+        reseed = False
+        if rec is not None and rec.get("event") != "seed":
+            # The hooks report this tab. Safety net: a record from another agent, or
+            # "ended", while an agent is the tab's foreground job (for example a nested
+            # `claude -p` ended inside a Codex tab) must not hide that agent: seed it again.
+            # Read the tab again when its job or the record's agent or state changes.
+            key = (pid, rec.get("agent"), rec.get("state"))
+            if checked.get(sid) == key:
+                continue
+            checked[sid] = key
+            agent = detect_agent(await s.async_get_variable("processTitle"),
+                                 await s.async_get_variable("commandLine"))
+            ended_long = rec.get("state") == states.ENDED and now - rec.get("ts", now) > ENDED_GRACE_S
+            if not agent and rec.get("state") != states.ENDED:
+                # No agent in the tab, but the record says one runs: it quit with no
+                # SessionEnd (crash, kill). After AGENT_GONE_S, mark the record ended.
+                # A Codex SessionEnd from its app-server kept the state: end it now.
+                if now - rec.get("ts", now) > AGENT_GONE_S or rec.get("event") == "SessionEnd":
+                    if (states.read_state(sid) or {}).get("ts") == rec.get("ts"):
+                        states.write_state(sid, {**rec, "state": states.ENDED, "ts": now,
+                                                 "event": "agent_gone", "detail": ""})
+                        log("agent_gone", session=sid, agent=rec.get("agent"), was_state=rec.get("state"))
+                else:
+                    checked.pop(sid, None)  # look again at the next scan
+                continue
+            if not agent or (agent == rec.get("agent") and not ended_long):
+                if rec.get("state") == states.ENDED and not ended_long:
+                    checked.pop(sid, None)  # look again after the grace time
+                continue
+            log("reseed", session=sid, agent=agent, was_agent=rec.get("agent"), was_state=rec.get("state"))
+            rec, reseed = None, True
+            checked.pop(sid, None)
+        if rec is not None:
+            # Did the agent quit? Look when the job changed, and at the first look of this run:
+            # after a logout or reboot, iTerm2 restores the tab with the same ID and a new shell,
+            # and the old seeded record must not keep a gone agent in the list.
+            if checked.get(sid) != pid:
+                if not detect_agent(await s.async_get_variable("processTitle"),
+                                    await s.async_get_variable("commandLine")):
+                    latest = states.read_state(sid) or {}
+                    if latest.get("event") == "seed":
+                        states.write_state(sid, {**latest, "state": states.ENDED, "ts": now,
+                                                 "event": "seed_end", "detail": ""})
+                        log("seed_end", session=sid)
                     checked[sid] = pid
-                    if rec.get("agent") in ("claude", "codex", "agy"):
-                        new = (with_claude_session(rec, claude_session(pid), now) if rec["agent"] == "claude"
-                               else with_codex_session(rec, codex_main_rollout(pid)) if rec["agent"] == "codex"
-                               else with_agy_session(rec, agy_conversation(pid)))
-                        latest = states.read_state(sid) or {}
-                        if new != rec and latest.get("event") == "seed":  # a hook may have just written
-                            states.write_state(sid, new)
-                            if new.get("agent_session") != rec.get("agent_session"):
-                                log("seed_session", session=sid, agent_session=new.get("agent_session"))
                     continue
-                # A tab with no record: read again only when its job changes. ("no agent", pid), not
-                # the pid alone: a seeded tab whose state file went away must be seeded again.
-                if checked.get(sid) == ("no agent", pid):
-                    continue
-                checked[sid] = pid
-                agent = detect_agent(await s.async_get_variable("processTitle"),
-                                     await s.async_get_variable("commandLine"))
-                if not agent:
-                    checked[sid] = ("no agent", pid)
-                latest = states.read_state(sid) if reseed else None  # a hook may have just written it
-                if agent and (not states.state_path(sid).exists()
-                              or (reseed and (latest or {}).get("ts") == (known.get(sid) or {}).get("ts"))):
-                    rec = seed_record(sid, agent, await s.async_get_variable("autoName"),
-                                      await s.async_get_variable("path"), now)
-                    if agent == "claude":
-                        rec = with_claude_session(rec, claude_session(pid), now)
-                    elif agent == "codex":
-                        rec = with_codex_session(rec, codex_main_rollout(pid))
-                    elif agent == "agy":
-                        rec = with_agy_session({**rec, "state": states.IDLE}, agy_conversation(pid))
-                    states.write_state(sid, rec)
-                    log("seed", session=sid, agent=agent, state=rec["state"],
-                        agent_session=rec.get("agent_session"))
+            checked[sid] = pid
+            if rec.get("agent") in ("claude", "codex", "agy"):
+                new = (with_claude_session(rec, claude_session(pid), now) if rec["agent"] == "claude"
+                       else with_codex_session(rec, codex_main_rollout(pid)) if rec["agent"] == "codex"
+                       else with_agy_session(rec, agy_conversation(pid)))
+                latest = states.read_state(sid) or {}
+                if new != rec and latest.get("event") == "seed":  # a hook may have just written
+                    states.write_state(sid, new)
+                    if new.get("agent_session") != rec.get("agent_session"):
+                        log("seed_session", session=sid, agent_session=new.get("agent_session"))
+            continue
+        # A tab with no record: read again only when its job changes. ("no agent", pid), not
+        # the pid alone: a seeded tab whose state file went away must be seeded again.
+        if checked.get(sid) == ("no agent", pid):
+            continue
+        checked[sid] = pid
+        agent = detect_agent(await s.async_get_variable("processTitle"),
+                             await s.async_get_variable("commandLine"))
+        if not agent:
+            checked[sid] = ("no agent", pid)
+        latest = states.read_state(sid) if reseed else None  # a hook may have just written it
+        if agent and (not states.state_path(sid).exists()
+                      or (reseed and (latest or {}).get("ts") == (known.get(sid) or {}).get("ts"))):
+            rec = seed_record(sid, agent, await s.async_get_variable("autoName"),
+                              await s.async_get_variable("path"), now)
+            if agent == "claude":
+                rec = with_claude_session(rec, claude_session(pid), now)
+            elif agent == "codex":
+                rec = with_codex_session(rec, codex_main_rollout(pid))
+            elif agent == "agy":
+                rec = with_agy_session({**rec, "state": states.IDLE}, agy_conversation(pid))
+            states.write_state(sid, rec)
+            log("seed", session=sid, agent=agent, state=rec["state"],
+                agent_session=rec.get("agent_session"))
 
 
 def hot_update(hot_since, sid, state, cpu, now, cfg_pct, cfg_min):
@@ -584,8 +586,11 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
     window go to one window: the front window for the first, a new window for each other. A plain
     shell tab in the session's folder is used first (not the focused tab). Each tab runs cd and the
     resume command; a pin or hide comes back. Entries come from reopen.json, never from a request.
+    A session's own old tab (same iTerm2 ID, kept after a logout) is used first, when it is a plain
+    shell; another session's old tab is never taken by the folder match.
     Returns the (agent, agent session) keys handled, also the ones skipped (folder gone)."""
     shells = await plain_shells(app, recs, skip=focused)
+    own = {e.get("tab") for e in entries if e.get("tab")}  # old tabs: each kept for its own session
     used, todo, fresh, handled = set(), [], False, set()
     for group in reopen.groups(entries):
         window = None
@@ -596,8 +601,9 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
             if key[0] not in reopen.AGENTS or not states.UUID_RE.fullmatch(str(key[1])) or not Path(cwd).is_dir():
                 log("reopen_skip", agent=key[0], agent_session=key[1], cwd=cwd)
                 continue
-            match = next((x for x in shells if x[2] == cwd and (window is None or x[0].window_id == window.window_id)),
-                         None)
+            match = next((x for x in shells if e.get("tab") and x[1].session_id == e["tab"]), None)
+            match = match or next((x for x in shells if x[2] == cwd and x[1].session_id not in own
+                                   and (window is None or x[0].window_id == window.window_id)), None)
             if match is not None:
                 shells.remove(match)
                 window, session = window or match[0], match[1]
@@ -940,7 +946,7 @@ async def run(conn, args):
                 window, index = (where[sid][0].window_id, where[sid][3]) if sid in where else (
                     ours.get(sid, {}).get("window", ""), ours.get(sid, {}).get("index", 0))
                 e = reopen.entry(real.get(sid, recs[sid]), names.get(sid), window, index,
-                                 pinned=sid in pins, hidden=hidden[sid] if sid in hidden else None)
+                                 pinned=sid in pins, hidden=hidden[sid] if sid in hidden else None, tab=sid)
                 if e:
                     saved.append(e)
             saved.sort(key=lambda e: (order.get(e["window"], len(order)), e["window"], e["index"]))

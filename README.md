@@ -106,7 +106,7 @@ The daemon checks once per second.
 - **Never hidden:** the tab you use, the selected tab of each window, waiting tabs, pinned tabs, the last tab of a window, tabs with split panes. **Hide now** overrides the first two.
 - **No surprises while you type:** an automatic unbury waits until no key was pressed for 3 s. Afterwards, the window you typed in gets the keyboard back.
 
-Agent tabs that started before the install are found by their job name (`claude`, `codex`) within 5 s.
+Agent tabs that started before the install are found by their job name (`claude`, `codex`) within 5 s, also hidden (buried) tabs. After a reopen, a session goes back to its own old tab (iTerm2 keeps the tab ID after a logout) when that tab is a plain shell.
 
 Other tabs (shells, SSH, other programs) are never touched.
 

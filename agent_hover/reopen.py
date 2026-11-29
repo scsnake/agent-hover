@@ -29,13 +29,16 @@ CANCEL_LINE = "\x03"  # Ctrl-C: a reused shell drops a line typed but not run
 SHELLS = {"zsh", "bash", "fish", "sh", "dash", "tcsh", "csh", "ksh", "nu", "login"}
 
 
-def entry(rec, name, window, index, pinned=False, hidden=None):
-    """One open session to save, or None if it cannot be resumed (no agent session yet, agy)."""
+def entry(rec, name, window, index, pinned=False, hidden=None, tab=None):
+    """One open session to save, or None if it cannot be resumed (no agent session yet, agy).
+    tab: its iTerm2 session ID; iTerm2 keeps it when it restores the tab after a logout."""
     agent, aid = rec.get("agent"), rec.get("agent_session")
     if agent not in AGENTS or not isinstance(aid, str) or not states.UUID_RE.fullmatch(aid):
         return None
     out = {"agent": agent, "agent_session": aid, "cwd": rec.get("cwd") or "", "name": name or "",
            "window": str(window), "index": index}
+    if tab:
+        out["tab"] = tab
     if pinned:
         out["pinned"] = True
     if hidden is not None:
