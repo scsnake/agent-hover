@@ -322,9 +322,56 @@ def recent_transcripts(days):
                 yield agent, p, mtime
 
 
-def resume_command(agent, session_id, cwd):
-    """The resume command, with the options the session started with (see commands.py)."""
-    run = shlex.join(commands.resume_words(agent, session_id))
+def last_model(agent, agent_session, chunk=1024 * 1024):
+    """The model the session used last, from its transcript, or None. Claude: the last answer of
+    the main agent (not a subagent line, not "<synthetic>"). Codex: the last turn_context. Reads
+    back from the end of the file, chunk by chunk."""
+    path = transcript(agent, agent_session)
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            end, rest = f.tell(), b""
+            while end > 0:
+                begin = max(0, end - chunk)
+                f.seek(begin)
+                data = f.read(end - begin) + rest
+                lines = data.split(b"\n")
+                rest = lines.pop(0) if begin > 0 else b""  # may be cut: read it with the next chunk
+                for line in reversed(lines):
+                    model = _line_model(agent, line)
+                    if model:
+                        return model
+                end = begin
+            return _line_model(agent, rest)
+    except OSError:
+        return None
+
+
+def _line_model(agent, line):
+    if b'"model"' not in line:
+        return None
+    try:
+        r = json.loads(line)
+    except ValueError:
+        return None
+    if agent == "claude":
+        msg = r.get("message")
+        if r.get("type") != "assistant" or r.get("isSidechain") or not isinstance(msg, dict):
+            return None
+        model = msg.get("model")
+    else:
+        p = r.get("payload")
+        model = p.get("model") if r.get("type") == "turn_context" and isinstance(p, dict) else None
+    return model if isinstance(model, str) and model and not model.startswith("<") else None
+
+
+def resume_command(agent, session_id, cwd, model=True):
+    """The resume command, with the options the session started with (see commands.py). model:
+    use the model the session used last in place of the saved one (reads the transcript; False
+    for a long list)."""
+    run = shlex.join(commands.resume_words(agent, session_id, last_model(agent, session_id) if model else None))
     return f"cd {shlex.quote(cwd)} && {run}" if cwd else run
 
 
@@ -351,7 +398,7 @@ def closed_sessions(days, live_ids, live_names=()):
         if (agent, name) in live_names:
             continue
         out.append({"agent": agent, "agent_session": session_id, "name": name, "cwd": cwd, "last": mtime,
-                    "resume": resume_command(agent, session_id, cwd), "path": path})
+                    "resume": resume_command(agent, session_id, cwd, model=False), "path": path})
     return sorted(out, key=lambda c: -c["last"])
 
 
@@ -379,6 +426,7 @@ def search_closed(keyword, chat=False, days=None, tabs=None):
                 where.append("chat")
         if where:
             c = {key: v for key, v in c.items() if key != "path"}
+            c["resume"] = resume_command(c["agent"], c["agent_session"], c["cwd"])  # with its last model
             out.append({**c, "where": where, "snippet": snip, "chat_hits": hits})
             if len(out) >= CLOSED_LIMIT:
                 break

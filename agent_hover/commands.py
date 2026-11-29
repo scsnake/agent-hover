@@ -10,6 +10,7 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -120,13 +121,36 @@ def agent_index(agent, argv):
     return None
 
 
-def resume_args(agent, argv):
-    """The options of an agent's command line that a resume repeats, in their order."""
+MODEL_OPTIONS = {"claude": {"--model"}, "codex": {"-m", "--model"}}
+MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,79}")
+
+
+def same_model(saved, used):
+    """True if the saved --model value already names the model the session used last: the same
+    ID, the same with a suffix such as [1m] (Claude's 1M context), or an alias in it (opus)."""
+    base = re.sub(r"\[[^\]]*\]$", "", saved)
+    return used == base or bool(re.fullmatch(r"[a-z]+", base) and f"-{base}-" in f"-{used}-")
+
+
+def resume_args(agent, argv, model=None):
+    """The options of an agent's command line that a resume repeats, in their order. model: the
+    model the session used last (its transcript); it replaces the --model / -m value when they
+    differ (a /model change inside the session). No model option: none is added."""
     i = agent_index(agent, argv)
     if i is None or agent not in TABLES:
         return []
     drop = TABLES[agent][3]
-    return [w for name, group in option_groups(agent, argv[i + 1:]) if name and name not in drop for w in group]
+    use = model if model and MODEL_NAME_RE.fullmatch(model) else None
+    out = []
+    for name, group in option_groups(agent, argv[i + 1:]):
+        if not name or name in drop:
+            continue
+        if use and name in MODEL_OPTIONS.get(agent, ()):
+            saved = group[0].split("=", 1)[1] if "=" in group[0] else group[0][2:] if len(group) == 1 else group[-1]
+            if not same_model(saved, use):
+                group = [name, use]
+        out += group
+    return out
 
 
 def load():
@@ -197,10 +221,11 @@ def remember_from_hook(agent, session_id, pid):
             return
 
 
-def resume_words(agent, session_id):
-    """The resume command for a session as a word list, with its saved options."""
+def resume_words(agent, session_id, model=None):
+    """The resume command for a session as a word list, with its saved options (and the model it
+    used last in place of the saved one, see resume_args)."""
     saved = load().get(session_id) or {}
-    opts = resume_args(agent, saved.get("argv")) if saved.get("agent") == agent else []
+    opts = resume_args(agent, saved.get("argv"), model) if saved.get("agent") == agent else []
     if agent == "claude":
         return ["claude", *opts, "--resume", session_id]
     return ["codex", "resume", *opts, session_id]

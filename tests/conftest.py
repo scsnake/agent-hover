@@ -27,3 +27,13 @@ def no_real_agent_config(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(config_edit, "AGY_FILE", away / "gemini-config" / "hooks.json")
     monkeypatch.setattr(config_edit, "AGY_SETTINGS", away / "agy-settings.json")
     monkeypatch.setattr(quota, "CORALLINE", away / "coralline")
+
+
+@pytest.fixture(autouse=True)
+def no_real_transcripts(monkeypatch, tmp_path_factory):
+    """Transcript lookups (resume model, titles) must never read the real ~/.claude or ~/.codex:
+    a test session ID can match a real transcript there."""
+    from agent_hover import search
+    away = tmp_path_factory.mktemp("no-real-transcripts")
+    monkeypatch.setattr(search, "CLAUDE_PROJECTS", away / "claude-projects")
+    monkeypatch.setattr(search, "CODEX_SESSIONS", away / "codex-sessions")

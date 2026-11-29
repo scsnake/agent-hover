@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 
@@ -81,3 +82,65 @@ def test_remember_together_keeps_both(monkeypatch, tmp_path):
     [th.start() for th in threads]
     [th.join() for th in threads]
     assert set(real_load()) == set(sids)
+
+
+def test_resume_uses_the_last_model_in_place_of_the_saved_one():
+    used = "claude-fable-5-2"
+    argv = ["claude", "--model", "claude-opus-5-5", "--effort", "high"]
+    assert commands.resume_args("claude", argv, used) == ["--model", used, "--effort", "high"]
+    assert commands.resume_args("claude", ["claude", "--model=claude-opus-5-5"], used) == ["--model", used]
+    assert commands.resume_args("claude", argv) == argv[1:]  # no transcript model: as saved
+    # The same model: the saved value stays (the 1M-context suffix, an alias).
+    assert commands.resume_args("claude", ["claude", "--model", "claude-opus-5-5[1m]"], "claude-opus-5-5") == [
+        "--model", "claude-opus-5-5[1m]"]
+    assert commands.resume_args("claude", ["claude", "--model", "opus"], "claude-opus-5-5") == ["--model", "opus"]
+    assert commands.resume_args("claude", ["claude", "--model", "opus"], used) == ["--model", used]
+    # No model option at start: none is added.
+    assert commands.resume_args("claude", ["claude", "--effort", "low"], used) == ["--effort", "low"]
+    # A strange value from a transcript is not used.
+    assert commands.resume_args("claude", argv, "<synthetic>") == argv[1:]
+    assert commands.resume_args("claude", argv, "x; rm -rf ~") == argv[1:]
+
+
+def test_codex_resume_uses_the_last_model():
+    for argv in (["codex", "-m", "gpt-a", "-s", "read-only"], ["codex", "-mgpt-a", "-s", "read-only"],
+                 ["codex", "--model=gpt-a", "-s", "read-only"]):
+        name = "--model" if argv[1].startswith("--") else "-m"
+        assert commands.resume_args("codex", argv, "gpt-b") == [name, "gpt-b", "-s", "read-only"]
+    assert commands.resume_args("codex", ["codex", "-m", "gpt-b"], "gpt-b") == ["-m", "gpt-b"]
+
+
+def test_last_model_from_transcripts(monkeypatch, tmp_path):
+    claude_dir, codex_dir = tmp_path / "claude" / "-w-app", tmp_path / "codex" / "2026" / "11" / "29"
+    claude_dir.mkdir(parents=True)
+    codex_dir.mkdir(parents=True)
+    monkeypatch.setattr(search, "CLAUDE_PROJECTS", tmp_path / "claude")
+    monkeypatch.setattr(search, "CODEX_SESSIONS", tmp_path / "codex")
+
+    def line(**r):
+        return json.dumps(r) + "\n"
+    (claude_dir / f"{SID}.jsonl").write_text(
+        line(type="assistant", message={"model": "claude-opus-5-5"})
+        + line(type="user", message={"content": "pad " * 300})
+        + line(type="assistant", message={"model": "claude-fable-5-2"})
+        + line(type="assistant", isSidechain=True, message={"model": "claude-haiku-5-5"})  # a subagent
+        + line(type="assistant", message={"model": "<synthetic>"})  # an error message
+        + line(type="summary", summary="x"))
+    assert search.last_model("claude", SID) == "claude-fable-5-2"
+    assert search.last_model("claude", SID, chunk=64) == "claude-fable-5-2"  # lines cut by chunk edges
+    (codex_dir / f"rollout-2026-11-29T10-00-00-{CX}.jsonl").write_text(
+        line(type="session_meta", payload={"model_provider": "openai"})
+        + line(type="turn_context", payload={"model": "gpt-a", "effort": "high"})
+        + line(type="turn_context", payload={"model": "gpt-b", "effort": "high"})
+        + line(type="response_item", payload={"type": "message"}))
+    assert search.last_model("codex", CX, chunk=50) == "gpt-b"
+    assert search.last_model("claude", "6d44ce41-6712-4ff3-8cb0-c682a7a20711") is None  # no transcript
+
+
+def test_resume_command_takes_the_model_from_the_transcript(monkeypatch, tmp_path):
+    monkeypatch.setattr(commands, "COMMANDS", tmp_path / "commands.json")
+    monkeypatch.setattr(commands, "process_argv", lambda pid: ["claude", "--model", "claude-opus-5-5", "--effort", "high"])
+    commands.remember({SID: ("claude", 10)}, now=1000.0)
+    monkeypatch.setattr(search, "last_model", lambda agent, sid: "claude-fable-5-2")
+    assert search.resume_command("claude", SID, "") == f"claude --model claude-fable-5-2 --effort high --resume {SID}"
+    assert search.resume_command("claude", SID, "", model=False) == f"claude --model claude-opus-5-5 --effort high --resume {SID}"
