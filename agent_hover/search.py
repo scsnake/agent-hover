@@ -323,12 +323,18 @@ def recent_transcripts(days):
 
 
 def last_model(agent, agent_session, chunk=1024 * 1024):
-    """The model the session used last, from its transcript, or None. Claude: the last answer of
-    the main agent (not a subagent line, not "<synthetic>"). Codex: the last turn_context. Reads
-    back from the end of the file, chunk by chunk."""
+    """The model the session used last, from its transcript, or None (see last_settings)."""
+    return last_settings(agent, agent_session, chunk)[0]
+
+
+def last_settings(agent, agent_session, chunk=1024 * 1024):
+    """(model, effort) the session used last, from its transcript; None for each not found.
+    Claude: the model of the last answer of the main agent (not a subagent line, not
+    "<synthetic>"); its effort is not in the transcript. Codex: model and effort of the last
+    turn_context. Reads back from the end of the file, chunk by chunk."""
     path = transcript(agent, agent_session)
     if not path:
-        return None
+        return None, None
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -340,22 +346,24 @@ def last_model(agent, agent_session, chunk=1024 * 1024):
                 lines = data.split(b"\n")
                 rest = lines.pop(0) if begin > 0 else b""  # may be cut: read it with the next chunk
                 for line in reversed(lines):
-                    model = _line_model(agent, line)
-                    if model:
-                        return model
+                    found = _line_settings(agent, line)
+                    if found:
+                        return found
                 end = begin
-            return _line_model(agent, rest)
+            return _line_settings(agent, rest) or (None, None)
     except OSError:
-        return None
+        return None, None
 
 
-def _line_model(agent, line):
+def _line_settings(agent, line):
+    """(model, effort) of one transcript line, or None if it is not a line that names them."""
     if b'"model"' not in line:
         return None
     try:
         r = json.loads(line)
     except ValueError:
         return None
+    effort = None
     if agent == "claude":
         msg = r.get("message")
         if r.get("type") != "assistant" or r.get("isSidechain") or not isinstance(msg, dict):
@@ -363,15 +371,20 @@ def _line_model(agent, line):
         model = msg.get("model")
     else:
         p = r.get("payload")
-        model = p.get("model") if r.get("type") == "turn_context" and isinstance(p, dict) else None
-    return model if isinstance(model, str) and model and not model.startswith("<") else None
+        if r.get("type") != "turn_context" or not isinstance(p, dict):
+            return None
+        model, effort = p.get("model"), p.get("effort")
+    if not isinstance(model, str) or not model or model.startswith("<"):
+        return None
+    return model, effort if isinstance(effort, str) and effort else None
 
 
 def resume_command(agent, session_id, cwd, model=True):
     """The resume command, with the options the session started with (see commands.py). model:
-    use the model the session used last in place of the saved one (reads the transcript; False
-    for a long list)."""
-    run = shlex.join(commands.resume_words(agent, session_id, last_model(agent, session_id) if model else None))
+    use the model (and Codex effort) the session used last in place of the saved ones (reads the
+    transcript; False for a long list)."""
+    used = last_settings(agent, session_id) if model else (None, None)
+    run = shlex.join(commands.resume_words(agent, session_id, *used))
     return f"cd {shlex.quote(cwd)} && {run}" if cwd else run
 
 

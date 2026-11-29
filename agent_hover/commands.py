@@ -90,9 +90,10 @@ def option_groups(agent, words):
         if not word.startswith("-") or word == "-":
             out.append((None, [word]))
             continue
-        name, attached = (word.split("=", 1)[0], True) if "=" in word else (word, False)
-        if not attached and not name.startswith("--") and len(name) > 2 and name[:2] in value:
-            name, attached = name[:2], True  # -mgpt-5
+        if not word.startswith("--") and len(word) > 2 and word[:2] in value:
+            name, attached = word[:2], True  # -mgpt-5, -cmodel_reasoning_effort=low (before the "=" split)
+        else:
+            name, attached = (word.split("=", 1)[0], True) if "=" in word else (word, False)
         group = [word]
         if not attached:
             if name in value and k < len(words):
@@ -123,6 +124,18 @@ def agent_index(agent, argv):
 
 MODEL_OPTIONS = {"claude": {"--model"}, "codex": {"-m", "--model"}}
 MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,79}")
+EFFORT_RE = re.compile(r"[a-z]{1,20}")  # Codex reasoning effort: minimal, low, medium, high, xhigh, ...
+EFFORT_KEY = "model_reasoning_effort"
+
+
+def option_value(group):
+    """The value of one option group: "--model x", "--model=x", "-mx", "-c key=v" -> x / key=v."""
+    if len(group) > 1:
+        return group[-1]
+    word = group[0]
+    if word.startswith("--"):
+        return word.split("=", 1)[1] if "=" in word else ""
+    return word[2:].removeprefix("=")
 
 
 # Claude Code model aliases -> the model families they can run (opusplan: Opus to plan, else Sonnet).
@@ -141,23 +154,30 @@ def same_model(agent, saved, used):
     return any(f"-{family}-" in f"-{used}-" for family in families)
 
 
-def resume_args(agent, argv, model=None):
+def resume_args(agent, argv, model=None, effort=None):
     """The options of an agent's command line that a resume repeats, in their order. model: the
     model the session used last (its transcript); it replaces the --model / -m value when they
-    differ (a /model change inside the session). No model option: none is added."""
+    differ (a /model change inside the session). effort (Codex): the reasoning effort of its last
+    turn; it replaces the value of a -c / --config model_reasoning_effort=... option. An option
+    that was not on the command line is not added."""
     i = agent_index(agent, argv)
     if i is None or agent not in TABLES:
         return []
     drop = TABLES[agent][3]
     use = model if model and MODEL_NAME_RE.fullmatch(model) else None
+    use_effort = effort if agent == "codex" and effort and EFFORT_RE.fullmatch(effort) else None
     out = []
     for name, group in option_groups(agent, argv[i + 1:]):
         if not name or name in drop:
             continue
         if use and name in MODEL_OPTIONS.get(agent, ()):
-            saved = group[0].split("=", 1)[1] if "=" in group[0] else group[0][2:] if len(group) == 1 else group[-1]
-            if not same_model(agent, saved, use):
+            if not same_model(agent, option_value(group), use):
                 group = [name, use]
+        elif use_effort and name in ("-c", "--config"):
+            key, eq, saved = option_value(group).partition("=")
+            if key.strip() == EFFORT_KEY and eq and saved.strip().strip("'\"") != use_effort:
+                quote = '"' if saved.strip()[:1] in ("'", '"') else ""
+                group = [name, f"{EFFORT_KEY}={quote}{use_effort}{quote}"]
         out += group
     return out
 
@@ -230,11 +250,11 @@ def remember_from_hook(agent, session_id, pid):
             return
 
 
-def resume_words(agent, session_id, model=None):
-    """The resume command for a session as a word list, with its saved options (and the model it
-    used last in place of the saved one, see resume_args)."""
+def resume_words(agent, session_id, model=None, effort=None):
+    """The resume command for a session as a word list, with its saved options (and the model and
+    Codex effort it used last in place of the saved ones, see resume_args)."""
     saved = load().get(session_id) or {}
-    opts = resume_args(agent, saved.get("argv"), model) if saved.get("agent") == agent else []
+    opts = resume_args(agent, saved.get("argv"), model, effort) if saved.get("agent") == agent else []
     if agent == "claude":
         return ["claude", *opts, "--resume", session_id]
     return ["codex", "resume", *opts, session_id]

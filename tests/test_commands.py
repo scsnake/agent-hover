@@ -147,6 +147,8 @@ def test_last_model_from_transcripts(monkeypatch, tmp_path):
         + line(type="turn_context", payload={"model": "gpt-b", "effort": "high"})
         + line(type="response_item", payload={"type": "message"}))
     assert search.last_model("codex", CX, chunk=50) == "gpt-b"
+    assert search.last_settings("codex", CX, chunk=50) == ("gpt-b", "high")
+    assert search.last_settings("claude", SID) == ("claude-fable-5-2", None)  # Claude: no effort in it
     assert search.last_model("claude", "6d44ce41-6712-4ff3-8cb0-c682a7a20711") is None  # no transcript
 
 
@@ -154,6 +156,36 @@ def test_resume_command_takes_the_model_from_the_transcript(monkeypatch, tmp_pat
     monkeypatch.setattr(commands, "COMMANDS", tmp_path / "commands.json")
     monkeypatch.setattr(commands, "process_argv", lambda pid: ["claude", "--model", "claude-opus-5-5", "--effort", "high"])
     commands.remember({SID: ("claude", 10)}, now=1000.0)
-    monkeypatch.setattr(search, "last_model", lambda agent, sid: "claude-fable-5-2")
+    monkeypatch.setattr(search, "last_settings", lambda agent, sid: ("claude-fable-5-2", None))
     assert search.resume_command("claude", SID, "") == f"claude --model claude-fable-5-2 --effort high --resume {SID}"
     assert search.resume_command("claude", SID, "", model=False) == f"claude --model claude-opus-5-5 --effort high --resume {SID}"
+
+
+
+def test_codex_resume_uses_the_last_effort():
+    for opt, saved, want in (["-c", "model_reasoning_effort=low", "model_reasoning_effort=high"],
+                             ["--config", 'model_reasoning_effort="low"', 'model_reasoning_effort="high"'],
+                             ["-c", "model_reasoning_effort='low'", 'model_reasoning_effort="high"']):
+        argv = ["codex", "-m", "gpt-a", opt, saved, "-c", "other=1"]
+        assert commands.resume_args("codex", argv, "gpt-a", "high") == ["-m", "gpt-a", opt, want, "-c", "other=1"]
+    # The attached forms, and the same effort (no change).
+    assert commands.resume_args("codex", ["codex", "-cmodel_reasoning_effort=low"], None, "high") == [
+        "-c", "model_reasoning_effort=high"]
+    assert commands.resume_args("codex", ["codex", "--config=model_reasoning_effort=low"], None, "high") == [
+        "--config", "model_reasoning_effort=high"]
+    same = ["codex", "-c", "model_reasoning_effort=high"]
+    assert commands.resume_args("codex", same, None, "high") == same[1:]
+    # No effort option at start: none is added. A strange value is not used. Claude: not touched.
+    assert commands.resume_args("codex", ["codex", "-m", "gpt-a"], None, "high") == ["-m", "gpt-a"]
+    assert commands.resume_args("codex", ["codex", "-c", "model_reasoning_effort=low"], None, "x;y") == [
+        "-c", "model_reasoning_effort=low"]
+    assert commands.resume_args("claude", ["claude", "--effort", "low"], None, "high") == ["--effort", "low"]
+
+
+def test_codex_resume_command_takes_model_and_effort(monkeypatch, tmp_path):
+    monkeypatch.setattr(commands, "COMMANDS", tmp_path / "commands.json")
+    monkeypatch.setattr(commands, "process_argv",
+                        lambda pid: ["codex", "-m", "gpt-a", "-c", "model_reasoning_effort=low"])
+    commands.remember({CX: ("codex", 12)}, now=1000.0)
+    monkeypatch.setattr(search, "last_settings", lambda agent, sid: ("gpt-b", "xhigh"))
+    assert search.resume_command("codex", CX, "") == f"codex resume -m gpt-b -c model_reasoning_effort=xhigh {CX}"
