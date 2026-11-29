@@ -21,7 +21,7 @@ from pathlib import Path
 
 import iterm2
 
-from agent_hover import agents, commands, marks, quota, remote, reopen, search, states, subagents
+from agent_hover import agents, commands, marks, quota, remote, reopen, search, sleeps, states, subagents
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, detect_agent, process_table, seed_record, title_state,
@@ -201,10 +201,16 @@ def load_update():
     return data if isinstance(data, dict) else {}
 
 
-def write_panel(rows, apply, update=False, reopen_offer=None):
+def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None):
     """Snapshot for the hover panel: visible agent tabs by group, buried ones last. reopen_offer:
-    sessions open before a restart, for the panel's reopen line (reopen.Offer.panel)."""
+    sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
+    sleeps.Sleeps.asleep; each row gets asleep_s, the time the Mac slept since its last event,
+    which the panel leaves out of the idle time that folds a row."""
     rows.sort(key=lambda r: (r["buried"], GROUP_ORDER.get(r["state"], 9), -r["since"]))
+    if asleep is not None:
+        now = time.time()
+        for r in rows:
+            r["asleep_s"] = round(asleep(r.get("last") or r["since"], now))
     states.HOME.mkdir(parents=True, exist_ok=True)
     tmp = PANEL_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps({"ts": time.time(), "apply": apply, "update": update, "rows": rows,
@@ -788,6 +794,12 @@ async def run(conn, args):
     hidden = load_hidden()  # session -> its state when the person hid it (panel): buried until that changes
     # The sessions open before a restart: saved each change; offered once at a start (reopen.py).
     saver, offer = reopen.Recorder(), reopen.Offer()
+    # Time the Mac slept (lid closed): idle times leave it out (sleeps.py).
+    slept = sleeps.Sleeps()
+    last_sleep = sleeps.kernel_last_sleep()
+    if last_sleep:
+        slept.add(*last_sleep)
+    slept.observe(time.time())
     offer.expire(started)
     reopen_on = not (isinstance(states.load_config().get("daemon"), dict)
                      and states.load_config()["daemon"].get("reopen") is False)
@@ -821,6 +833,9 @@ async def run(conn, args):
             now = time.time()
             t0 = time.monotonic()
             parts = {}  # seconds per part of this tick, logged only when the tick is slow
+            found = slept.observe(now)
+            if found:
+                log("slept", start=round(found[0], 1), end=round(found[1], 1), s=round(found[1] - found[0]))
             await app.async_refresh()
             await focus.refresh(app)
             parts["refresh"] = time.monotonic() - t0
@@ -1111,9 +1126,9 @@ async def run(conn, args):
                           "unseen": recs[sid]["state"] == states.DONE and not focus.has(sid)
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),
-                        reopen_offer=offer.panel() if reopen_on else None)
+                        reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep)
 
-            d = decide(tabs, now, cfg, focus.changed_ts, counts)
+            d = decide(tabs, now, cfg, focus.changed_ts, counts, asleep=slept.asleep)
             for sid in release:
                 d.unbury.append(sid)
                 d.reasons[sid] = "raise: agent ended or state unknown"

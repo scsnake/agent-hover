@@ -47,7 +47,7 @@ def must_show(t):
             or (t.state == DONE and not seen(t)))
 
 
-def parkable(t, now, cfg):
+def parkable(t, now, cfg, asleep=None):
     if must_show(t):
         return False
     if t.hidden:  # shown again although hidden (an iTerm2 restore shows every tab): bury it again
@@ -55,7 +55,9 @@ def parkable(t, now, cfg):
     # Time from the later of "the person left the tab" and "the state began". So a tab that
     # just came back (done) and went to working again (a background subagent) gets a new
     # working_park_s, and is not buried again at once.
-    since = now - max(t.last_focus_ts, t.state_since or t.state_ts)
+    # Time the Mac slept (lid closed) is not idle time: asleep(t0, t1) gives it (sleeps.py).
+    start = max(t.last_focus_ts, t.state_since or t.state_ts)
+    since = now - start - (asleep(start, now) if asleep else 0.0)
     if t.state == WORKING:  # by default only the n_active limit parks a working tab
         return cfg.working_park_s > 0 and since > cfg.working_park_s
     if t.state in (DONE, IDLE):
@@ -67,8 +69,9 @@ def parkable(t, now, cfg):
 PARK_ORDER = {IDLE: 0, DONE: 1, WORKING: 2}
 
 
-def decide(tabs, now, cfg, last_focus_change_ts, window_tab_counts):
-    """window_tab_counts: visible tabs per window, agent tabs or not (a window must keep one)."""
+def decide(tabs, now, cfg, last_focus_change_ts, window_tab_counts, asleep=None):
+    """window_tab_counts: visible tabs per window, agent tabs or not (a window must keep one).
+    asleep(t0, t1): seconds the Mac slept between two times; idle times leave them out."""
     d = Decision()
     if now - last_focus_change_ts < cfg.settle_s:
         return d
@@ -78,7 +81,7 @@ def decide(tabs, now, cfg, last_focus_change_ts, window_tab_counts):
             d.reasons[t.session] = f"raise: {t.state}"
     visible = [t for t in tabs if not t.buried]
     for t in visible:
-        if parkable(t, now, cfg):
+        if parkable(t, now, cfg, asleep):
             d.bury.append(t.session)
             d.reasons[t.session] = f"park: {t.state}"
     remaining = [t for t in visible if t.session not in d.bury]

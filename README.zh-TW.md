@@ -101,7 +101,7 @@
 背景程式每秒檢查一次。
 
 - **回來：** 代理在**等你**，或已**完成**但你還沒看過。代理結束時也會回來。
-- **隱藏：** **已完成**（看過）或**閒置**的分頁，在 20 分鐘後。**工作中**的分頁只會因下方的 N 上限而隱藏（設定 `daemon.working_park_s` 可讓它在你離開該秒數後也隱藏）。
+- **隱藏：** **已完成**（看過）或**閒置**的分頁，在 20 分鐘後。**工作中**的分頁只會因下方的 N 上限而隱藏（設定 `daemon.working_park_s` 可讓它在你離開該秒數後也隱藏）。Mac 睡眠（闔上螢幕）的時間不算閒置時間，這裡和收合舊分頁（`panel.fold_idle_h`、`panel.fold_waiting_h`）都一樣。清單中的「ago」時間仍是實際經過的時間。
 - **分頁太多：** 顯示的代理分頁超過 N（5）個時，先隱藏閒置的，再來是已完成的，最後是工作中的。
 - **永不隱藏：** 你正在用的分頁、每個視窗目前選取的分頁、等待中的分頁、釘選的分頁、視窗的最後一個分頁、有分割窗格的分頁。**Hide now** 可略過前兩項。
 - **打字時不打擾：** 自動叫回分頁前，會等到 3 秒內沒有按鍵。之後，你打字的視窗會拿回鍵盤焦點。
@@ -272,6 +272,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<分頁>.json
 | `agent_hover/rules.py` | 何時隱藏與叫回（純邏輯） |
 | `agent_hover/marks.py` | 釘選與隱藏，依分頁與代理工作階段 ID 保存（`pins.json`、`hidden.json`） |
 | `agent_hover/reopen.py` | 保存開著的工作階段，供重新啟動後還原（`sessions.json`、`reopen.json`） |
+| `agent_hover/sleeps.py` | Mac 睡眠（闔上螢幕）的時間，不計入閒置時間（`sleeps.json`） |
 | `agent_hover/daemon.py` | iTerm2 背景程式 |
 | `agent_hover/search.py` | 依名稱、資料夾、對話搜尋；從對話紀錄讀出模型 |
 | `agent_hover/config_edit.py` | 安裝、移除、還原 hook 項目 |

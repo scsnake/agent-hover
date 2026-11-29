@@ -117,6 +117,7 @@ struct Row: Decodable {
     let quota: Quota?      // the agent's usage limits (daemon quota.py), as of quota.ts
     let status: AgentStatus?  // model, effort and context use of the agent session (quota.py)
     let subagents: Subagents? // the session's subagents (subagents.py)
+    let asleep_s: Double?  // time the Mac slept since `last` (lid closed): not idle time (sleeps.py)
 }
 
 struct Subagents: Decodable {
@@ -2171,7 +2172,8 @@ final class Controller: NSObject, NSSearchFieldDelegate {
     /// question left unanswered for more than fold_waiting_h hours (an abandoned session).
     func isStale(_ r: Row) -> Bool {
         guard r.pinned != true && r.unseen != true else { return false }
-        let hours = (Date().timeIntervalSince1970 - (r.last ?? r.since)) / 3600
+        // Time the Mac slept (lid closed) does not count: a night away does not fold the list.
+        let hours = (Date().timeIntervalSince1970 - (r.last ?? r.since) - (r.asleep_s ?? 0)) / 3600
         if r.state == "waiting" { return foldWaitingH > 0 && hours > foldWaitingH }
         return foldIdleH > 0 && ["done", "idle", "ended"].contains(r.state) && hours > foldIdleH
     }

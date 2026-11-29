@@ -101,7 +101,7 @@ The same search works in a terminal: `./run.sh search [--chat] [--closed] WORD`.
 The daemon checks once per second.
 
 - **Comes back:** the agent **waits** for you, or is **done** and you did not look at it yet. Also when its agent ends.
-- **Hidden:** a **done** (seen) or **idle** tab after 20 min. A **working** tab is hidden only by the N limit below (set `daemon.working_park_s` to also hide it that many seconds after you leave it).
+- **Hidden:** a **done** (seen) or **idle** tab after 20 min. A **working** tab is hidden only by the N limit below (set `daemon.working_park_s` to also hide it that many seconds after you leave it). Time the Mac sleeps (lid closed) does not count as idle time, here and for the fold of stale tabs (`panel.fold_idle_h`, `panel.fold_waiting_h`). The "ago" times in the list are clock times.
 - **Too many tabs:** when more than N (5) agent tabs are visible, idle tabs go first, then done, then working.
 - **Never hidden:** the tab you use, the selected tab of each window, waiting tabs, pinned tabs, the last tab of a window, tabs with split panes. **Hide now** overrides the first two.
 - **No surprises while you type:** an automatic unbury waits until no key was pressed for 3 s. Afterwards, the window you typed in gets the keyboard back.
@@ -272,6 +272,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<tab>.json
 | `agent_hover/rules.py` | When to bury and unbury (pure logic) |
 | `agent_hover/marks.py` | Pins and hides, kept by tab and agent session ID (`pins.json`, `hidden.json`) |
 | `agent_hover/reopen.py` | Open sessions saved for a reopen after a restart (`sessions.json`, `reopen.json`) |
+| `agent_hover/sleeps.py` | Time the Mac slept (lid closed), left out of idle times (`sleeps.json`) |
 | `agent_hover/daemon.py` | The iTerm2 daemon |
 | `agent_hover/search.py` | Search by name, folder, chat text; model from the transcript |
 | `agent_hover/config_edit.py` | Install, uninstall and restore of the hook entries |
