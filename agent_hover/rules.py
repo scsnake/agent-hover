@@ -32,6 +32,7 @@ class Decision:
     bury: list = field(default_factory=list)
     unbury: list = field(default_factory=list)
     reasons: dict = field(default_factory=dict)
+    for_room: list = field(default_factory=list)  # in bury only to make room for the unbury list
 
 
 def seen(t):
@@ -39,33 +40,49 @@ def seen(t):
     return t.focused or t.last_focus_ts >= t.state_ts
 
 
-def must_show(t):
+def activity_ts(t):
+    """The later of "the person left the tab" and "the state began": the tab's last activity."""
+    return max(t.last_focus_ts, t.state_since or t.state_ts)
+
+
+def idle_for(t, now, asleep=None):
+    """Seconds since activity_ts. Time the Mac slept (lid closed) is not idle time (sleeps.py)."""
+    start = activity_ts(t)
+    return now - start - (asleep(start, now) if asleep else 0.0)
+
+
+def must_show(t, now, cfg, asleep=None):
     if t.hidden:
         return False
     # A window's selected tab stays: the person comes back to it after using another app.
+    # A new (unseen) result stays for idle_park_s. After that it competes for the n_active
+    # places like the other tabs (by its last activity), so old unread results do not take
+    # the places of the tabs the person uses now. It is not parked by time.
     return (t.focused or t.selected or t.pinned or t.state == WAITING
-            or (t.state == DONE and not seen(t)))
+            or (t.state == DONE and not seen(t) and idle_for(t, now, asleep) <= cfg.idle_park_s))
 
 
 def parkable(t, now, cfg, asleep=None):
-    if must_show(t):
+    if must_show(t, now, cfg, asleep):
         return False
     if t.hidden:  # shown again although hidden (an iTerm2 restore shows every tab): bury it again
         return not t.focused
     # Time from the later of "the person left the tab" and "the state began". So a tab that
     # just came back (done) and went to working again (a background subagent) gets a new
     # working_park_s, and is not buried again at once.
-    # Time the Mac slept (lid closed) is not idle time: asleep(t0, t1) gives it (sleeps.py).
-    start = max(t.last_focus_ts, t.state_since or t.state_ts)
-    since = now - start - (asleep(start, now) if asleep else 0.0)
+    since = idle_for(t, now, asleep)
     if t.state == WORKING:  # by default only the n_active limit parks a working tab
         return cfg.working_park_s > 0 and since > cfg.working_park_s
+    if t.state == DONE and not seen(t):  # an old unseen result: only the n_active limit parks it
+        return False
     if t.state in (DONE, IDLE):
         return since > cfg.idle_park_s
     return False
 
 
-# Lower value = parked first when the visible tabs are more than n_active.
+# Over n_active, the tab with the oldest activity is parked first, so the tabs the person
+# uses now stay (switching between two tabs never parks one of them while older tabs are
+# shown). Equal activity (all old tabs at daemon start): lower value here is parked first.
 PARK_ORDER = {IDLE: 0, DONE: 1, WORKING: 2}
 
 
@@ -76,7 +93,7 @@ def decide(tabs, now, cfg, last_focus_change_ts, window_tab_counts, asleep=None)
     if now - last_focus_change_ts < cfg.settle_s:
         return d
     for t in tabs:
-        if t.buried and must_show(t):
+        if t.buried and must_show(t, now, cfg, asleep):
             d.unbury.append(t.session)
             d.reasons[t.session] = f"raise: {t.state}"
     visible = [t for t in tabs if not t.buried]
@@ -85,13 +102,16 @@ def decide(tabs, now, cfg, last_focus_change_ts, window_tab_counts, asleep=None)
             d.bury.append(t.session)
             d.reasons[t.session] = f"park: {t.state}"
     remaining = [t for t in visible if t.session not in d.bury]
-    over = len(remaining) + len(d.unbury) - cfg.n_active
+    over_now = len(remaining) - cfg.n_active  # over the cap without the unbury list
+    over = over_now + len(d.unbury)
     if over > 0:
-        extra = sorted((t for t in remaining if not must_show(t)),
-                       key=lambda t: (PARK_ORDER.get(t.state, 0), max(t.last_focus_ts, t.state_ts)))
-        for t in extra[:over]:
+        extra = sorted((t for t in remaining if not must_show(t, now, cfg, asleep)),
+                       key=lambda t: (activity_ts(t), PARK_ORDER.get(t.state, 0), t.state_ts))
+        for i, t in enumerate(extra[:over]):
             d.bury.append(t.session)
             d.reasons[t.session] = f"park: over {cfg.n_active} active ({t.state})"
+            if i >= max(over_now, 0):
+                d.for_room.append(t.session)
     # Never empty a window: iTerm2 closes a window that has no tabs.
     left = dict(window_tab_counts)
     keep = []
@@ -103,4 +123,5 @@ def decide(tabs, now, cfg, last_focus_change_ts, window_tab_counts, asleep=None)
         else:
             d.reasons.pop(sid, None)
     d.bury = keep
+    d.for_room = [sid for sid in d.for_room if sid in keep]
     return d

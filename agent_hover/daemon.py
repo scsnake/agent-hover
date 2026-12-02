@@ -924,11 +924,15 @@ async def run(conn, args):
                 # A tab that was buried (for example during a crash) is not seen: it must come back.
                 if since.get(sid, (None,))[0] != r["state"]:
                     since[sid] = (r["state"], r["ts"])
+                # For the rules, a visible tab's state from before the start counts from the start,
+                # the same as last_focus below: when the person last used the tab is not known. Else
+                # the park order (oldest activity first) would put it before the old tabs.
+                state_since = since[sid][1] if sid in ours else max(since[sid][1], started)
                 old_visible = r["ts"] < started - 60 and sid not in ours
                 lf = last_focus.setdefault(sid, started if old_visible else 0.0)
                 tabs.append(Tab(session=sid, window=window, state=r["state"], state_ts=r["ts"],
                                 buried=is_buried, focused=focus.has(sid), last_focus_ts=lf,
-                                pinned=pinned.get(sid) == r["state"] or sid in pins, state_since=since[sid][1],
+                                pinned=pinned.get(sid) == r["state"] or sid in pins, state_since=state_since,
                                 selected=selected, hidden=sid in hidden))
 
             # Panel snapshot: every live agent tab, visible or buried (also split tabs).
@@ -1139,20 +1143,23 @@ async def run(conn, args):
                     focused=focus.session, app_active=focus.app_active,
                     focus_changed_s_ago=round(now - focus.changed_ts, 1))
             last_sig = sig
-            unbury_now = d.unbury
+            unbury_now, bury_now = d.unbury, d.bury
             if args.apply and d.unbury and keyboard_idle_s() < TYPING_QUIET_S:
                 if not deferring:
                     log("defer_unbury", sessions=d.unbury, keyboard_idle_s=round(keyboard_idle_s(), 1))
+                # Also wait with the buries that only make room for them: if the raise never
+                # comes (an unseen tab's protection ends while the person types), both stay hidden.
                 deferring, unbury_now = True, []
+                bury_now = [sid for sid in d.bury if sid not in d.for_room]
             else:
                 deferring = False
-            if args.apply and (unbury_now or d.bury):
+            if args.apply and (unbury_now or bury_now):
                 t = time.monotonic()
                 for sid in unbury_now:
                     await unbury(app, sid, ours.get(sid, {}))
                     ours.pop(sid, None)
                     save_buried(ours)
-                for sid in d.bury:
+                for sid in bury_now:
                     await bury(app, sid, focus, ours, d.reasons.get(sid, ""), selected_ok=sid in hidden)
                 parts["act"] = time.monotonic() - t
             tick_s = time.monotonic() - t0

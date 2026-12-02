@@ -145,3 +145,57 @@ def test_hidden_tab_shown_again_is_buried_again():
     # An iTerm2 restore shows every tab, also the hidden ones: bury them again, not the focused one.
     d = run([tab("a", IDLE, hidden=True, age=1), tab("b", DONE, hidden=True, age=1, focused=True)])
     assert d.bury == ["a"]
+
+
+def test_cap_parks_oldest_activity_before_state_order():
+    # Working in a and b, c..e less used: leaving b for a parks an old tab, not b
+    # (before, b "done" went before the old "working" tabs).
+    tabs = [tab("a", WORKING, age=0, focused=True, last_focus_ts=NOW),
+            tab("b", DONE, age=50, last_focus_ts=NOW - 5),
+            tab("c", WORKING, age=0, last_focus_ts=NOW - 3000, state_since=NOW - 3000),
+            tab("d", WORKING, age=0, last_focus_ts=NOW - 4000, state_since=NOW - 4000)]
+    cfg = Config(n_active=3, idle_park_s=600, settle_s=3)  # working_park_s 0: only the cap parks
+    d = decide(tabs, NOW, cfg, NOW - 60, {"w1": 99})
+    assert d.bury == ["d"]
+
+
+def test_old_unseen_done_gives_its_place_to_used_tabs():
+    # Unseen results from hours ago held every place: switching a <-> b parked the other one.
+    old = [tab(s, DONE, age=age, last_focus_ts=NOW - 9000, state_since=NOW - age)
+           for s, age in (("c", 7000), ("e", 5000))]
+    tabs = old + [tab("a", WORKING, age=0, focused=True, last_focus_ts=NOW),
+                  tab("b", DONE, age=50, last_focus_ts=NOW - 5)]
+    d = run(tabs)
+    assert d.bury == ["c"] and d.reasons["c"] == "park: over 3 active (done)"
+
+
+def test_new_unseen_done_keeps_its_place():
+    fresh = tab("c", DONE, age=60, last_focus_ts=NOW - 9000, state_since=NOW - 60)
+    tabs = [fresh, tab("a", WORKING, age=0, focused=True, last_focus_ts=NOW),
+            tab("b", DONE, age=50, last_focus_ts=NOW - 5), tab("x", IDLE, age=500, last_focus_ts=NOW - 500)]
+    assert run(tabs).bury == ["x"]
+
+
+def test_old_unseen_done_is_not_parked_by_time_or_raised():
+    # Room under the cap: an unread result stays shown, also long after idle time.
+    t = tab("c", DONE, age=7000, last_focus_ts=NOW - 9000, state_since=NOW - 7000)
+    assert run([t]).bury == []
+    # Parked by the cap, it is not raised again while the person does not look at it.
+    assert run([tab("c", DONE, age=7000, buried=True, last_focus_ts=NOW - 9000)]).unbury == []
+
+
+def test_unseen_done_time_leaves_out_sleep():
+    t = tab("c", DONE, age=7000, buried=True, last_focus_ts=NOW - 9000)
+    d = decide([t], NOW, CFG, NOW - 60, {"w1": 99}, asleep=lambda t0, t1: 6900)
+    assert d.unbury == ["c"]
+
+
+def test_bury_for_room_is_marked():
+    # Cap 3, three visible: raising b needs one place, so the oldest visible tab goes "for room".
+    tabs = [tab("b", WAITING, buried=True), tab("x", IDLE, age=300, last_focus_ts=NOW - 300),
+            tab("y", IDLE, age=200, last_focus_ts=NOW - 200), tab("z", IDLE, age=100, last_focus_ts=NOW - 100)]
+    d = run(tabs)
+    assert d.unbury == ["b"] and d.bury == ["x"] and d.for_room == ["x"]
+    # Four visible: x goes for the cap anyway, y only for room.
+    d = run(tabs + [tab("w", IDLE, age=50, last_focus_ts=NOW - 50)])
+    assert d.bury == ["x", "y"] and d.for_room == ["y"]
