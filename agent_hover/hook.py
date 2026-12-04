@@ -124,24 +124,34 @@ def main():
         uuid = states.iterm_session_uuid() or (None if agent == "agy" else states.tab_for_session(
             payload.get("session_id"), payload.get("transcript_path")))
     if not uuid:
-        if agent == "codex":
+        # No iTerm2 tab (another terminal, ssh, a background job): log it, so that a missed
+        # prompt there can be found later. A `claude -p` run is not logged: there are many.
+        if agent == "codex" or (agent == "claude" and not states.nested_run(agent, payload)):
             states.append_log("events.jsonl", {"ts": time.time(), "agent": agent, "event": payload.get("hook_event_name"),
-                                               "session": payload.get("session_id"), "unrouted": True})
+                                               "tool": payload.get("tool_name"),
+                                               "type": payload.get("notification_type"),
+                                               "session": payload.get("session_id"), "cwd": payload.get("cwd"),
+                                               "unrouted": True})
         return
     mapped = states.map_event(agent, payload)
     nested = states.nested_run(agent, payload)
     now = time.time()
+    prev = states.read_state(uuid) or {}
+    # Claude waits for the person on one tool call: the tool events of other calls (a parallel
+    # call, a subagent) must not end the wait while the prompt still shows.
+    keep_waiting = bool(mapped and not nested and agent == "claude" and prev.get("agent") == agent
+                        and prev.get("state") == states.WAITING and states.other_call(prev.get("pending"), payload))
     states.append_log("events.jsonl", {"ts": now, "agent": agent, "iterm": uuid,
                                        "event": payload.get("hook_event_name"),
                                        "tool": payload.get("tool_name"),
                                        "type": payload.get("notification_type"),
                                        **({"session": payload.get("session_id")} if agent == "agy" else {}),
                                        "state": mapped[0] if mapped else None,
-                                       **({"nested": True} if nested else {})})
-    if not mapped or nested:
+                                       **({"nested": True} if nested else {}),
+                                       **({"kept_waiting": True} if keep_waiting else {})})
+    if not mapped or nested or keep_waiting:
         return
     state, detail = mapped
-    prev = states.read_state(uuid) or {}
     if app_server and state == states.ENDED:
         # The app-server ends its threads when it restarts (for example after a Codex update),
         # but the TUI in the tab goes on with the same thread. The daemon ends the record when
@@ -173,6 +183,15 @@ def main():
         record.update(model=payload.get("model") or prev.get("model"), transcript=payload.get("transcript_path"))
     if state == states.WAITING:
         record["question"] = waiting_question(uuid, payload)
+        if agent == "claude":
+            pending = states.pending_call(payload)
+            if (payload.get("hook_event_name") == "Notification" and detail in states.CLAUDE_WAITING_NOTIFICATIONS
+                    and prev.get("state") == states.WAITING):
+                # The Notification of the same prompt: keep the call and its label ("approve Bash").
+                pending = prev.get("pending")
+                record["detail"] = prev.get("detail") or detail
+            if pending:
+                record["pending"] = pending
     states.write_state(uuid, record)
     if agent == "codex" and not codex_sets_own_status(payload):
         set_iterm_status(uuid, state)

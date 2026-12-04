@@ -27,6 +27,9 @@ AGENTS = ["claude", "codex", "agy"]  # plus config.json "agents": {"extra": [...
 # Claude Code keeps one file per running process: {"pid", "sessionId", "cwd", "status", ...}.
 CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"
 CLAUDE_STATUS = {"busy": states.WORKING, "idle": states.IDLE, "waiting": states.WAITING}
+CLAUDE_SETTLE_S = 1.5  # a newer status file waits this long for its hook event before it counts
+# waitingFor of a dialog the person opened (a local command such as /config): they are at the tab.
+CLAUDE_OWN_DIALOGS = {"dialog open"}
 
 
 def detect_agent(process_title, command_line):
@@ -166,6 +169,34 @@ def with_claude_session(rec, info, now):
     if new.get("detail") in ("seen by daemon", "Claude session file"):
         new["detail"] = ""  # internal notes, not for the panel (it shows a waiting row's detail)
     return new
+
+
+def claude_status_update(rec, info, now):
+    """A hook-reported Claude record corrected from Claude's own session file, or None.
+
+    Safety net for hook gaps: Claude writes "waiting" while a prompt or dialog shows and "busy"
+    or "idle" when it closes (Claude Code 2.1.336). A wait can end with no hook event (Esc, a
+    deny with no text, a long command still running after the approve), and a prompt can show
+    while other events set the tab working. A status change counts after CLAUDE_SETTLE_S."""
+    if not info or not rec.get("agent_session") or info.get("sessionId") != rec["agent_session"]:
+        return None
+    changed = info.get("statusUpdatedAt")
+    if not isinstance(changed, (int, float)) or now - changed / 1000 < CLAUDE_SETTLE_S:
+        return None
+    status, state = info.get("status"), rec.get("state")
+    if state == states.WAITING and status in ("busy", "idle") and changed / 1000 > rec.get("ts", now):
+        new = {**rec, "state": states.WORKING if status == "busy" else states.IDLE,
+               "detail": "" if status == "busy" else "interrupted", "event": "claude_status", "ts": now}
+        new.pop("question", None)
+        new.pop("pending", None)
+        return new
+    # Not "newer than the record": the tool events of a parallel call or a subagent can come
+    # after the prompt showed.
+    if (state == states.WORKING and status == "waiting"
+            and info.get("waitingFor") not in CLAUDE_OWN_DIALOGS):
+        return {**rec, "state": states.WAITING, "detail": info.get("waitingFor") or "waiting",
+                "event": "claude_status", "ts": now}
+    return None
 
 
 def process_table():

@@ -2,6 +2,7 @@
 
 Stdlib only: the hook imports this on every agent event, so it must load fast.
 """
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,9 @@ CLAUDE_LIMIT_ERRORS = {"rate_limit", "billing_error"}
 CLAUDE_ACCOUNT_ERRORS = {"authentication_failed", "oauth_org_not_allowed", "account_on_hold", "cloud_credential_error"}
 # Claude Code tools that open a dialog for the person.
 CLAUDE_DIALOG_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
+# Claude events that end a wait for any tool call. A PreToolUse or PostToolUse ends it only
+# for the call that waits: a parallel call or a subagent also sends these while the prompt shows.
+CLAUDE_TOOL_EVENTS = ("PreToolUse", "PostToolUse")
 
 
 # Antigravity CLI (agy) hooks (~/.gemini/config/hooks.json): the payload has no event name, so
@@ -69,11 +73,11 @@ def map_event(agent, payload):
         return ENDED, payload.get("reason", "")
     if event == "UserPromptSubmit":
         return WORKING, "prompt"
+    if agent == "claude" and event in ("PreToolUse", "PermissionRequest") and tool in CLAUDE_DIALOG_TOOLS:
+        return WAITING, "question" if tool == "AskUserQuestion" else "plan"
     if event == "PermissionRequest":
         return WAITING, f"approve {tool}".strip()
     if event == "PreToolUse":
-        if agent == "claude" and tool in CLAUDE_DIALOG_TOOLS:
-            return WAITING, "question" if tool == "AskUserQuestion" else "plan"
         return WORKING, tool
     if event == "PostToolUse":
         return WORKING, tool
@@ -103,6 +107,34 @@ def map_event(agent, payload):
         if not kind and "permission" in payload.get("message", "").lower():
             return WAITING, "permission_prompt"
     return None
+
+
+def call_key(payload):
+    """A short key for one tool call: its tool and input. Claude's PermissionRequest may have no
+    tool_use_id, but it has the same tool_input as the PreToolUse and PostToolUse of that call."""
+    inp = payload.get("tool_input")
+    raw = json.dumps([payload.get("tool_name") or "", inp if inp is not None else {}],
+                     sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def pending_call(payload):
+    """{"key": ..., "id": ...} of the tool call a Claude prompt waits on, or None."""
+    if payload.get("hook_event_name") not in ("PermissionRequest", "PreToolUse") or not payload.get("tool_name"):
+        return None
+    call = {"key": call_key(payload)}
+    if isinstance(payload.get("tool_use_id"), str):
+        call["id"] = payload["tool_use_id"]
+    return call
+
+
+def other_call(pending, payload):
+    """True for a PreToolUse or PostToolUse of a call that is not the waiting one (pending_call)."""
+    if not isinstance(pending, dict) or payload.get("hook_event_name") not in CLAUDE_TOOL_EVENTS:
+        return False
+    if pending.get("id") and pending["id"] == payload.get("tool_use_id"):
+        return False
+    return pending.get("key") != call_key(payload)
 
 
 def _text(value):

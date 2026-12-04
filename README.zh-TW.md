@@ -246,6 +246,9 @@
 - 對話搜尋與小框中的模型名稱會讀取代理自己的對話紀錄檔（`~/.claude/projects`、`~/.codex/sessions`），只在你搜尋時，或針對目前開著的分頁讀取。
 - 對話搜尋會在 `~/.agent-hover/chatcache/` 保存一份訊息文字的副本（不含工具輸出），所以一次搜尋遠少於 0.1 秒。對話紀錄檔被刪除後，下次對話搜尋時會一併移除它的副本。這個資料夾可以隨時刪除，下次搜尋會重新建立。
 - 對還沒有 hook 事件的代理分頁，背景程式會讀取 Claude Code 自己的程序檔（`~/.claude/sessions/<pid>.json`），取得對話 ID、資料夾與狀態。它也會讀取程序清單（`ps`）來計算 CPU 與記憶體。
+- Claude Code 分頁的等待只對應一個工具呼叫。`PermissionRequest` 開始等待。只有該呼叫的 `PreToolUse` 或 `PostToolUse`，或 `UserPromptSubmit`、`Stop`、`Interrupt`、`SessionEnd` 才會結束等待。平行呼叫或子代理的工具事件不會結束等待（在 `events.jsonl` 記為 `kept_waiting`）。
+- 安全網：背景程式每 2 秒比對每個工作中或等待中的 Claude 分頁與 Claude 自己的程序檔。提示或對話框顯示時，Claude 在其中寫入 `waiting`；關閉時寫入 `busy` 或 `idle`。若該狀態已維持 1.5 秒且與分頁狀態不同，就以它為準（記為 `claude_status`）。這能結束沒有 hook 事件的等待（Esc、未附文字的拒絕、核准後執行很久的指令），也能找到 hook 漏掉的提示。
+- 沒有 iTerm2 分頁的 Claude Code 事件（其他終端機、ssh、背景工作）不會改變任何狀態，但會在 `events.jsonl` 記為 `unrouted`，附上對話 ID 與資料夾。`claude -p` 的執行不記錄。
 - Claude Code 會透過 hook 回報自己的用量上限：一輪因用量上限或帳號問題停止（`StopFailure`），或上限在 Mac 睡眠時重置（`quota_auto_resume_stale`），都會顯示為**等待中**，並附上 Claude 的訊息。
 - 對工作中的 Codex 分頁，背景程式每 5 秒讀取其對話紀錄檔（`~/.codex/sessions`）的結尾。Codex 在一輪因錯誤結束時不會送出 hook，所以要靠這個方法，把用量上限的停止顯示為**等待中**（Codex 接著會詢問是否改用較小的模型）。還沒有 hook 事件的 Codex 分頁，會透過其程序開啟的檔案（`lsof`）對應到它的對話紀錄檔。
 - 較新的 Codex 版本在 `codex app-server` 背景程式中執行 hook，而不是在分頁裡的 `codex` 底下。該背景程式保留啟動它的那個分頁的環境，所以 `$ITERM_SESSION_ID` 指向錯誤的分頁。hook 會看出其父程序是 `codex app-server`，改用對話 ID 找分頁（紀錄中有該 ID 的已開啟 Codex 分頁），否則依資料夾找：同一資料夾的已開啟 Codex 分頁，優先選還沒有對話的分頁。同一資料夾有兩個新的 Codex 分頁時，略過該事件（不猜測），並在 `events.jsonl` 記為 `unrouted`。

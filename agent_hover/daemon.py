@@ -36,6 +36,7 @@ USAGE_SCAN_S = 5.0  # CPU and memory of each agent's process tree, this often
 CODEX_SCAN_S = 5.0  # read the end of each working Codex tab's session file this often
 AGY_IDLE_S = 120.0  # a working agy tab with no hook event this long: ask agy's own list if it is idle
 AGY_SCAN_S = 2.0  # look for a permission prompt in each working agy tab's conversation this often
+CLAUDE_SCAN_S = 2.0  # compare each working or waiting Claude tab with Claude's own status file this often
 UPDATE_FILE = states.HOME / "update.json"
 UPDATE_EVERY_S = 86400.0  # the opt-in update check ("update_check": true in config.json), once a day
 REPO = Path(__file__).resolve().parent.parent
@@ -812,7 +813,7 @@ async def run(conn, args):
     commands_ts, job_pids = 0.0, {}  # iTerm2 session -> its foreground job (from the usage scan)
     usage, hot, hot_since, usage_ts = {}, {}, {}, 0.0  # session -> (cpu, MB) / bool / time hot began
     codex_paths, codex_ts = {}, 0.0  # Codex session ID -> its session file
-    agy_ts = 0.0
+    agy_ts, claude_ts = 0.0, 0.0
     quotas, quota_ts = {}, 0.0  # session -> usage limits of its agent (quota.py)
     subs, subs_ts, held, listed = {}, 0.0, set(), []  # session -> its subagents (subagents.py)
     statuses = {}  # session -> model, effort and context use of its agent session (quota.py)
@@ -1060,6 +1061,23 @@ async def run(conn, args):
                     states.write_state(sid, new)
                     recs[sid] = new
                     log("agy_prompt", session=sid, state=new["state"], detail=new["detail"])
+            if now - claude_ts > CLAUDE_SCAN_S:
+                claude_ts = now
+                for sid in listed:
+                    rec = real.get(sid)
+                    if not rec or rec.get("agent") != "claude" or rec.get("state") not in (states.WORKING, states.WAITING):
+                        continue
+                    pid = job_pids.get(sid)
+                    if not pid:
+                        session = app.get_session_by_id(sid)
+                        pid = as_pid(await session.async_get_variable("jobPid")) if session is not None else None
+                    new = agents.claude_status_update(rec, claude_session(pid), now) if pid else None
+                    if new and (states.read_state(sid) or {}).get("ts") == rec.get("ts"):  # no hook event meanwhile
+                        states.write_state(sid, new)
+                        real[sid] = new
+                        recs[sid] = subagents.overlay({sid: new}, subs)[sid]  # running subagents: idle shows working
+                        log("claude_status", session=sid, state=new["state"], detail=new["detail"],
+                            was=rec.get("state"))
             if now - usage_ts > USAGE_SCAN_S:
                 t = time.monotonic()
                 table = await asyncio.to_thread(process_table)
