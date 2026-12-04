@@ -57,6 +57,10 @@ def test_tool_use_id_matches_when_the_input_differs(send):
     send("PermissionRequest", "Bash", "rm -rf build", tool_use_id="toolu_1")
     assert send("PostToolUse", "Bash", "rm -rf build ", tool_use_id="toolu_2") == ("waiting", "approve Bash")
     assert send("PostToolUse", "Bash", "rm -rf build ", tool_use_id="toolu_1") == ("working", "Bash")
+    # Two parallel calls with the same tool and input: the IDs tell them apart.
+    send("PermissionRequest", "Bash", "ls", tool_use_id="toolu_3")
+    assert send("PostToolUse", "Bash", "ls", tool_use_id="toolu_4") == ("waiting", "approve Bash")
+    assert send("PostToolUse", "Bash", "ls", tool_use_id="toolu_3") == ("working", "Bash")
 
 
 @pytest.mark.parametrize("event,state", [("UserPromptSubmit", "working"),  # "no, and tell Claude ..."
@@ -126,6 +130,13 @@ def test_status_file_ends_a_stuck_wait():
     assert "question" not in new and "pending" not in new and new["ts"] == 120.0
     new = agents.claude_status_update(waiting, info("busy", 110.0), 120.0)  # a long approved command
     assert new["state"] == "working" and new["detail"] == ""
+
+
+def test_status_file_keeps_limit_waits():
+    # Claude is idle after a StopFailure: the usage reset or sign-in still needs the person.
+    for detail in ("usage limit", "sign-in or account"):
+        limit = {**rec("waiting"), "detail": detail, "event": "StopFailure", "question": "API Error: Rate limit"}
+        assert agents.claude_status_update(limit, info("idle", 110.0), 120.0) is None
 
 
 def test_status_file_waits_for_hooks_and_ignores_old_status():

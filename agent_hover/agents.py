@@ -30,6 +30,8 @@ CLAUDE_STATUS = {"busy": states.WORKING, "idle": states.IDLE, "waiting": states.
 CLAUDE_SETTLE_S = 1.5  # a newer status file waits this long for its hook event before it counts
 # waitingFor of a dialog the person opened (a local command such as /config): they are at the tab.
 CLAUDE_OWN_DIALOGS = {"dialog open"}
+# Waits with no dialog: Claude is idle while it waits for a usage reset or a sign-in.
+CLAUDE_LIMIT_DETAILS = {"usage limit", "sign-in or account"}
 
 
 def detect_agent(process_title, command_line):
@@ -184,7 +186,8 @@ def claude_status_update(rec, info, now):
     if not isinstance(changed, (int, float)) or now - changed / 1000 < CLAUDE_SETTLE_S:
         return None
     status, state = info.get("status"), rec.get("state")
-    if state == states.WAITING and status in ("busy", "idle") and changed / 1000 > rec.get("ts", now):
+    if (state == states.WAITING and status in ("busy", "idle") and changed / 1000 > rec.get("ts", now)
+            and rec.get("detail") not in CLAUDE_LIMIT_DETAILS):
         new = {**rec, "state": states.WORKING if status == "busy" else states.IDLE,
                "detail": "" if status == "busy" else "interrupted", "event": "claude_status", "ts": now}
         new.pop("question", None)

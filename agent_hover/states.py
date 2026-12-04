@@ -132,8 +132,8 @@ def other_call(pending, payload):
     """True for a PreToolUse or PostToolUse of a call that is not the waiting one (pending_call)."""
     if not isinstance(pending, dict) or payload.get("hook_event_name") not in CLAUDE_TOOL_EVENTS:
         return False
-    if pending.get("id") and pending["id"] == payload.get("tool_use_id"):
-        return False
+    if pending.get("id") and payload.get("tool_use_id"):
+        return pending["id"] != payload["tool_use_id"]  # two calls can have the same tool and input
     return pending.get("key") != call_key(payload)
 
 
