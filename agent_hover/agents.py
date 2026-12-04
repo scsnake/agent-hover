@@ -26,7 +26,8 @@ PLACEHOLDER_NAMES = {"", "Chat"}
 AGENTS = ["claude", "codex", "agy"]  # plus config.json "agents": {"extra": [...]}
 # Claude Code keeps one file per running process: {"pid", "sessionId", "cwd", "status", ...}.
 CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"
-CLAUDE_STATUS = {"busy": states.WORKING, "idle": states.IDLE, "waiting": states.WAITING}
+# "shell": Claude Code 2.1.336 writes it in place of "idle" while a shell command runs (seen in a turn).
+CLAUDE_STATUS = {"busy": states.WORKING, "shell": states.WORKING, "idle": states.IDLE, "waiting": states.WAITING}
 CLAUDE_SETTLE_S = 1.5  # a newer status file waits this long for its hook event before it counts
 # waitingFor of a dialog the person opened (a local command such as /config): they are at the tab.
 CLAUDE_OWN_DIALOGS = {"dialog open"}
@@ -176,20 +177,21 @@ def with_claude_session(rec, info, now):
 def claude_status_update(rec, info, now):
     """A hook-reported Claude record corrected from Claude's own session file, or None.
 
-    Safety net for hook gaps: Claude writes "waiting" while a prompt or dialog shows and "busy"
-    or "idle" when it closes (Claude Code 2.1.336). A wait can end with no hook event (Esc, a
-    deny with no text, a long command still running after the approve), and a prompt can show
-    while other events set the tab working. A status change counts after CLAUDE_SETTLE_S."""
+    Safety net for hook gaps: Claude writes "waiting" while a prompt or dialog shows and "busy",
+    "shell" or "idle" when it closes (Claude Code 2.1.336). A wait can end with no hook event
+    (Esc, a deny with no text, a long approved command: "shell"), and a prompt can show while
+    other events set the tab working. A status change counts after CLAUDE_SETTLE_S."""
     if not info or not rec.get("agent_session") or info.get("sessionId") != rec["agent_session"]:
         return None
     changed = info.get("statusUpdatedAt")
     if not isinstance(changed, (int, float)) or now - changed / 1000 < CLAUDE_SETTLE_S:
         return None
     status, state = info.get("status"), rec.get("state")
-    if (state == states.WAITING and status in ("busy", "idle") and changed / 1000 > rec.get("ts", now)
-            and rec.get("detail") not in CLAUDE_LIMIT_DETAILS):
-        new = {**rec, "state": states.WORKING if status == "busy" else states.IDLE,
-               "detail": "" if status == "busy" else "interrupted", "event": "claude_status", "ts": now}
+    if (state == states.WAITING and CLAUDE_STATUS.get(status) in (states.WORKING, states.IDLE)
+            and changed / 1000 > rec.get("ts", now) and rec.get("detail") not in CLAUDE_LIMIT_DETAILS):
+        working = CLAUDE_STATUS[status] == states.WORKING
+        new = {**rec, "state": states.WORKING if working else states.IDLE,
+               "detail": "" if working else "interrupted", "event": "claude_status", "ts": now}
         new.pop("question", None)
         new.pop("pending", None)
         return new

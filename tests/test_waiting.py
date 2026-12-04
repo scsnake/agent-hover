@@ -128,8 +128,11 @@ def test_status_file_ends_a_stuck_wait():
     new = agents.claude_status_update(waiting, info("idle", 110.0), 120.0)  # Esc on the prompt
     assert new["state"] == "idle" and new["detail"] == "interrupted" and new["event"] == "claude_status"
     assert "question" not in new and "pending" not in new and new["ts"] == 120.0
-    new = agents.claude_status_update(waiting, info("busy", 110.0), 120.0)  # a long approved command
+    new = agents.claude_status_update(waiting, info("busy", 110.0), 120.0)
     assert new["state"] == "working" and new["detail"] == ""
+    new = agents.claude_status_update(waiting, info("shell", 110.0), 120.0)  # a long approved command runs
+    assert new["state"] == "working" and new["detail"] == ""
+    assert agents.claude_status_update(waiting, info("other", 110.0), 120.0) is None  # unknown: no guess
 
 
 def test_status_file_keeps_limit_waits():
