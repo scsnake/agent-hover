@@ -11,15 +11,31 @@ def test_clean_name_drops_status_glyphs():
     assert daemon.clean_name(None) == ""
 
 
-def test_panel_rows_order_buried_last(tmp_path, monkeypatch):
+def test_panel_rows_follow_the_tab_bar(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon, "PANEL_FILE", tmp_path / "panel.json")
     monkeypatch.setattr(daemon.states, "HOME", tmp_path)
-    rows = [{"session": s, "state": st, "since": t, "buried": b}
-            for s, st, t, b in [("b1", "idle", 1, True), ("w", "working", 5, False),
-                                ("q", "waiting", 3, False), ("d", "done", 4, False), ("b2", "waiting", 2, True)]]
+    # Window w1: tabs a, b, c (b2 was buried at index 1, before b; b1 at index 1 earlier still).
+    # Window w2: split tab with panes x, y. Remote rows after all local tabs, then rows with no place.
+    orders = daemon.tab_order(["w1", "w2"],
+                              {"a": ("w1", 0, 0), "b": ("w1", 1, 0), "c": ("w1", 2, 0),
+                               "y": ("w2", 0, 1), "x": ("w2", 0, 0)},
+                              {"b2": {"window": "w1", "index": 1, "ts": 20.0},
+                               "b1": {"window": "w1", "index": 1, "ts": 10.0},
+                               "gone": {"window": "w9", "index": 0, "ts": 5.0},
+                               "a": {"window": "w1", "index": 0}})  # unburied by hand: its real place wins
+    far = daemon.remote_order(0, {"tmux-1-10": {"tmux_session": "a", "window": "10", "pane": "%3"},
+                                  "tmux-1-2": {"tmux_session": "a", "window": "2", "pane": "%7"},
+                                  "tmux-2-0": {"tmux_session": "b", "window": "0", "pane": "%1"}})
+    rows = [{"session": s, "name": s, "state": "idle", "since": 1, "buried": s.startswith("b"), "order": orders.get(s)}
+            for s in ["c", "y", "b2", "gone", "a", "x", "b1", "b", "none"]]
+    rows += [{"session": f"gpu:{k}", "name": k, "state": "idle", "since": 1, "buried": False, "order": o}
+             for k, o in far.items()]
     daemon.write_panel(rows, apply=True)
     order = [r["session"] for r in json.loads((tmp_path / "panel.json").read_text())["rows"]]
-    assert order == ["q", "d", "w", "b2", "b1"]
+    assert order == ["a", "b1", "b2", "b", "c", "x", "y", "gone",
+                     "gpu:tmux-1-2", "gpu:tmux-1-10", "gpu:tmux-2-0", "none"]
+    # The numbers only (the panel decodes [Double]).
+    assert all(isinstance(v, (int, float)) for o in list(orders.values()) + list(far.values()) for v in o)
 
 
 class FakeSession:

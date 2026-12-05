@@ -47,7 +47,6 @@ PANEL_FILE = states.HOME / "panel.json"
 PEEK_FILE = states.HOME / "peek.json"  # last screen lines of one tab, for the panel's hover preview
 PINS_FILE = states.HOME / "pins.json"  # tabs pinned in the panel: never parked (marks.py)
 HIDDEN_FILE = states.HOME / "hidden.json"  # tabs hidden in the panel: buried until their state changes
-GROUP_ORDER = {states.WAITING: 0, states.DONE: 1, states.WORKING: 2, states.IDLE: 3}
 SEED_SCAN_S = 5.0
 ENDED_GRACE_S = 10.0  # an agent that wrote SessionEnd may still be the tab's job for a moment
 QUOTA_SCAN_S = 30.0  # usage limits for the hover frame: local files only, no request
@@ -219,12 +218,45 @@ def load_update():
     return data if isinstance(data, dict) else {}
 
 
+LOCAL_END = 1e6  # tabs with no place in a window (buried by the person in iTerm2): after the windows
+REMOTE_RANK = 2e6  # remote rows: after all local tabs
+
+
+def tab_order(win_ids, places, ours):
+    """Panel order: the order of the iTerm2 tab bars, so the rows match the person's memory of
+    the tabs. session -> [window, place, tie, pane], compared as a list.
+
+    win_ids: window IDs in iTerm2's order. places: session -> (window ID, tab index, pane index)
+    of the visible tabs. ours: tabs we buried -> {"window", "index", "ts"}: a buried tab sorts
+    where unbury puts it back (before the tab now at its old index; the earlier buried first)."""
+    rank = {w: i for i, w in enumerate(win_ids)}
+    out = {sid: [rank.get(w, LOCAL_END), i, 0, p] for sid, (w, i, p) in places.items()}
+    for sid, info in ours.items():
+        if sid not in out:
+            index = info.get("index") if isinstance(info.get("index"), int) else LOCAL_END
+            ts = info.get("ts") if isinstance(info.get("ts"), (int, float)) else 0
+            out[sid] = [rank.get(info.get("window"), LOCAL_END), index - 0.5, ts, 0]
+    return out
+
+
+def remote_order(host_rank, rows):
+    """Panel order of one host's rows ({key: row}): after the local tabs, by host (config order),
+    tmux session, window and pane. key -> [rank, place]."""
+    def num(value):
+        digits = str(value or "").lstrip("%")
+        return int(digits) if digits.isdigit() else 0
+    keys = sorted(rows, key=lambda k: (str(rows[k].get("tmux_session") or ""), num(rows[k].get("window")),
+                                       num(rows[k].get("pane")), k))
+    return {k: [REMOTE_RANK + host_rank, i] for i, k in enumerate(keys)}
+
+
 def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None):
-    """Snapshot for the hover panel: visible agent tabs by group, buried ones last. reopen_offer:
+    """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
+    too, and keeps a row in place while the list is open). reopen_offer:
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
     sleeps.Sleeps.asleep; each row gets asleep_s, the time the Mac slept since its last event,
     which the panel leaves out of the idle time that folds a row."""
-    rows.sort(key=lambda r: (r["buried"], GROUP_ORDER.get(r["state"], 9), -r["since"]))
+    rows.sort(key=lambda r: (r.get("order") or [REMOTE_RANK * 2], r.get("name") or ""))
     if asleep is not None:
         now = time.time()
         for r in rows:
@@ -749,8 +781,10 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
     """Panel rows of the remote hosts' agents. Claude's status file has no "done": a remote agent
     that went from working to idle shows as done until the person looks at it (focus or click)."""
     out = []
-    for h in hosts:
-        for key, r in h.fresh_rows(now).items():
+    for rank, h in enumerate(hosts):
+        fresh = h.fresh_rows(now)
+        order = remote_order(rank, fresh)
+        for key, r in fresh.items():
             sid = f"{h.name}:{key}"
             state = r["state"]
             if state == states.WORKING:
@@ -776,7 +810,7 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                         "pinned": sid in pins, "model": r.get("model"), "cpu": r.get("cpu"),
                         "mem_mb": r.get("mem_mb"), "hot": False, "quota": r.get("quota"), "status": r.get("status"),
                         "unseen": state == states.DONE and not focused and lf < r["since"],
-                        "host": h.name, "place": f"{r['tmux_session']}:{r['window']}"})
+                        "host": h.name, "place": f"{r['tmux_session']}:{r['window']}", "order": order[key]})
     return out
 
 
@@ -1150,6 +1184,9 @@ async def run(conn, args):
                           if recs[sid].get("agent") == "agy" else None for sid in listed}
             focus_tag = (await remote_tag(app.get_session_by_id(focus.session), remote_tabs)
                          if hosts and focus.session and focus.app_active and app.get_session_by_id(focus.session) else "")
+            orders = tab_order([w.window_id for w in windows(app)],
+                               {sid: (w.window_id, i, [x.session_id for x in t.all_sessions].index(sid))
+                                for sid, (w, t, _, i) in where.items()}, ours)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
             write_panel([{"session": sid, "name": names.get(sid) or Path(recs[sid].get("cwd") or "?").name,
@@ -1164,7 +1201,7 @@ async def run(conn, args):
                           "pinned": sid in pins, "hidden": sid in hidden, "model": models.get(sid, (0, None))[1],
                           "cpu": usage.get(sid, (None, None))[0], "mem_mb": usage.get(sid, (None, None))[1],
                           "hot": hot.get(sid, False), "quota": quotas.get(sid), "status": statuses.get(sid),
-                          "subagents": subs.get(sid),
+                          "subagents": subs.get(sid), "order": orders.get(sid),
                           "unseen": recs[sid]["state"] == states.DONE and not focus.has(sid)
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),

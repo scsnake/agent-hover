@@ -2,8 +2,9 @@
 //
 // A small pill in the top-right corner (draggable) shows counts of agent tabs.
 // Hover (the cursor rests on it for panel.hover_ms): it expands to a list of all agent tabs,
-// most recently active first (buried ones are dimmed and marked ▾). The order is sorted when
-// the list opens and stays while it is open.
+// in the order of the iTerm2 tab bars (window by window; buried ones are dimmed, marked ▾ and
+// listed at the place they come back to; remote rows last). The order is sorted when the list
+// opens and stays while it is open.
 // Each row has an agent mark (built-in table, overridden by ~/.agent-hover/agents.json). With the
 // cursor on that mark, the hover frame shows the agent, model, CPU and memory instead of the screen;
 // a red flame marks an agent that is not working but uses much CPU.
@@ -104,7 +105,7 @@ struct Row: Decodable {
     let focused: Bool
     let question: String?  // what a waiting agent asks (older daemons do not send it)
     let cwd: String?       // the agent's folder (older daemons do not send it)
-    var pinned: Bool?      // pinned in the panel: never parked, listed first
+    var pinned: Bool?      // pinned in the panel: never parked
     let hidden: Bool?      // hidden by hand in the panel: buried until its state changes
     let model: String?     // the model from the agent's transcript, e.g. "gpt-5.6-sol (openai)"
     let unseen: Bool?      // done, and the person has not looked at the tab since
@@ -118,6 +119,7 @@ struct Row: Decodable {
     let status: AgentStatus?  // model, effort and context use of the agent session (quota.py)
     let subagents: Subagents? // the session's subagents (subagents.py)
     let asleep_s: Double?  // time the Mac slept since `last` (lid closed): not idle time (sleeps.py)
+    let order: [Double]?   // place in the tab bars (daemon tab_order), compared as a list; older daemons: none
 }
 
 struct Subagents: Decodable {
@@ -1422,17 +1424,29 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         layout()
     }
 
-    /// One list by the latest hook event, newest first; buried tabs mix in (dimmed, marked ▾).
+    /// One list in the order of the tab bars (the daemon's "order"), so the rows match the
+    /// person's memory of the tabs; buried tabs mix in at their place (dimmed, marked ▾). An
+    /// older daemon sends no order: pinned first, then the latest hook event, newest first.
     /// While the list is open, rows keep their place so a row does not move under the cursor;
     /// a new row goes to the end.
     func sorted(_ rows: [Row]) -> [Row] {
         func key(_ r: Row) -> (Int, Double, String) { (r.pinned == true ? 0 : 1, -(r.last ?? r.since), r.name) }
+        func before(_ a: Row, _ b: Row) -> Bool {
+            switch (a.order, b.order) {
+            case let (x?, y?):
+                if x != y { return x.lexicographicallyPrecedes(y) }
+                return a.name < b.name
+            case (.some, nil): return true
+            case (nil, .some): return false
+            case (nil, nil): return key(a) < key(b)
+            }
+        }
         if order.isEmpty || alwaysExpanded {
-            let fresh = rows.sorted { key($0) < key($1) }
+            let fresh = rows.sorted(by: before)
             order = Dictionary(uniqueKeysWithValues: fresh.enumerated().map { ($1.session, $0) })
         }
         func pos(_ r: Row) -> Int { order[r.session] ?? Int.max }
-        return rows.sorted { pos($0) != pos($1) ? pos($0) < pos($1) : key($0) < key($1) }
+        return rows.sorted { pos($0) != pos($1) ? pos($0) < pos($1) : before($0, $1) }
     }
 
     func setUpPreview() {
@@ -2208,11 +2222,10 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         for r in local { sendRequest("close", r.session, extra: ["last": r.last ?? r.since]) }
     }
 
-    /// Pin or unpin; the daemon keeps the pins. The list sorts again, pinned rows first.
+    /// Pin or unpin; the daemon keeps the pins.
     func setPin(_ row: Row, _ on: Bool) {
         sendRequest(on ? "pin" : "unpin", row.session)
         pendingPins[row.session] = (on, Date())
-        order = [:]
         layout()
     }
 
