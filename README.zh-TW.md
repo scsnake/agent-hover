@@ -102,7 +102,7 @@
 
 - **回來：** 代理在**等你**，或已**完成**但你還沒看過（完成後的 20 分鐘內）。代理結束時也會回來。
 - **隱藏：** **已完成**（看過）或**閒置**的分頁，在 20 分鐘後。**工作中**的分頁只會因下方的 N 上限而隱藏（設定 `daemon.working_park_s` 可讓它在你離開該秒數後也隱藏）。Mac 睡眠（闔上螢幕）的時間不算閒置時間，這裡和收合舊分頁（`panel.fold_idle_h`、`panel.fold_waiting_h`）都一樣。清單中的「ago」時間仍是實際經過的時間。
-- **分頁太多：** 顯示的代理分頁超過 N（5）個時，最久沒有活動的分頁先隱藏，不論狀態。活動時間取「你離開分頁」和「狀態改變」中較晚的一個。所以你在兩個分頁間切換時，隱藏的是較舊的分頁，不是這兩個之一。已完成但你還沒看過的分頁，會保留位置 20 分鐘。之後它也可能被隱藏，且不會自己回來，清單仍會標示它是新的。沒有代理的分頁不計入。
+- **分頁太多：** 顯示的代理分頁超過 N（5）個時，最久沒有活動的分頁先隱藏，不論狀態。活動時間取「你離開分頁」和「狀態改變」中較晚的一個。所以你在兩個分頁間切換時，隱藏的是較舊的分頁，不是這兩個之一。最近 5 分鐘內有活動的分頁不會因這個上限而隱藏：你同時使用超過 N 個分頁時，它們都會保留，只隱藏較舊的分頁。已完成但你還沒看過的分頁，會保留位置 20 分鐘。之後它也可能被隱藏，且不會自己回來，清單仍會標示它是新的。沒有代理的分頁不計入。
 - **永不隱藏：** 你正在用的分頁、每個視窗目前選取的分頁、等待中的分頁、釘選的分頁、視窗的最後一個分頁、有分割窗格的分頁。**Hide now** 可略過前兩項。
 - **打字時不打擾：** 自動叫回分頁前，會等到 3 秒內沒有按鍵。之後，你打字的視窗會拿回鍵盤焦點。
 
@@ -119,7 +119,7 @@
   "panel":  {"font_size": 12, "list_width": 440, "hover_ms": 120,
              "hotkey": "ctrl+opt+space", "fold_idle_h": 12, "fold_waiting_h": 24, "closed_days": 7,
              "dock_px": 4, "dock_delay_ms": 500, "magnet_px": 24},
-  "daemon": {"n_active": 5, "idle_min": 20, "working_park_s": 0,
+  "daemon": {"n_active": 5, "cap_grace_min": 5, "idle_min": 20, "working_park_s": 0,
              "cpu_hot_pct": 50, "cpu_hot_min": 2, "notify_limit_reset": true, "reopen": true},
   "agents": {"extra": []},
   "remote": {"hosts": []},
@@ -137,6 +137,7 @@
 - `panel.closed_days`：搜尋時也列出最近 N 天關閉的代理（只算真正的對話，不含 `claude -p` 或 `codex exec`）。點一下：新分頁會執行 `cd <資料夾>`，並輸入 `claude --resume <id>`（或 `codex resume <id>`），但不按 Enter。指令會沿用該對話啟動時的選項（例如 `--model`、`--effort`、`--permission-mode`、`--dangerously-skip-permissions`，Codex 的 `-m`、`-s`、`-c`），並去掉提示詞、`--continue`/`--resume`、對話 ID、`--name` 與 `--worktree`。若你在對話中換過模型（`/model`），`--model`（Codex 為 `-m`）的值會改用對話紀錄中最後使用的模型。Codex 的 `-c model_reasoning_effort=...` 也會改用最後一輪的 effort。重新啟動後的還原使用同一個指令，但會直接執行。背景程式把每個啟動指令存在 `~/.agent-hover/commands.json`（保留 60 天）。背景程式沒看過就結束的對話，使用不帶選項的指令。`0` 表示關閉。
 - `panel.dock_px`、`panel.dock_delay_ms`：螢幕邊緣有多「黏」。拖曳中的面板要推過右邊緣至少 `dock_px`，並停留 `dock_delay_ms`（此時出現藍框），放開才會變成邊緣細條。稍微拉回就會變回面板。
 - `panel.magnet_px`：拖曳中的面板離螢幕邊緣在這個距離以內時，會貼齊邊緣（從邊緣細條拉出來後也一樣）。拖曳時按住 ⌥（Option）就不吸附。`0` 表示關閉。
+- `daemon.cap_grace_min`：最近 N 分鐘內有活動的分頁，不會因 `n_active` 上限而隱藏。所以你同時使用的分頁可以超過 `n_active` 個。預設 `5`。`0` 讓 `n_active` 成為硬上限。
 - `daemon.working_park_s`：你離開工作中的分頁這麼多秒後就隱藏它。預設 `0`：只有在可見的代理分頁超過 `n_active` 時，工作中的分頁才會隱藏。
 - `daemon.cpu_hot_pct`、`daemon.cpu_hot_min`：代理沒在工作，但 CPU 用量至少這個百分比、持續這麼多分鐘時，顯示紅色火焰。`cpu_hot_pct: 0` 表示關閉。
 - `daemon.notify_limit_reset`：Codex 分頁因用量上限而等待時，把滑鼠停在它的代理標記上，即可看到重置時間。到了重置時間，macOS 會跳出通知，告訴你代理可以繼續（Codex 不會自己繼續）；之後你第一次展開清單時，該代理標記會閃爍 30 秒，或直到你在面板上點一下。`false` 表示不通知。第一次通知時，系統可能會要求你允許 Script Editor 的通知。

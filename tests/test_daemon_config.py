@@ -4,7 +4,7 @@ from agent_hover import agents, daemon
 
 
 def args(**kw):
-    base = {"n": None, "idle_min": None, "working_park_s": None, "cpu_hot_pct": None, "cpu_hot_min": None}
+    base = {"n": None, "cap_grace_min": None, "idle_min": None, "working_park_s": None, "cpu_hot_pct": None, "cpu_hot_min": None}
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -12,7 +12,7 @@ def args(**kw):
 def test_defaults_without_config():
     a = args()
     daemon.apply_config(a, {})
-    assert (a.n, a.idle_min, a.working_park_s) == (5, 20.0, 0.0)
+    assert (a.n, a.cap_grace_min, a.idle_min, a.working_park_s) == (5, 5.0, 20.0, 0.0)
 
 
 def test_config_then_flag_wins(monkeypatch):

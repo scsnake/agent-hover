@@ -1,6 +1,6 @@
 """agent-hover daemon: keep N active agent tabs in iTerm2; bury and unbury by agent state.
 
-  uv run python -m agent_hover.daemon [--apply] [--n 5] [--idle-min 20] [--working-park-s 120]
+  uv run python -m agent_hover.daemon [--apply] [--n 5] [--cap-grace-min 5] [--idle-min 20] [--working-park-s 120]
   uv run python -m agent_hover.daemon --restore     # unbury every session this tool buried, then exit
 
 Without --apply it only logs what it would do (dry run).
@@ -779,7 +779,8 @@ async def run(conn, args):
     if args.restore:
         await restore_all(app)
         return
-    cfg = Config(n_active=args.n, idle_park_s=args.idle_min * 60, working_park_s=args.working_park_s)
+    cfg = Config(n_active=args.n, idle_park_s=args.idle_min * 60, working_park_s=args.working_park_s,
+                 cap_grace_s=args.cap_grace_min * 60)
     focus = Focus()
     await focus.refresh(app)
 
@@ -827,7 +828,7 @@ async def run(conn, args):
     remote_tabs, remote_done, remote_notified = {}, {}, set()
     for h in hosts:
         h.start()
-    log("start", apply=args.apply, n=cfg.n_active, idle_park_s=cfg.idle_park_s,
+    log("start", apply=args.apply, n=cfg.n_active, cap_grace_s=cfg.cap_grace_s, idle_park_s=cfg.idle_park_s,
         working_park_s=cfg.working_park_s, remote=[h.name for h in hosts])
     try:
         while not stop.is_set():
@@ -1240,7 +1241,7 @@ def run_reconnecting(args):
         time.sleep(WATCH_S)
 
 
-DAEMON_DEFAULTS = {"n":("n_active", 5), "idle_min": ("idle_min", 20.0),
+DAEMON_DEFAULTS = {"n":("n_active", 5), "cap_grace_min": ("cap_grace_min", 5.0), "idle_min": ("idle_min", 20.0),
                    "working_park_s": ("working_park_s", 0.0),
                    "cpu_hot_pct": ("cpu_hot_pct", 50.0), "cpu_hot_min": ("cpu_hot_min", 2.0)}
 
@@ -1265,6 +1266,8 @@ def main():
     p.add_argument("--restore", action="store_true", help="unbury every session this tool buried, then exit")
     # Defaults come from config.json "daemon" (see config.example.json); a flag overrides it.
     p.add_argument("--n", type=int, help="max visible agent tabs (default 5)")
+    p.add_argument("--cap-grace-min", type=float,
+                   help="a tab used in the last N minutes is not parked by --n (default 5; 0: hard cap)")
     p.add_argument("--idle-min", type=float, help="park a seen done/idle tab after N minutes (default 20)")
     p.add_argument("--working-park-s", type=float,
                    help="park a working tab N s after it lost focus (default 120)")

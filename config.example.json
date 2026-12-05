@@ -13,6 +13,7 @@
   },
   "daemon": {
     "n_active": 5,
+    "cap_grace_min": 5,
     "idle_min": 20,
     "working_park_s": 0,
     "cpu_hot_pct": 50,

@@ -1,7 +1,7 @@
 from agent_hover.rules import Config, Tab, decide
 from agent_hover.states import DONE, IDLE, WAITING, WORKING, iterm_session_uuid, map_event
 
-CFG = Config(n_active=3, idle_park_s=600, working_park_s=30, settle_s=3)
+CFG = Config(n_active=3, idle_park_s=600, working_park_s=30, settle_s=3, cap_grace_s=0)  # hard cap
 NOW = 10_000.0
 
 
@@ -126,7 +126,7 @@ def test_selected_done_tab_is_not_seen_while_app_inactive():
 
 
 def test_default_working_tab_parks_only_over_n():
-    cfg = Config(n_active=2, idle_park_s=600, settle_s=3)  # working_park_s 0: no timer
+    cfg = Config(n_active=2, idle_park_s=600, settle_s=3, cap_grace_s=0)  # working_park_s 0: no timer
     busy = [tab(s, WORKING, age=5000, last_focus_ts=NOW - 5000) for s in ("a", "b")]
     assert decide(busy, NOW, cfg, NOW - 60, {"w1": 99}).bury == []
     d = decide(busy + [tab("c", WORKING, age=5000, last_focus_ts=NOW - 100)], NOW, cfg, NOW - 60, {"w1": 99})
@@ -154,7 +154,7 @@ def test_cap_parks_oldest_activity_before_state_order():
             tab("b", DONE, age=50, last_focus_ts=NOW - 5),
             tab("c", WORKING, age=0, last_focus_ts=NOW - 3000, state_since=NOW - 3000),
             tab("d", WORKING, age=0, last_focus_ts=NOW - 4000, state_since=NOW - 4000)]
-    cfg = Config(n_active=3, idle_park_s=600, settle_s=3)  # working_park_s 0: only the cap parks
+    cfg = Config(n_active=3, idle_park_s=600, settle_s=3, cap_grace_s=0)  # working_park_s 0: only the cap parks
     d = decide(tabs, NOW, cfg, NOW - 60, {"w1": 99})
     assert d.bury == ["d"]
 
@@ -199,3 +199,39 @@ def test_bury_for_room_is_marked():
     # Four visible: x goes for the cap anyway, y only for room.
     d = run(tabs + [tab("w", IDLE, age=50, last_focus_ts=NOW - 50)])
     assert d.bury == ["x", "y"] and d.for_room == ["y"]
+
+
+GRACE = Config(n_active=5, idle_park_s=1200, settle_s=3, cap_grace_s=300)
+
+
+def test_cap_keeps_tabs_used_in_grace_time():
+    # Seven tabs, each used in the last 5 min: the cap of 5 parks none of them.
+    tabs = [tab(s, st, age=a, last_focus_ts=NOW - a)
+            for s, st, a in (("a", WORKING, 10), ("b", DONE, 60), ("c", IDLE, 120), ("d", WORKING, 180),
+                             ("e", DONE, 240), ("f", IDLE, 290), ("g", WORKING, 299))]
+    assert decide(tabs, NOW, GRACE, NOW - 60, {"w1": 99}).bury == []
+
+
+def test_cap_parks_only_tabs_past_grace_time():
+    # Six recent tabs and two old ones: the cap parks both old ones, the recent six stay.
+    recent = [tab(s, WORKING, age=0, last_focus_ts=NOW - 30 * i, state_since=NOW - 30 * i)
+              for i, s in enumerate("abcdef")]
+    old = [tab("x", WORKING, age=0, last_focus_ts=NOW - 900, state_since=NOW - 900),
+           tab("y", DONE, age=1000, last_focus_ts=NOW - 600)]
+    d = decide(recent + old, NOW, GRACE, NOW - 60, {"w1": 99})
+    assert sorted(d.bury) == ["x", "y"]
+
+
+def test_cap_grace_still_lets_waiting_tab_come_back():
+    # A raise needs room, but every visible tab is recent: raise it, park none.
+    tabs = [tab("w", WAITING, buried=True)] + [tab(s, IDLE, age=60, last_focus_ts=NOW - 60) for s in "abcde"]
+    d = decide(tabs, NOW, GRACE, NOW - 60, {"w1": 99})
+    assert d.unbury == ["w"] and d.bury == []
+
+
+def test_cap_grace_leaves_out_sleep():
+    # Used 1 h ago, but the Mac slept 58 min of it: still in grace time.
+    tabs = [tab(s, IDLE, age=60, last_focus_ts=NOW - 60) for s in "abcde"]
+    tabs.append(tab("z", WORKING, age=0, last_focus_ts=NOW - 3600, state_since=NOW - 3600))
+    assert decide(tabs, NOW, GRACE, NOW - 60, {"w1": 99}, asleep=lambda t0, t1: 3480).bury == []
+    assert decide(tabs, NOW, GRACE, NOW - 60, {"w1": 99}).bury == ["z"]

@@ -7,6 +7,7 @@ from agent_hover.states import DONE, IDLE, WAITING, WORKING
 @dataclass
 class Config:
     n_active: int = 5            # max visible agent tabs, when the rules can keep to it
+    cap_grace_s: float = 5 * 60   # a tab with activity this recent is not parked by the n_active cap
     idle_park_s: float = 20 * 60  # park a seen "done" or "idle" tab after this time
     working_park_s: float = 0     # park a working tab this long after it lost focus; 0 = never by time
     settle_s: float = 3           # do nothing this soon after a focus change
@@ -83,6 +84,8 @@ def parkable(t, now, cfg, asleep=None):
 # Over n_active, the tab with the oldest activity is parked first, so the tabs the person
 # uses now stay (switching between two tabs never parks one of them while older tabs are
 # shown). Equal activity (all old tabs at daemon start): lower value here is parked first.
+# A tab with activity in the last cap_grace_s is not parked by the cap: when the person
+# uses more than n_active tabs at a time, all of them stay (the cap is soft).
 PARK_ORDER = {IDLE: 0, DONE: 1, WORKING: 2}
 
 
@@ -105,7 +108,8 @@ def decide(tabs, now, cfg, last_focus_change_ts, window_tab_counts, asleep=None)
     over_now = len(remaining) - cfg.n_active  # over the cap without the unbury list
     over = over_now + len(d.unbury)
     if over > 0:
-        extra = sorted((t for t in remaining if not must_show(t, now, cfg, asleep)),
+        extra = sorted((t for t in remaining if not must_show(t, now, cfg, asleep)
+                        and idle_for(t, now, asleep) > cfg.cap_grace_s),
                        key=lambda t: (activity_ts(t), PARK_ORDER.get(t.state, 0), t.state_ts))
         for i, t in enumerate(extra[:over]):
             d.bury.append(t.session)
