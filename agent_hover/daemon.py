@@ -21,7 +21,7 @@ from pathlib import Path
 
 import iterm2
 
-from agent_hover import agents, commands, marks, quota, remote, reopen, search, sleeps, states, subagents
+from agent_hover import activity, agents, commands, marks, quota, remote, reopen, search, sleeps, states, subagents
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, detect_agent, process_table, seed_record, title_state,
@@ -161,6 +161,23 @@ async def seed_agents(app, known, checked):
             states.write_state(sid, rec)
             log("seed", session=sid, agent=agent, state=rec["state"],
                 agent_session=rec.get("agent_session"))
+
+
+def rule_times(sid, r, since, last_focus, known, buried_by_us, started):
+    """(state start, last focus) of a tab for the rules; updates since and last_focus.
+
+    known: tabs with times saved before a restart (activity.py): their times are real. For
+    another tab seen at the start, they are not known: a visible tab's old state counts from
+    the start, and so does its last focus (it counts as seen, so an old "done" tab can park
+    later). Else the park order (oldest activity first) would put it before the old tabs. A
+    tab that we had buried (for example during a crash) is not seen: it must come back."""
+    if since.get(sid, (None,))[0] != r["state"]:
+        since[sid] = (r["state"], r["ts"])
+    real = buried_by_us or sid in known
+    state_since = since[sid][1] if real else max(since[sid][1], started)
+    old_visible = r["ts"] < started - 60 and not buried_by_us
+    lf = last_focus.setdefault(sid, started if old_visible else 0.0)
+    return state_since, lf
 
 
 def hot_update(hot_since, sid, state, cpu, now, cfg_pct, cfg_min):
@@ -790,7 +807,12 @@ async def run(conn, args):
         loop.add_signal_handler(sig, stop.set)
 
     started = time.time()
-    last_focus, pinned, last_sig = {}, {}, None
+    # Last focus and state start of each tab, from before a restart (activity.py): a tab with
+    # them keeps its real last activity, so a restart does not make every tab look recent.
+    saved_focus, saved_since = activity.load(started)
+    known = set(saved_focus)
+    last_focus, pinned, last_sig = dict(saved_focus), {}, None
+    activity_ts = started
     # Pins and hides, saved by tab and agent session: they come back after an iTerm2 restore.
     pins = load_pins()
     hidden = load_hidden()  # session -> its state when the person hid it (panel): buried until that changes
@@ -807,7 +829,7 @@ async def run(conn, args):
                      and states.load_config()["daemon"].get("reopen") is False)
     reopen_at = started + reopen.CHECK_AFTER_S if reopen_on and saver.prev else None
     deferring = False  # automatic unburies wait while the person types
-    since = {}  # session -> (state, time the daemon first saw that state)
+    since = dict(saved_since)  # session -> (state, time the daemon first saw that state)
     names, names_ts = {}, 0.0
     tab_titles = {}  # session -> (time read, title from its transcript): for a placeholder tab name
     models = {}  # session -> (time read, model or None)
@@ -922,21 +944,18 @@ async def run(conn, args):
                     window, is_buried = ours[sid]["window"], True
                 else:
                     continue  # closed, or buried by the person
-                # At start, treat old visible states as seen, so old "done" tabs can park later.
-                # A tab that was buried (for example during a crash) is not seen: it must come back.
-                if since.get(sid, (None,))[0] != r["state"]:
-                    since[sid] = (r["state"], r["ts"])
-                # For the rules, a visible tab's state from before the start counts from the start,
-                # the same as last_focus below: when the person last used the tab is not known. Else
-                # the park order (oldest activity first) would put it before the old tabs.
-                state_since = since[sid][1] if sid in ours else max(since[sid][1], started)
-                old_visible = r["ts"] < started - 60 and sid not in ours
-                lf = last_focus.setdefault(sid, started if old_visible else 0.0)
+                state_since, lf = rule_times(sid, r, since, last_focus, known, sid in ours, started)
                 tabs.append(Tab(session=sid, window=window, state=r["state"], state_ts=r["ts"],
                                 buried=is_buried, focused=focus.has(sid), last_focus_ts=lf,
                                 pinned=pinned.get(sid) == r["state"] or sid in pins, state_since=state_since,
                                 selected=selected, hidden=sid in hidden))
 
+            if now - activity_ts > activity.SAVE_S:
+                activity_ts = now
+                try:
+                    activity.save(last_focus, since, now)
+                except OSError as e:
+                    log("activity_save_failed", error=str(e))
             # Panel snapshot: every live agent tab, visible or buried (also split tabs).
             listed = [sid for sid, r in recs.items() if r.get("state") != states.ENDED
                       and (sid in where or sid in buried_now)]
@@ -1195,6 +1214,10 @@ async def run(conn, args):
     finally:  # also when run_watched cancels this task: iTerm2 went away
         for h in hosts:
             h.stop()
+        try:  # the next start (an update, a restart) goes on with these times
+            activity.save(last_focus, since, time.time())
+        except OSError:
+            pass
     if args.apply:
         await restore_all(app)
     log("stop")
