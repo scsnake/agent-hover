@@ -26,14 +26,16 @@ def test_panel_rows_follow_the_tab_bar(tmp_path, monkeypatch):
     far = daemon.remote_order(0, {"tmux-1-10": {"tmux_session": "a", "window": "10", "pane": "%3"},
                                   "tmux-1-2": {"tmux_session": "a", "window": "2", "pane": "%7"},
                                   "tmux-2-0": {"tmux_session": "b", "window": "0", "pane": "%1"}})
-    rows = [{"session": s, "name": s, "state": "idle", "since": 1, "buried": s.startswith("b"), "order": orders.get(s)}
+    rows = [{"session": s, "name": s, "state": "idle", "since": 1, "buried": s.startswith("b"),
+             "order": orders.get(s) or [daemon.LOCAL_END, 0, 0]}  # as the daemon sends it
             for s in ["c", "y", "b2", "gone", "a", "x", "b1", "b", "none"]]
     rows += [{"session": f"gpu:{k}", "name": k, "state": "idle", "since": 1, "buried": False, "order": o}
              for k, o in far.items()]
     daemon.write_panel(rows, apply=True)
     order = [r["session"] for r in json.loads((tmp_path / "panel.json").read_text())["rows"]]
-    assert order == ["a", "b1", "b2", "b", "c", "x", "y", "gone",
-                     "gpu:tmux-1-2", "gpu:tmux-1-10", "gpu:tmux-2-0", "none"]
+    # "none": buried by the person in iTerm2 (no place known): after the windows, before remote rows.
+    assert order == ["a", "b1", "b2", "b", "c", "x", "y", "none", "gone",
+                     "gpu:tmux-1-2", "gpu:tmux-1-10", "gpu:tmux-2-0"]
     # Tabs A B C D: C was buried (index 2), then A (index 0). Visible now: B D.
     later = daemon.tab_order(["w"], {"B": ("w", 0, 0), "D": ("w", 1, 0)},
                              {"C": {"window": "w", "index": 2, "ts": 1.0}, "A": {"window": "w", "index": 0, "ts": 2.0}})

@@ -277,7 +277,7 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None):
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
     sleeps.Sleeps.asleep; each row gets asleep_s, the time the Mac slept since its last event,
     which the panel leaves out of the idle time that folds a row."""
-    rows.sort(key=lambda r: (r.get("order") or [REMOTE_RANK * 2], r.get("name") or ""))
+    rows.sort(key=lambda r: (r.get("order") or [REMOTE_RANK * 2], r.get("name") or ""))  # no order: older callers
     if asleep is not None:
         now = time.time()
         for r in rows:
@@ -1222,7 +1222,7 @@ async def run(conn, args):
                           "pinned": sid in pins, "hidden": sid in hidden, "model": models.get(sid, (0, None))[1],
                           "cpu": usage.get(sid, (None, None))[0], "mem_mb": usage.get(sid, (None, None))[1],
                           "hot": hot.get(sid, False), "quota": quotas.get(sid), "status": statuses.get(sid),
-                          "subagents": subs.get(sid), "order": orders.get(sid),
+                          "subagents": subs.get(sid), "order": orders.get(sid) or [LOCAL_END, 0, 0],
                           "unseen": recs[sid]["state"] == states.DONE and not focus.has(sid)
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),
