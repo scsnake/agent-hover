@@ -34,6 +34,10 @@ def test_panel_rows_follow_the_tab_bar(tmp_path, monkeypatch):
     order = [r["session"] for r in json.loads((tmp_path / "panel.json").read_text())["rows"]]
     assert order == ["a", "b1", "b2", "b", "c", "x", "y", "gone",
                      "gpu:tmux-1-2", "gpu:tmux-1-10", "gpu:tmux-2-0", "none"]
+    # Tabs A B C D: C was buried (index 2), then A (index 0). Visible now: B D.
+    later = daemon.tab_order(["w"], {"B": ("w", 0, 0), "D": ("w", 1, 0)},
+                             {"C": {"window": "w", "index": 2, "ts": 1.0}, "A": {"window": "w", "index": 0, "ts": 2.0}})
+    assert sorted(later, key=later.get) == ["A", "B", "C", "D"]
     # The numbers only (the panel decodes [Double]).
     assert all(isinstance(v, (int, float)) for o in list(orders.values()) + list(far.values()) for v in o)
 

@@ -224,18 +224,39 @@ REMOTE_RANK = 2e6  # remote rows: after all local tabs
 
 def tab_order(win_ids, places, ours):
     """Panel order: the order of the iTerm2 tab bars, so the rows match the person's memory of
-    the tabs. session -> [window, place, tie, pane], compared as a list.
+    the tabs. session -> [window, place, pane], compared as a list.
 
     win_ids: window IDs in iTerm2's order. places: session -> (window ID, tab index, pane index)
-    of the visible tabs. ours: tabs we buried -> {"window", "index", "ts"}: a buried tab sorts
-    where unbury puts it back (before the tab now at its old index; the earlier buried first)."""
+    of the visible tabs. ours: tabs we buried -> {"window", "index", "ts"}. Each index is the
+    tab's place when it was buried, so the buries are undone in reverse order (the last one
+    first, each at its index): that gives the window's tabs as they were before the buries."""
     rank = {w: i for i, w in enumerate(win_ids)}
-    out = {sid: [rank.get(w, LOCAL_END), i, 0, p] for sid, (w, i, p) in places.items()}
-    for sid, info in ours.items():
-        if sid not in out:
-            index = info.get("index") if isinstance(info.get("index"), int) else LOCAL_END
-            ts = info.get("ts") if isinstance(info.get("ts"), (int, float)) else 0
-            out[sid] = [rank.get(info.get("window"), LOCAL_END), index - 0.5, ts, 0]
+    slots = {}  # window -> its tabs: ("tab", tab index) or ("buried", session)
+    for w, i, _ in places.values():
+        slots.setdefault(w, set()).add(i)
+    slots = {w: [("tab", i) for i in sorted(tabs)] for w, tabs in slots.items()}
+    out = {}
+
+    def when(e):
+        return e[1].get("ts") if isinstance(e[1].get("ts"), (int, float)) else 0
+
+    for sid, info in sorted(((s, i) for s, i in ours.items() if s not in places), key=when, reverse=True):
+        w = info.get("window")
+        if w not in rank:
+            out[sid] = [LOCAL_END, when((sid, info)), 0]  # its window is gone
+            continue
+        tabs = slots.setdefault(w, [])
+        index = info.get("index") if isinstance(info.get("index"), int) else len(tabs)
+        tabs.insert(min(max(index, 0), len(tabs)), ("buried", sid))
+    place = {}
+    for w, tabs in slots.items():
+        for pos, (kind, x) in enumerate(tabs):
+            if kind == "buried":
+                out[x] = [rank[w], pos, 0]
+            else:
+                place[(w, x)] = [rank.get(w, LOCAL_END), pos]
+    for sid, (w, i, p) in places.items():
+        out[sid] = place[(w, i)] + [p]
     return out
 
 
