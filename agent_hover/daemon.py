@@ -11,11 +11,13 @@ import asyncio
 import ctypes
 import fcntl
 import json
+import os
 import re
 import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1303,14 +1305,68 @@ async def run_watched(conn, args):
                 await task
             except BaseException:  # noqa: BLE001 - the cancel, or an error from the dead link
                 pass
-            loop = asyncio.get_running_loop()
-            for sig in (signal.SIGTERM, signal.SIGINT):  # run() set them on this loop
-                loop.remove_signal_handler(sig)
+            drop_signal_handlers()
             return LOST
     if not task.cancelled() and task.exception() is not None and connection_closed(conn):
         log("iterm2_lost_error", error=repr(task.exception())[:200])
+        drop_signal_handlers()
         return LOST  # a call on the dead link raised instead of hanging
     return task.result()
+
+
+def drop_signal_handlers():
+    """Remove the SIGTERM and SIGINT handlers that run() set on this loop. The iterm2 library
+    makes a new loop for the next connect and never closes this one: a handler left here
+    swallows SIGTERM, so "./run.sh stop" could not stop a daemon that waits for iTerm2."""
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.remove_signal_handler(sig)
+
+
+LOGIN_WATCH_S = 5.0  # how often the login watch looks at loginwindow
+LOGIN_GRACE_S = 30.0  # after its SIGTERM, the time the daemon gets to stop by itself
+
+
+def login_window_pids():
+    """PIDs of this user's loginwindow (its GUI login session): a set, empty when there is
+    none, or None when the process list cannot be read (pgrep error)."""
+    try:
+        r = subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), "loginwindow"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode not in (0, 1):  # 1: no match; other codes: pgrep failed
+        return None
+    return {int(x) for x in r.stdout.split() if x.isdigit()}
+
+
+def watch_login(start, pids=login_window_pids, sleep=time.sleep, kill=os.kill, exit_=os._exit):
+    """Block until the login session in which the daemon started ends, then end the daemon.
+    After a logout (also one that a WindowServer crash forces) this process lives on outside
+    any GUI session: it cannot reach the new iTerm2, the iterm2 library's connect retry runs
+    osascript twice a second forever, and the supervisor of the next login thinks the daemon
+    runs. SIGTERM first: a connected run() stops in its normal way, and in the connect retry
+    (no handler) it ends the process. If the daemon still runs LOGIN_GRACE_S later: exit."""
+    while True:
+        sleep(LOGIN_WATCH_S)
+        now = pids()
+        if now is not None and not (now & start):
+            break
+    log("login_session_ended", was=sorted(start), now=sorted(now))
+    kill(os.getpid(), signal.SIGTERM)
+    sleep(LOGIN_GRACE_S)
+    log("login_session_exit")
+    exit_(0)
+
+
+def start_login_watch():
+    """Start watch_login in a thread, or do nothing without a GUI login (a start over ssh)."""
+    start = login_window_pids()
+    if not start:
+        return None
+    t = threading.Thread(target=watch_login, args=(start,), name="login-watch", daemon=True)
+    t.start()
+    return t
 
 
 def run_reconnecting(args):
@@ -1371,6 +1427,7 @@ def main():
     if args.restore:
         iterm2.run_until_complete(lambda conn: run(conn, args))
     else:
+        start_login_watch()
         run_reconnecting(args)
 
 

@@ -256,6 +256,7 @@ Everything stays on your Mac. There are no network calls, except:
 - The app-server ends its sessions when it restarts, for example after a Codex update, but the `codex` in the tab goes on. So a `SessionEnd` from the app-server does not end the tab: the tab keeps its state and session. The daemon marks the tab ended when no agent runs in it any more.
 - Peek reads the hovered tab's screen through iTerm2, and keeps the last lines in `~/.agent-hover/peek.json`.
 - The daemon saves the time you last used each agent tab and when its state began in `~/.agent-hover/activity.json`, every 10 s and at its stop. A restart within 10 min reads them, so the tabs keep their real last activity: the extra tabs are hidden at once, not after 5 or 20 min. After a longer stop, the start time counts as the last activity, as before.
+- After a logout (also one forced by a WindowServer crash), the daemon and the panel can live on outside the new login session. There they cannot reach iTerm2. The daemon watches its loginwindow every 5 s: when that login session ends, it stops (logged as `login_session_ended`). With autostart on, the supervisor also ends a daemon or panel that started before the current loginwindow, then starts new ones.
 - For the subagent frame, the daemon reads the end of each subagent's log and keeps its last tool call and last message in `~/.agent-hover/panel.json`, while the tab is open.
 
 ## How it works

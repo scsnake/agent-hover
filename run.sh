@@ -44,6 +44,29 @@ panel_alive() {
 
 mode() { [[ " $1 " == *" --apply "* ]] && echo "APPLY mode" || echo "DRY-RUN mode"; }
 
+# Start time of a process in epoch seconds, or nothing.
+started_at() {
+  local t; t="$(ps -p "$1" -o lstart= 2>/dev/null | xargs || true)"
+  [[ -n "$t" ]] && LC_ALL=C date -j -f "%a %b %d %T %Y" "$t" +%s 2>/dev/null || true
+}
+
+# True if the process started before this user's loginwindow: it outlived a logout (also one
+# that a WindowServer crash forces), so it cannot reach the GUI or the new iTerm2.
+from_old_login() {
+  local lw p lwt
+  lw="$(pgrep -x -u "$(id -u)" loginwindow 2>/dev/null | head -1 || true)"
+  [[ -n "$lw" ]] || return 1
+  p="$(started_at "$1")"; lwt="$(started_at "$lw")"
+  [[ -n "$p" && -n "$lwt" ]] && (( p < lwt ))
+}
+
+# SIGTERM, then SIGKILL if the process still runs 10 s later.
+end_process() {
+  kill -TERM "$1" 2>/dev/null || return 0
+  for _ in $(seq 20); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.5; done
+  kill -KILL "$1" 2>/dev/null || true
+}
+
 case "${1:-up}" in
   up)
     [[ $# -gt 0 ]] && shift
@@ -247,10 +270,20 @@ PY
     esac
     ;;
   supervise)
-    # Run by the LaunchAgent. Every 10 s: when iTerm2 runs and "down" did not pause it,
-    # start the daemon and the panel if they are not running.
+    # Run by the LaunchAgent. Every 10 s: end a daemon or panel left from an older login
+    # session; then, when iTerm2 runs and "down" did not pause it, start the daemon and the
+    # panel if they are not running.
     echo "$(date '+%F %T') supervise started"
     while true; do
+      # A daemon or panel from an older login session blocks a new start: end it.
+      if alive && from_old_login "$(cat "$PID")"; then
+        echo "$(date '+%F %T') daemon $(cat "$PID") is from an older login session: ending it"
+        end_process "$(cat "$PID")"; rm -f "$PID"
+      fi
+      if panel_alive && from_old_login "$(cat "$PANEL_PID")"; then
+        echo "$(date '+%F %T') panel $(cat "$PANEL_PID") is from an older login session: ending it"
+        end_process "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"
+      fi
       if [[ ! -f "$PAUSED" ]] && pgrep -x iTerm2 >/dev/null; then
         alive || "$0" start --apply || true
         panel_alive || "$0" panel || true
