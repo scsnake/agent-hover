@@ -7,6 +7,11 @@ give them without a request, so `./install.sh` puts this wrapper in front of the
 command. It writes ~/.agent-hover/quota/<agent>.json, and the session's model, effort and
 context use (agy: also its subagents) to ~/.agent-hover/status/<agent>-<session>.json, and
 prints only what the real command prints. Standard library only (it runs at every status-line update); it never fails the line.
+
+Several accounts of one agent: set AGENT_HOVER_ACCOUNT=<label> in the environment of the
+agent's non-default accounts (for example in the wrapper that starts it with another
+CLAUDE_CONFIG_DIR or HOME). The quota then goes to quota/<agent>@<label>.json, and the
+session status file names the account, so the panel shows each row its own account's limits.
 """
 import fcntl
 import json
@@ -21,6 +26,17 @@ HOME = Path(os.environ.get("AGENT_HOVER_HOME", Path.home() / ".agent-hover"))
 QUOTA_DIR = HOME / "quota"
 STATUS_DIR = HOME / "status"
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,63}")
+ACCOUNT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+
+
+def account():
+    """The AGENT_HOVER_ACCOUNT label, or None (the default account; a bad label is ignored)."""
+    a = os.environ.get("AGENT_HOVER_ACCOUNT", "")
+    return a if ACCOUNT_RE.fullmatch(a) else None
+
+
+def quota_name(agent, acct):
+    return f"{agent}@{acct}" if acct else agent
 
 
 def num(v):
@@ -101,9 +117,9 @@ def agy_subagents(data):
     return out
 
 
-def session_status(data, now, agent=""):
-    """(session ID, {model, effort, ctx (percent), tok_in, tok_out, ts}) or None. For agy also
-    "subagents" (agy_subagents)."""
+def session_status(data, now, agent="", acct=None):
+    """(session ID, {model, effort, ctx (percent), tok_in, tok_out, ts, account}) or None. For
+    agy also "subagents" (agy_subagents)."""
     sid = data.get("session_id") or data.get("conversation_id")
     if not isinstance(sid, str) or not SESSION_RE.fullmatch(sid):
         return None
@@ -113,7 +129,8 @@ def session_status(data, now, agent=""):
     level = effort.get("level") or model.get("effort")
     status = {"model": str(model.get("display_name") or model.get("id") or "")[:80] or None,
               "effort": str(level)[:20] if level else None, "ctx": num(ctx.get("used_percentage")),
-              "tok_in": num(ctx.get("total_input_tokens")), "tok_out": num(ctx.get("total_output_tokens")), "ts": now}
+              "tok_in": num(ctx.get("total_input_tokens")), "tok_out": num(ctx.get("total_output_tokens")), "ts": now,
+              "account": acct}
     if agent == "agy":
         status["subagents"] = agy_subagents(data)
     return sid, status
@@ -130,22 +147,23 @@ def save(agent, raw):
     if agent not in ("claude", "agy"):
         return
     try:
-        data, now = json.loads(raw), time.time()
+        data, now, acct = json.loads(raw), time.time(), account()
+        name = quota_name(agent, acct)
         found = picked(agent, data, now)
         if found and agent == "claude":
             QUOTA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with open(QUOTA_DIR / ".claude.lock", "a") as lock:  # sessions refresh at the same time
+            with open(QUOTA_DIR / f".{name}.lock", "a") as lock:  # sessions refresh at the same time
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
-                    old = json.loads((QUOTA_DIR / "claude.json").read_text())
+                    old = json.loads((QUOTA_DIR / f"{name}.json").read_text())
                 except (OSError, ValueError):
                     old = None
                 found = merged_claude(old if isinstance(old, dict) else None, found, now)
                 if found and found != old:
-                    write(QUOTA_DIR / "claude.json", found)
+                    write(QUOTA_DIR / f"{name}.json", found)
         elif found:
-            write(QUOTA_DIR / f"{agent}.json", found)
-        status = session_status(data, now, agent)
+            write(QUOTA_DIR / f"{name}.json", found)
+        status = session_status(data, now, agent, acct)
         if status:
             write(STATUS_DIR / f"{agent}-{status[0]}.json", status[1])
     except (OSError, ValueError, TypeError, AttributeError):

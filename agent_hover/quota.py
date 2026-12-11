@@ -8,13 +8,15 @@ agents already give; no request is sent, so a read costs no tokens and no quota.
 
 Each reader returns {"windows": [{"label": "5h", "used": percent, "resets_at": time or None}],
 "ts": time of the data} or None. The data is as old as the agent's last turn or status line.
+Claude and agy readers take an account label (AGENT_HOVER_ACCOUNT, see quota_tee.py): None is
+the default account; another label reads <agent>@<label>.json only.
 """
 import json
 import re
 import time
 from pathlib import Path
 
-from agent_hover import states
+from agent_hover import quota_tee, states
 
 QUOTA_DIR = states.HOME / "quota"
 STATUS_DIR = states.HOME / "status"  # <agent>-<session>.json: model, effort, context (quota_tee.py)
@@ -22,9 +24,11 @@ STATUS_KEEP_S = 7 * 86400
 CORALLINE = Path.home() / ".claude" / "coralline"
 
 
-def _load(agent):
+def _load(agent, account=None):
+    if account is not None and not quota_tee.ACCOUNT_RE.fullmatch(str(account)):
+        return None
     try:
-        data = json.loads((QUOTA_DIR / f"{agent}.json").read_text())
+        data = json.loads((QUOTA_DIR / f"{quota_tee.quota_name(agent, account)}.json").read_text())
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -52,11 +56,12 @@ def _coralline(span):
     return best
 
 
-def claude_quota(now=None):
+def claude_quota(now=None, account=None):
     """A window that has reset already is left out (its use is no longer known), so an old
-    claude.json (wrapper removed) does not hide the coralline store."""
+    claude.json (wrapper removed) does not hide the coralline store. The coralline store has no
+    account, so only the default account falls back to it."""
     now = time.time() if now is None else now
-    data = _load("claude")
+    data = _load("claude", account)
     if data and isinstance(data.get("windows"), dict):
         labels = {"five_hour": "5h", "seven_day": "7d"}
         windows = [{"label": labels[k], "used": w["used"], "resets_at": w.get("resets_at")}
@@ -64,6 +69,8 @@ def claude_quota(now=None):
                    and isinstance(w.get("used"), (int, float)) and (w.get("resets_at") or now + 1) > now]
         if windows:
             return {"windows": windows, "ts": data.get("ts")}
+    if account:
+        return None
     found = [(label, _coralline(span)) for label, span in (("5h", "5h"), ("7d", "7d"))]
     found = [(label, c) for label, c in found if c and c[1] > now]
     windows = [{"label": label, "used": c[0], "resets_at": c[1]} for label, c in found if c]
@@ -97,11 +104,11 @@ def codex_quota_file(path, tail_bytes=262144):
     return codex_quota(states._file_part(path, tail_bytes, tail=True), mtime)
 
 
-def agy_quota(model=None):
+def agy_quota(model=None, account=None):
     """The 5 h and weekly windows that apply to a model (the row's, else the status line's).
     A model with buckets of its own (gemini-argon-...-weekly) uses only those; any other model
     uses its family's (gemini-5h, gemini-weekly). Non-Gemini models are the "3p" family."""
-    data = _load("agy")
+    data = _load("agy", account)
     if not data or not isinstance(data.get("buckets"), dict):
         return None
     name = (model or data.get("model") or "").lower()

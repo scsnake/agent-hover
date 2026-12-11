@@ -10,8 +10,9 @@ from agent_hover import quota
 TEE = Path(__file__).resolve().parent.parent / "agent_hover" / "quota_tee.py"
 
 
-def run_tee(tmp_path, agent, payload, *command):
-    env = {**os.environ, "AGENT_HOVER_HOME": str(tmp_path)}
+def run_tee(tmp_path, agent, payload, *command, account=None):
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_HOVER_ACCOUNT"}
+    env.update({"AGENT_HOVER_HOME": str(tmp_path)}, **({"AGENT_HOVER_ACCOUNT": account} if account is not None else {}))
     args = [sys.executable, "-I", str(TEE), agent] + (["--", *command] if command else [])
     return subprocess.run(args, input=json.dumps(payload).encode(), capture_output=True, env=env)
 
@@ -152,3 +153,60 @@ def test_tee_ignores_true_false_numbers(tmp_path, monkeypatch):
     assert run_tee(tmp_path, "claude", payload).returncode == 0
     monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
     assert quota.claude_quota(now=0)["windows"] == [{"label": "7d", "used": 35.0, "resets_at": None}]
+
+
+def agy_payload(sid, weekly_left):
+    return {"session_id": sid, "model": {"id": "gemini-3.8-flash-high"}, "quota": {
+        "gemini-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 600},
+        "gemini-weekly": {"remaining_fraction": weekly_left, "reset_in_seconds": 86400}}}
+
+
+def test_agy_accounts_keep_their_own_limits(tmp_path, monkeypatch):
+    main, other = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6", "b7eb87ee-8095-4037-8ecd-48ea2ca692ea"
+    assert run_tee(tmp_path, "agy", agy_payload(main, 0.2)).returncode == 0
+    assert run_tee(tmp_path, "agy", agy_payload(other, 0.9), account="second").returncode == 0
+    assert sorted(p.name for p in (tmp_path / "quota").iterdir()) == ["agy.json", "agy@second.json"]
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+    assert quota.session_status("agy", main)["account"] is None
+    assert quota.session_status("agy", other)["account"] == "second"
+    week = lambda q: [w["used"] for w in q["windows"] if w["label"] == "7d"]
+    assert week(quota.agy_quota()) == [80.0]
+    assert week(quota.agy_quota(account="second")) == [10.0]
+    assert quota.agy_quota(account="third") is None
+    assert quota.agy_quota(account="../agy") is None  # a label never leaves the quota folder
+
+
+def test_claude_account_has_no_coralline_fallback(tmp_path, monkeypatch):
+    reset = int(time.time()) + 3600
+    payload = {"rate_limits": {"five_hour": {"used_percentage": 40, "resets_at": reset}}}
+    assert run_tee(tmp_path, "claude", payload, account="work").returncode == 0
+    assert sorted(p.name for p in (tmp_path / "quota").iterdir()) == [".claude@work.lock", "claude@work.json"]
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "CORALLINE", tmp_path / "coralline")
+    (tmp_path / "coralline" / "limit-5h.d" / f"{reset}_016.000").mkdir(parents=True)
+    assert [w["used"] for w in quota.claude_quota(account="work")["windows"]] == [40.0]
+    assert [w["used"] for w in quota.claude_quota()["windows"]] == [16.0]  # default: coralline
+    assert quota.claude_quota(account="other") is None
+
+
+def test_bad_account_label_is_the_default_account(tmp_path):
+    assert run_tee(tmp_path, "agy", agy_payload("458b21a3-3f6f-4e0d-ad44-ccab8caef0c6", 0.5),
+                   account="../x").returncode == 0
+    assert sorted(p.name for p in (tmp_path / "quota").iterdir()) == ["agy.json"]
+
+
+def test_daemon_rows_use_their_own_account(tmp_path, monkeypatch):
+    from agent_hover import daemon
+    a, b = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6", "b7eb87ee-8095-4037-8ecd-48ea2ca692ea"
+    assert run_tee(tmp_path, "agy", agy_payload(a, 0.2)).returncode == 0
+    assert run_tee(tmp_path, "agy", agy_payload(b, 0.9), account="second").returncode == 0
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+    recs = {"T1": {"agent": "agy", "agent_session": a}, "T2": {"agent": "agy", "agent_session": b},
+            "T3": {"agent": "codex"}}
+    statuses = {sid: quota.session_status("agy", r["agent_session"]) for sid, r in recs.items() if r["agent"] == "agy"}
+    codex_q = {"windows": [], "ts": 1}
+    q = daemon.row_quotas(list(recs), recs, statuses, {}, codex_q)
+    week = lambda sid: [w["used"] for w in q[sid]["windows"] if w["label"] == "7d"]
+    assert week("T1") == [80.0] and week("T2") == [10.0] and q["T3"] is codex_q

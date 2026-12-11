@@ -67,6 +67,20 @@ def notify(title, text):
         pass
 
 
+def row_quotas(listed, recs, statuses, models, codex_q):
+    """session -> usage limits for its row. Claude and agy rows use the account that their status
+    file names (none: the default account); agy also the row's model. Codex rows share codex_q."""
+    accounts = {sid: (statuses.get(sid) or {}).get("account") for sid in listed}
+    claude_q = {a: quota.claude_quota(account=a) for a in
+                {accounts[sid] for sid in listed if recs[sid].get("agent") == "claude"}}
+    out = {}
+    for sid in listed:
+        agent = recs[sid].get("agent")
+        out[sid] = (claude_q[accounts[sid]] if agent == "claude" else codex_q if agent == "codex"
+                    else quota.agy_quota(models.get(sid, (0, None))[1], accounts[sid]) if agent == "agy" else None)
+    return out
+
+
 async def seed_agents(app, known, checked):
     """Add agent tabs (job claude/codex), visible or buried, that have no state file yet, and keep seeded Claude tabs
     up to date from Claude's own session file (session ID, folder, busy / idle / waiting).
@@ -1183,8 +1197,9 @@ async def run(conn, args):
             if now - quota_ts > QUOTA_SCAN_S:
                 quota_ts = now
                 # Limits are per account: Claude and Codex rows show the newest data any of their tabs
-                # has; agy limits depend on the model.
-                claude_q, codex_q = quota.claude_quota(), None
+                # has; agy limits depend on the model. A Claude or agy session's status file names its
+                # account (AGENT_HOVER_ACCOUNT, quota_tee.py); none is the default account.
+                codex_q = None
                 for sid in listed:
                     aid = recs[sid].get("agent_session")
                     if recs[sid].get("agent") == "codex" and aid:
@@ -1202,9 +1217,7 @@ async def run(conn, args):
                         statuses[sid] = quota.session_status(agent, aid)
                 quota.prune_status(now)
                 states.prune_codex_subagents(now)
-                quotas = {sid: claude_q if recs[sid].get("agent") == "claude" else codex_q
-                          if recs[sid].get("agent") == "codex" else quota.agy_quota(models.get(sid, (0, None))[1])
-                          if recs[sid].get("agent") == "agy" else None for sid in listed}
+                quotas = row_quotas(listed, recs, statuses, models, codex_q)
             focus_tag = (await remote_tag(app.get_session_by_id(focus.session), remote_tabs)
                          if hosts and focus.session and focus.app_active and app.get_session_by_id(focus.session) else "")
             orders = tab_order([w.window_id for w in windows(app)],
