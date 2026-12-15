@@ -202,3 +202,54 @@ def test_agy_idle():
     assert agents.agy_idle("m", tree)
     assert not agents.agy_idle("m", {**tree, "s2": ("s1", run)})  # a sub-agent still runs
     assert not agents.agy_idle("x", tree) and not agents.agy_idle("unknown", tree)
+
+
+def test_agy_alternate_home_from_transcript_and_lock(tmp_path, monkeypatch):
+    import sqlite3
+    native = tmp_path / "native"
+    alt = tmp_path / "alt-home"
+    alt_dir = alt / ".gemini" / "antigravity-cli"
+    c_alt = "aaaaaaaa-1111-2222-3333-444444444444"
+    c_sub = "bbbbbbbb-1111-2222-3333-444444444444"
+    # Default HOME has its own DB without the alternate HOME's conversations.
+    monkeypatch.setattr(agents, "AGY_SUMMARIES", summaries(native, [(CONV, "Default Title", "CASCADE_RUN_STATUS_IDLE", "")]))
+    monkeypatch.setattr(agents, "AGY_BRAIN", native / ".gemini" / "antigravity-cli" / "brain")
+    monkeypatch.setattr(agents, "AGY_CONVERSATIONS", native / ".gemini" / "antigravity-cli" / "conversations")
+    # Alternate HOME: summary DB, transcript, waiting conversation DB.
+    summaries(alt, [(c_alt, "Alt Title", "CASCADE_RUN_STATUS_RUNNING", ""),
+                    (c_sub, "", "CASCADE_RUN_STATUS_RUNNING", c_alt)])
+    logs = alt_dir / "brain" / c_alt / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    tpath = str(logs / "transcript_full.jsonl")
+    (logs / "transcript.jsonl").write_text(json.dumps({"type": "USER_INPUT", "content": "alt prompt"}) + "\n")
+    convs = alt_dir / "conversations"
+    convs.mkdir(parents=True)
+    con = sqlite3.connect(convs / f"{c_alt}.db")
+    con.execute("create table steps (idx integer, step_type integer, status integer, metadata blob)")
+    con.execute("insert into steps values (1, 132, 9, ?)",
+                (b"\x1a\x0brun_command\x22" + json.dumps({"CommandLine": "ls"}).encode(),))
+    con.commit()
+    con.close()
+    # Default HOME only works without roots.
+    assert agents.agy_titles([CONV, c_alt]) == {CONV: "Default Title"}
+    # Hook transcript path supplies the alternate HOME root.
+    assert agents.agy_dir_from_transcript(tpath) == alt_dir
+    assert agents.agy_dir_from_transcript("/not/a/brain/path") is None
+    roots = agents.agy_roots([{"transcript": tpath}])
+    assert roots == [alt_dir]
+    assert agents.agy_titles([CONV, c_alt], roots=roots) == {CONV: "Default Title", c_alt: "Alt Title"}
+    assert agents.agy_running_family(c_alt, agents.agy_tree(roots=roots)) == [c_alt, c_sub]
+    assert agents.agy_first_prompt(c_alt, roots=roots) == "alt prompt"
+    assert agents.agy_waiting_step(c_alt, roots=roots) == ("run_command", {"CommandLine": "ls"})
+    # Seeded tab (no hook event yet): lock file supplies both conversation ID and agy_dir.
+    monkeypatch.setattr(agents, "AGY_PIDS", {})
+    monkeypatch.setattr(agents, "open_files", lambda pid: [f"{alt_dir}/presence/{c_alt}.lock"])
+    cid, d = agents.agy_process_info(99999)
+    assert (cid, d) == (c_alt, alt_dir)
+    seeded = agents.with_agy_session({"detail": "seen by daemon", "state": "idle"}, cid, d)
+    assert seeded == {"detail": "", "state": "idle", "agent_session": c_alt, "agy_dir": str(alt_dir)}
+    assert agents.agy_roots([seeded]) == [alt_dir]
+    # Default HOME lock file does not add agy_dir to the record.
+    default_seeded = agents.with_agy_session({"detail": "seen by daemon", "state": "idle"},
+                                             CONV, native / ".gemini" / "antigravity-cli")
+    assert default_seeded == {"detail": "", "state": "idle", "agent_session": CONV}

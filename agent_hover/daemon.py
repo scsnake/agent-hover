@@ -26,7 +26,7 @@ import iterm2
 from agent_hover import activity, agents, commands, marks, quota, remote, reopen, search, sleeps, states, subagents
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
-                               agy_conversation, detect_agent, process_table, seed_record, title_state,
+                               agy_conversation, agy_process_info, detect_agent, process_table, seed_record, title_state,
                                tree_usage, with_agy_session, with_claude_session, with_codex_session)
 from agent_hover.rules import Config, Tab, decide
 
@@ -146,7 +146,7 @@ async def seed_agents(app, known, checked):
             if rec.get("agent") in ("claude", "codex", "agy"):
                 new = (with_claude_session(rec, claude_session(pid), now) if rec["agent"] == "claude"
                        else with_codex_session(rec, codex_main_rollout(pid)) if rec["agent"] == "codex"
-                       else with_agy_session(rec, agy_conversation(pid)))
+                       else with_agy_session(rec, *agy_process_info(pid)))
                 latest = states.read_state(sid) or {}
                 if new != rec and latest.get("event") == "seed":  # a hook may have just written
                     states.write_state(sid, new)
@@ -172,7 +172,7 @@ async def seed_agents(app, known, checked):
             elif agent == "codex":
                 rec = with_codex_session(rec, codex_main_rollout(pid))
             elif agent == "agy":
-                rec = with_agy_session({**rec, "state": states.IDLE}, agy_conversation(pid))
+                rec = with_agy_session({**rec, "state": states.IDLE}, *agy_process_info(pid))
             states.write_state(sid, rec)
             log("seed", session=sid, agent=agent, state=rec["state"],
                 agent_session=rec.get("agent_session"))
@@ -1043,11 +1043,14 @@ async def run(conn, args):
                         names[sid] = tab_titles[sid][1]  # "": the panel shows the folder name
                 agy = {sid: recs[sid].get("agent_session") for sid in listed if recs[sid].get("agent") == "agy"}
                 if agy:  # agy's terminal title is fixed: use its conversation title, else the first prompt
-                    titles = agents.agy_titles(agy.values())
+                    roots = agents.agy_roots(recs[sid] for sid in agy)
+                    titles = agents.agy_titles(agy.values(), roots=roots)
                     for sid, conversation in agy.items():
-                        name = titles.get(conversation) or agents.agy_first_prompt(conversation)
+                        name = titles.get(conversation) or agents.agy_first_prompt(conversation, roots=roots)
                         if name:
                             names[sid] = name
+                        elif names.get(sid) in ("agi", "agy"):
+                            names[sid] = ""  # no title yet: let the panel show the folder name
                 names_ts = now
                 parts["names"] = time.monotonic() - t
             # The open sessions, saved for a reopen after a restart; and the offer of the last restart.
@@ -1113,7 +1116,8 @@ async def run(conn, args):
             if now - agy_ts > AGY_SCAN_S:
                 agy_ts = now
                 agy_rows = [sid for sid in listed if recs[sid].get("agent") == "agy" and recs[sid].get("agent_session")]
-                tree = await asyncio.to_thread(agents.agy_tree) if agy_rows else {}
+                agy_roots = agents.agy_roots(recs[sid] for sid in agy_rows)
+                tree = await asyncio.to_thread(agents.agy_tree, agy_roots) if agy_rows else {}
                 for sid in agy_rows:
                     rec = recs[sid]
                     root, sub = agents.agy_root(rec["agent_session"], tree)
@@ -1133,7 +1137,7 @@ async def run(conn, args):
                         continue
                     step, asker = None, root
                     for cid in agents.agy_running_family(root, tree):  # a sub-agent can ask too
-                        step = await asyncio.to_thread(agents.agy_waiting_step, cid)
+                        step = await asyncio.to_thread(agents.agy_waiting_step, cid, agy_roots)
                         if step:
                             asker = cid
                             break

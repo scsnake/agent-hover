@@ -266,7 +266,9 @@ def scan(recs, now):
         elif aid and agent == "codex":
             info = codex(aid, now)
         elif aid and agent == "agy":
-            tree = agents.agy_tree() if tree is None else tree
+            if tree is None:
+                roots = agents.agy_roots(r for r in recs.values() if r.get("agent") == "agy")
+                tree = agents.agy_tree(roots) if roots else agents.agy_tree()
             info = agy(aid, now, tree)
         if info:
             out[sid] = info

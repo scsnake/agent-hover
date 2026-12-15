@@ -256,60 +256,143 @@ def tree_usage(table, root, children=None):
 
 
 
-AGY_PIDS = {}  # agy process ID -> its conversation ID, found once with lsof
-AGY_LOCK_RE = re.compile(r"/\.gemini/antigravity-cli/presence/([0-9a-fA-F-]{36})\.lock$")
+AGY_PIDS = {}  # agy process ID -> (conversation ID, .gemini/antigravity-cli Path), found once with lsof
+AGY_LOCK_RE = re.compile(r"^(.+?/\.gemini/antigravity-cli)/presence/([0-9a-fA-F-]{36})\.lock$")
 
 
-def agy_conversation(pid):
-    """The conversation of a running agy CLI: it keeps presence/<conversation ID>.lock open."""
+def agy_process_info(pid):
+    """(conversation ID, .gemini/antigravity-cli Path) of a running agy CLI from its open
+    presence/<conversation ID>.lock file, or (None, None)."""
     if pid in AGY_PIDS:
-        return AGY_PIDS[pid]
+        cached = AGY_PIDS[pid]
+        return cached if isinstance(cached, tuple) else (cached, None)
+    found = None
     try:
-        found = next((m.group(1) for m in map(AGY_LOCK_RE.search, open_files(pid)) if m), None)
+        for path in open_files(pid):
+            m = AGY_LOCK_RE.search(path)
+            if m:
+                found = (m.group(2), Path(m.group(1)))
+                break
     except (TypeError, ValueError):
         found = None
     if found:
         AGY_PIDS[pid] = found
-    return found
+    return found or (None, None)
+
+
+def agy_conversation(pid):
+    """The conversation of a running agy CLI: it keeps presence/<conversation ID>.lock open."""
+    return agy_process_info(pid)[0]
 
 
 AGY_SUMMARIES = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+AGY_TRANSCRIPT_ROOT_RE = re.compile(r"^(.+?)/brain/[0-9a-fA-F-]{36}/")
 
 
-def agy_titles(conversations):
+def agy_dir_from_transcript(transcript):
+    """The .gemini/antigravity-cli folder from a hook's transcript path, or None."""
+    m = AGY_TRANSCRIPT_ROOT_RE.match(transcript) if isinstance(transcript, str) else None
+    return Path(m.group(1)) if m else None
+
+
+def _unique_paths(primary, others):
+    """Deduplicated list starting with primary, then others (comparing resolved paths)."""
+    out, seen = [], set()
+    for p in (primary, *others):
+        if not p:
+            continue
+        try:
+            key = p.resolve()
+        except OSError:
+            key = p
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def agy_roots(records):
+    """Unique existing .gemini/antigravity-cli folders seen in agy state records (from hook
+    "transcript" paths and seeded "agy_dir" paths)."""
+    candidates = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        root = agy_dir_from_transcript(rec.get("transcript"))
+        if root:
+            candidates.append(root)
+        elif isinstance(rec.get("agy_dir"), str) and rec["agy_dir"]:
+            candidates.append(Path(rec["agy_dir"]))
+    return [p for p in _unique_paths(None, candidates) if p.is_dir()]
+
+
+def _agy_extra_dirs(roots=()):
+    """Alternate agy data folders passed in (Path objects or hook transcript paths). Existing
+    folders only, deduplicated."""
+    candidates = []
+    for item in roots or ():
+        if not item:
+            continue
+        p = item if isinstance(item, Path) else (agy_dir_from_transcript(item) or Path(item))
+        candidates.append(p)
+    return [p for p in _unique_paths(None, candidates) if p.is_dir()]
+
+
+def agy_titles(conversations, roots=()):
     """conversation ID -> title (agy's /rename, or its own summary title) from agy's summary
-    database, read-only. agy sets a fixed terminal title, so this is the row name. {} on error."""
+    database (default HOME and any alternate HOME roots passed in), read-only. agy sets a fixed
+    terminal title, so this is the row name. {} on error."""
     ids = [c for c in conversations if c and states.UUID_RE.fullmatch(c)]
-    if not ids or not AGY_SUMMARIES.exists():
+    if not ids:
+        return {}
+    dbs = [p for p in _unique_paths(AGY_SUMMARIES, [d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)])
+           if p.exists()]
+    if not dbs:
         return {}
     import sqlite3
-    try:
-        con = sqlite3.connect(f"file:{AGY_SUMMARIES}?mode=ro", uri=True, timeout=0.5)
+    titles = {}
+    for db in dbs:
+        missing = [c for c in ids if c not in titles]
+        if not missing:
+            break
         try:
-            rows = con.execute("select conversation_id, title from conversation_summaries where conversation_id in "
-                               f"({','.join('?' * len(ids))})", ids).fetchall()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return {}
-    return {cid: title.strip() for cid, title in rows if isinstance(title, str) and title.strip()}
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+            try:
+                rows = con.execute("select conversation_id, title from conversation_summaries where conversation_id in "
+                                   f"({','.join('?' * len(missing))})", missing).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        for cid, title in rows:
+            if isinstance(title, str) and title.strip():
+                titles[cid] = title.strip()
+    return titles
 
 
-def agy_tree():
-    """conversation ID -> (parent ID or "", status) for all agy conversations, read-only. A
-    sub-agent has its own conversation, with the main one as parent. {} on error."""
-    if not AGY_SUMMARIES.exists():
+def agy_tree(roots=()):
+    """conversation ID -> (parent ID or "", status) for all agy conversations (default HOME and
+    any alternate HOME roots passed in), read-only. A sub-agent has its own conversation, with
+    the main one as parent. {} on error."""
+    dbs = [p for p in _unique_paths(AGY_SUMMARIES, [d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)])
+           if p.exists()]
+    if not dbs:
         return {}
     import sqlite3
-    try:
-        con = sqlite3.connect(f"file:{AGY_SUMMARIES}?mode=ro", uri=True, timeout=0.5)
+    tree = {}
+    for db in dbs:
         try:
-            rows = con.execute("select conversation_id, parent_conversation_id, status from conversation_summaries").fetchall()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return {}
-    return {cid: (parent or "", status or "") for cid, parent, status in rows if cid}
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+            try:
+                rows = con.execute("select conversation_id, parent_conversation_id, status from conversation_summaries").fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        for cid, parent, status in rows:
+            if cid:
+                tree[cid] = (parent or "", status or "")
+    return tree
 
 
 def agy_root(conversation, tree=None):
@@ -343,24 +426,27 @@ def agy_idle(root, tree=None):
 AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
 
-def agy_first_prompt(conversation, limit=40):
+def agy_first_prompt(conversation, limit=40, roots=()):
     """The first line of the first prompt in an agy conversation, cut to limit characters: the
     row name until agy has made its own title. None if not found."""
     if not conversation or not states.UUID_RE.fullmatch(conversation):
         return None
-    path = AGY_BRAIN / conversation / ".system_generated" / "logs" / "transcript.jsonl"
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for _, line in zip(range(50), f):
-                try:
-                    step = json.loads(line)
-                except ValueError:
-                    continue
-                if step.get("type") == "USER_INPUT" and isinstance(step.get("content"), str):
-                    text = re.sub(r"</?USER_REQUEST>", "", step["content"])
-                    first = next((x.strip() for x in text.splitlines() if x.strip()), "")
-                    return (first[: limit - 1] + "…" if len(first) > limit else first) or None
-    except OSError:
+    brains = _unique_paths(AGY_BRAIN, [d / "brain" for d in _agy_extra_dirs(roots)])
+    for brain in brains:
+        path = brain / conversation / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for _, line in zip(range(50), f):
+                    try:
+                        step = json.loads(line)
+                    except ValueError:
+                        continue
+                    if step.get("type") == "USER_INPUT" and isinstance(step.get("content"), str):
+                        text = re.sub(r"</?USER_REQUEST>", "", step["content"])
+                        first = next((x.strip() for x in text.splitlines() if x.strip()), "")
+                        return (first[: limit - 1] + "…" if len(first) > limit else first) or None
+        except OSError:
+            continue
         return None
     return None
 
@@ -369,14 +455,15 @@ AGY_CONVERSATIONS = Path.home() / ".gemini" / "antigravity-cli" / "conversations
 AGY_STEP_WAITING = 9  # CORTEX_STEP_STATUS_WAITING (enum in agy's protobuf descriptor): asks the person
 
 
-def agy_waiting_step(conversation):
+def agy_waiting_step(conversation, roots=()):
     """(tool, args) of the step an agy conversation waits on ("Run this command?"), or None.
     agy sends no hook event for its permission prompt; its conversation database marks the step
     WAITING, and the step's data holds the tool call as JSON. Read-only."""
     if not conversation or not states.UUID_RE.fullmatch(conversation):
         return None
-    path = AGY_CONVERSATIONS / f"{conversation}.db"
-    if not path.exists():
+    conv_dirs = _unique_paths(AGY_CONVERSATIONS, [d / "conversations" for d in _agy_extra_dirs(roots)])
+    path = next((d / f"{conversation}.db" for d in conv_dirs if (d / f"{conversation}.db").exists()), None)
+    if path is None:
         return None
     import sqlite3
     try:
@@ -411,12 +498,21 @@ def agy_question(tool, args):
     return f"Allow {tool}?" + (f"\n{json.dumps(args, ensure_ascii=False)}" if args else "")
 
 
-def with_agy_session(rec, conversation):
-    """A seeded agy record with its conversation ID (agy has no status file: the state stays
-    idle until its first hook event)."""
+def with_agy_session(rec, conversation, data_dir=None):
+    """A seeded agy record with its conversation ID (and its .gemini/antigravity-cli folder when
+    different from the default HOME). agy has no status file: the state stays idle until its
+    first hook event."""
     new = dict(rec)
     if conversation and states.UUID_RE.fullmatch(conversation):
         new["agent_session"] = conversation
+    if data_dir and not new.get("transcript"):
+        try:
+            default_dir = AGY_SUMMARIES.parent.resolve()
+            given_dir = Path(data_dir).resolve()
+        except OSError:
+            default_dir, given_dir = AGY_SUMMARIES.parent, Path(data_dir)
+        if given_dir != default_dir:
+            new["agy_dir"] = str(data_dir)
     if new.get("detail") == "seen by daemon":
         new["detail"] = ""
     return new
