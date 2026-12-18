@@ -353,3 +353,80 @@ def test_remote_bus_matching_and_grouping(tmp_path, monkeypatch):
     daemon.write_panel(far, apply=True)
     panel_rows = json.loads((tmp_path / "panel.json").read_text())["rows"]
     assert [r["bus"]["name"] for r in panel_rows] == ["gpu-lead", "gpu-w1", "gpu-agy"]
+
+
+def test_remote_codex_and_agy_rename_titles():
+    m = remote.MARK
+    agy_conv = "533f01f4-0567-4b40-acf3-4bb2f1ee4215"
+    bus_nodes = [
+        {"name": "gpu-codex", "kind": "codex", "native_id": CODEX_SID, "role": "orchestrator", "lead": None, "tasks": 0},
+        {"name": "gpu-agy", "kind": "agy", "native_id": agy_conv, "role": "worker", "lead": "gpu-codex", "tasks": 0},
+    ]
+    out_text = "\n".join([
+        f"{m} host gpu-box.lan",
+        f"{m} panes",
+        pane("2538", "%5", "a", "4", "210", "/data/other", "Action Required", active="0"),
+        pane("2538", "%6", "b", "1", "220", "/data/agy", "agi", active="0", pane_index="0"),
+        f"{m} ps",
+        "210 1 0.0 4000 zsh -zsh",
+        "400 210 1.0 90000 codex codex",
+        "220 1 0.0 4000 zsh -zsh",
+        "500 220 1.0 90000 agy agy",
+        f"{m} codex 400 {int(NOW) - 30} /home/me/.codex/sessions/2026/10/23/rollout-2026-10-23T13-06-46-{CODEX_SID}.jsonl",
+        codex_working_tail(),
+        f"{m} codex_index",
+        json.dumps({CODEX_SID: "Renamed Remote Codex"}),
+        f"{m} agy",
+        json.dumps([{"pid": 500, "conversation": agy_conv, "title": "ddpm-carbon"}]),
+        f"{m} bus", json.dumps(bus_nodes),
+        f"{m} end", "",
+    ])
+    parsed = remote.parse_output(out_text)
+    rows = remote.build_rows(parsed, NOW)
+    # In-session /rename titles override generic pane titles without altering agent-bus @name.
+    assert rows["tmux-2538-5"]["name"] == "Renamed Remote Codex"
+    assert rows["tmux-2538-5"]["bus"]["name"] == "gpu-codex"
+    assert rows["tmux-2538-6"]["name"] == "ddpm-carbon"
+    assert rows["tmux-2538-6"]["agent_session"] == agy_conv
+    assert rows["tmux-2538-6"]["bus"]["name"] == "gpu-agy"
+
+
+def test_remote_agy_ignores_sibling_and_non_session_pids():
+    m = remote.MARK
+    wrong_conv = "99999999-9999-4999-8999-999999999999"
+    child_conv = "533f01f4-0567-4b40-acf3-4bb2f1ee4215"
+    bus_nodes = [
+        {"name": "slot-agy", "kind": "agy", "native_id": "11111111-1111-4111-8111-111111111111",
+         "role": "worker", "lead": None, "term_slot": "tmux:b:1.0", "tasks": 0},
+    ]
+    out_text = "\n".join([
+        f"{m} host gpu-box.lan",
+        f"{m} panes",
+        pane("2538", "%6", "b", "1", "220", "/data/agy", "agi", active="0", pane_index="0"),
+        pane("2538", "%7", "b", "2", "230", "/data/wrap", "agi", active="0", pane_index="0"),
+        f"{m} ps",
+        "220 1 0.0 4000 zsh -zsh",
+        "500 220 1.0 90000 agy agy",
+        "501 220 1.0 50000 agy agy -p review",  # sibling non-session agy in same pane
+        "230 1 0.0 4000 zsh -zsh",
+        "600 230 0.1 4000 agi agi",
+        "601 600 1.0 90000 agy agy --resume",  # unique real agy child of wrapper
+        f"{m} agy",
+        json.dumps([
+            {"pid": 501, "conversation": wrong_conv, "title": "Wrong Review Title"},
+            {"pid": 601, "conversation": child_conv, "title": "Wrapped Session"},
+        ]),
+        f"{m} bus", json.dumps(bus_nodes),
+        f"{m} end", "",
+    ])
+    parsed = remote.parse_output(out_text)
+    rows = remote.build_rows(parsed, NOW)
+    # Pane %6: main agy (pid 500) has no lock; sibling agy -p (pid 501) must NOT hijack it.
+    assert rows["tmux-2538-6"]["agent_session"] is None
+    assert rows["tmux-2538-6"]["name"] == "agy"
+    assert rows["tmux-2538-6"]["bus"]["name"] == "slot-agy"
+    # Pane %7: wrapper (pid 600) cleanly inherits its unique child agy (pid 601).
+    assert rows["tmux-2538-7"]["agent_session"] == child_conv
+    assert rows["tmux-2538-7"]["name"] == "Wrapped Session"
+
+

@@ -75,15 +75,95 @@ SHELLS = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "login"}
 
 # Each running Codex (not `codex exec`): its open session files whose first line says
 # "thread_source":"user" (sub-agents have their own files). /proc on Linux, lsof elsewhere.
-CODEX_PART = r"""for p in $(ps -A -o pid=,args= | awk '{a=$2; sub(".*/","",a); b=$3; sub(".*/","",b); if ((a=="codex" || b=="codex") && $0 !~ / exec( |$)/) print $1}'); do
+CODEX_PART = r"""codex_files=""
+for p in $(ps -A -o pid=,args= | awk '{a=$2; sub(".*/","",a); b=$3; sub(".*/","",b); if ((a=="codex" || b=="codex") && $0 !~ / exec( |$)/) print $1}'); do
   if [ -d /proc/$p/fd ]; then files=$(ls -l /proc/$p/fd 2>/dev/null | sed -n 's#.* -> \(/.*/\.codex/sessions/.*/rollout-[^/]*\.jsonl\)$#\1#p' | sort -u)
   else files=$(lsof -p $p -Fn 2>/dev/null | sed -n 's#^n\(/.*/\.codex/sessions/.*/rollout-[^/]*\.jsonl\)$#\1#p' | sort -u); fi
   for f in $files; do
     head -c 8192 "$f" | head -n 1 | grep -q '"thread_source": *"user"' || continue
+    codex_files="${codex_files}${f}
+"
     echo "$S codex $p $(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null) $f"
     tail -c TAIL "$f"; echo
   done
 done"""
+
+# Codex /rename index: filter on the remote host to only active Codex session IDs.
+CODEX_INDEX_PART = r"""idx="$HOME/.codex/session_index.jsonl"
+if [ -n "$codex_files" ] && [ -f "$idx" ]; then
+  echo "$S codex_index"
+  printf '%s' "$codex_files" | python3 -c '
+import json, pathlib, sys
+sids = {pathlib.Path(l.strip()).stem[-36:] for l in sys.stdin if l.strip()}
+titles = {}
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            sid, name = obj.get("id"), obj.get("thread_name")
+            if sid in sids and isinstance(name, str):
+                cleaned = name.strip()
+                if cleaned:
+                    titles[sid] = cleaned
+                else:
+                    titles.pop(sid, None)
+except OSError:
+    pass
+if titles:
+    print(json.dumps(titles))
+' "$idx" 2>/dev/null
+fi"""
+
+# Running agy processes: match single presence/<uuid>.lock fd to conversation_summaries.db title (read-only).
+AGY_PART = r"""agy_locks=""
+for p in $(ps -A -o pid=,args= | awk '{a=$2; sub(".*/","",a); b=$3; sub(".*/","",b); if (a=="agy" || b=="agy" || a=="agi" || b=="agi" || a=="antigravity" || b=="antigravity") print $1}'); do
+  if [ -d /proc/$p/fd ]; then locks=$(ls -l /proc/$p/fd 2>/dev/null | sed -n 's#.* -> \(/.*/presence/[0-9a-fA-F-]\{36\}\.lock\)$#\1#p' | sort -u)
+  else locks=$(lsof -p $p -Fn 2>/dev/null | sed -n 's#^n\(/.*/presence/[0-9a-fA-F-]\{36\}\.lock\)$#\1#p' | sort -u); fi
+  n=$(printf '%s\n' "$locks" | awk 'NF{c++} END{print c+0}')
+  [ "$n" = 1 ] && agy_locks="${agy_locks}${p}	${locks}
+"
+done
+if [ -n "$agy_locks" ]; then
+  echo "$S agy"
+  printf '%s' "$agy_locks" | python3 -c '
+import json, pathlib, sqlite3, sys
+items, by_db = [], {}
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if "\t" not in line:
+        continue
+    pid_s, lock_s = line.split("\t", 1)
+    if not pid_s.isdigit():
+        continue
+    p = pathlib.Path(lock_s)
+    cid = p.stem
+    db = p.parent.parent / "conversation_summaries.db"
+    items.append((int(pid_s), cid, db))
+    by_db.setdefault(db, set()).add(cid)
+titles = {}
+for db, cids in by_db.items():
+    if not db.is_file():
+        continue
+    try:
+        con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=0.5)
+        try:
+            q = ",".join("?" * len(cids))
+            for cid, title in con.execute("SELECT conversation_id, title FROM conversation_summaries WHERE conversation_id IN (" + q + ")", list(cids)):
+                if isinstance(title, str) and title.strip():
+                    titles[(db, cid)] = title.strip()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+out = [{"pid": pid, "conversation": cid, "title": titles.get((db, cid), "")} for pid, cid, db in items]
+print(json.dumps(out))
+' 2>/dev/null
+fi"""
 
 # Read-only snapshot of agent-bus nodes and open task counts on the remote host (no-op if bus.db is absent).
 BUS_PART = r"""db="${AGENT_BUS_DIR:-$HOME/.agent-bus}/bus.db"
@@ -296,6 +376,8 @@ def collect_script(models=(), screens=()):
              'echo "$S ps"', "ps -A -o pid=,ppid=,pcpu=,rss=,comm=,args= 2>/dev/null | awk '{print $1,$2,$3,$4,$5,$6,$7}'",
              'for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && { echo "$S claude"; cat "$f"; echo; }; done',
              CODEX_PART.replace("TAIL", str(CODEX_TAIL)),
+             CODEX_INDEX_PART,
+             AGY_PART,
              BUS_PART]
     for agent, sid, path in models:
         if not states.UUID_RE.fullmatch(str(sid)):
@@ -314,9 +396,9 @@ def collect_script(models=(), screens=()):
 
 
 def parse_output(text):
-    """The script's output -> {"host", "panes", "ps", "claude", "codex", "models", "screens", "bus", "complete"}."""
-    out = {"host": "", "panes": [], "ps": {}, "claude": [], "codex": [], "models": {}, "screens": {},
-           "bus": [], "complete": False}
+    """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "complete"}."""
+    out = {"host": "", "panes": [], "ps": {}, "claude": [], "codex": [], "codex_titles": {}, "agy": [],
+           "models": {}, "screens": {}, "bus": [], "complete": False}
     section, body = None, []
 
     def close():
@@ -348,6 +430,33 @@ def parse_output(text):
             if len(parts) == 3 and parts[0].isdigit():
                 out["codex"].append({"pid": int(parts[0]), "mtime": float(parts[1]) if parts[1].isdigit() else 0.0,
                                      "path": parts[2], "tail": "\n".join(body)})
+        elif kind == "codex_index":
+            raw = "\n".join(body).strip()
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    data = None
+                if isinstance(data, dict) and "id" not in data:
+                    for sid, name in data.items():
+                        if isinstance(sid, str) and states.UUID_RE.fullmatch(sid) and isinstance(name, str) and name.strip():
+                            out["codex_titles"][sid] = name.strip()
+                else:
+                    out["codex_titles"].update(agents.parse_codex_index(raw))
+        elif kind == "agy":
+            try:
+                data = json.loads("\n".join(body))
+            except ValueError:
+                return
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    pid, conv = item.get("pid"), item.get("conversation")
+                    title = item.get("title")
+                    if isinstance(pid, int) and isinstance(conv, str) and states.UUID_RE.fullmatch(conv):
+                        out["agy"].append({"pid": pid, "conversation": conv,
+                                           "title": title.strip() if isinstance(title, str) else ""})
         elif kind == "model":
             m = re.search(r'"model": *"([^"]{1,80})"', "\n".join(body))
             if m and states.UUID_RE.fullmatch(args.strip()):
@@ -476,10 +585,12 @@ def build_rows(parsed, now):
             state, detail, question = (states.WORKING if now - c["mtime"] < 120 else states.IDLE), "", None
         when = (turn or {}).get("completed_at") or (turn or {}).get("started_at") or c["mtime"] or now
         sid = Path(c["path"]).stem[-36:]
+        valid_sid = sid if states.UUID_RE.fullmatch(sid) else None
+        cname = parsed.get("codex_titles", {}).get(valid_sid) if valid_sid else None
         found[pane] = {"agent": "codex", "pid": c["pid"], "state": state, "detail": detail, "question": question,
                        "since": float(when) if isinstance(when, (int, float)) else now,
                        "cwd": panes[pane]["pane_current_path"], "path": c["path"],
-                       "agent_session": sid if states.UUID_RE.fullmatch(sid) else None,
+                       "agent_session": valid_sid, "name": cname or "",
                        "resets_at": states.codex_resets_at(None, text=c["tail"]) if detail == "usage limit" else None,
                        "quota": quota.codex_quota(c["tail"], c["mtime"] or None),
                        "status": quota.codex_status(c["tail"], c["mtime"] or None)}
@@ -500,7 +611,31 @@ def build_rows(parsed, now):
                 break
             todo.extend(sorted(children.get(pid, [])))
 
+    def is_self_or_descendant(pid, root):
+        cur = pid
+        for _ in range(32):
+            if cur == root:
+                return True
+            if cur not in table or table[cur][0] == cur:
+                return False
+            cur = table[cur][0]
+        return False
+
+    agy_items = [a for a in parsed.get("agy", [])
+                 if a["pid"] not in table
+                 or agents.detect_agent(table[a["pid"]][3].rsplit("/", 1)[-1], table[a["pid"]][4]) == "agy"]
     for pane, f in found.items():
+        if f["agent"] == "agy":
+            exact = [a for a in agy_items if a["pid"] == f["pid"]]
+            if exact:
+                pick = exact[0]
+            else:
+                desc = [a for a in agy_items if is_self_or_descendant(a["pid"], f["pid"])]
+                pick = desc[0] if len(desc) == 1 else None
+            if pick:
+                f["agent_session"] = pick["conversation"]
+                if pick["title"]:
+                    f["name"] = pick["title"]
         if f["agent"] == "codex" and f["state"] in (states.WORKING, states.IDLE):
             question = codex_blocker(panes[pane]["pane_title"], parsed["screens"].get(pane))
             if question:
@@ -522,9 +657,13 @@ def build_rows(parsed, now):
             title = ""  # tmux's default title (the host name), or agy's fixed one
         cpu, mem = agents.tree_usage(usage, f["pid"], children)
         waiting = f["state"] == states.WAITING
+        if f["agent"] in ("codex", "agy"):
+            row_name = f.get("name") or title or Path(f["cwd"] or "?").name
+        else:
+            row_name = title or f.get("name") or Path(f["cwd"] or "?").name
         rows[key] = {"key": key, "pane": pane, "tmux_session": p["session_name"], "window": p["window_index"],
                      "pane_index": p["pane_index"],
-                     "window_name": p["window_name"], "name": title or f.get("name") or Path(f["cwd"] or "?").name,
+                     "window_name": p["window_name"], "name": row_name,
                      "agent": f["agent"], "state": f["state"], "detail": f.get("detail", ""), "cwd": f["cwd"],
                      "question": f.get("question") if waiting else None,
                      "resets_at": f.get("resets_at") if waiting else None,

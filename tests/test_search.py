@@ -227,3 +227,40 @@ def test_session_title(tmp_path, monkeypatch):
     assert search.session_title("claude", "C") == "only a prompt"
     assert search.session_title("claude", "MISSING") == ""
     assert search.session_title("claude", None) == ""
+
+
+def test_codex_titles_and_session_title(tmp_path, monkeypatch):
+    from agent_hover import agents
+
+    sid1 = "11111111-1111-4111-8111-111111111111"
+    sid2 = "22222222-2222-4222-8222-222222222222"
+    idx = tmp_path / "session_index.jsonl"
+    idx.write_text("\n".join([
+        "not json",
+        json.dumps({"id": "bad-id", "thread_name": "ignored"}),
+        json.dumps({"id": sid1, "thread_name": "First name"}),
+        json.dumps({"id": sid2, "thread_name": "Cleared later"}),
+        json.dumps({"id": sid1, "thread_name": "Renamed Codex Task"}),
+        json.dumps({"id": sid2, "thread_name": "   "}),
+    ]) + "\n")
+    monkeypatch.setattr(agents, "CODEX_SESSION_INDEX", idx)
+    monkeypatch.setattr(search, "CODEX_SESSIONS", tmp_path / "sessions")
+    monkeypatch.setattr(search, "CLAUDE_PROJECTS", tmp_path / "projects")
+    day = tmp_path / "sessions" / "2026" / "12" / "18"
+    write_jsonl(day / f"rollout-2026-12-18T00-00-00-{sid1}.jsonl", [
+        {"type": "session_meta", "payload": {"id": sid1, "cwd": "/w/tool", "source": "cli"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                              "content": [{"type": "input_text", "text": "initial prompt"}]}},
+    ])
+
+    assert agents.codex_titles() == {sid1: "Renamed Codex Task"}
+    assert agents.codex_titles([sid1, sid2]) == {sid1: "Renamed Codex Task"}
+    assert search.session_title("codex", sid1) == "Renamed Codex Task"
+    closed = search.closed_sessions(days=7, live_ids=set(), live_names=set())
+    assert len(closed) == 1 and closed[0]["name"] == "Renamed Codex Task"
+
+    # Appending another /rename refreshes the cache.
+    with open(idx, "a") as f:
+        f.write(json.dumps({"id": sid1, "thread_name": "Latest Codex Name"}) + "\n")
+    assert agents.codex_titles([sid1]) == {sid1: "Latest Codex Name"}
+

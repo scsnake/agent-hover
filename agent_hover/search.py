@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from agent_hover import commands, states
+from agent_hover import agents, commands, states
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
@@ -80,6 +80,10 @@ def transcript(agent, agent_session):
 def session_title(agent, agent_session):
     """The session's name from its transcript: the name you set, else Claude's AI title, else the
     first prompt. "" if none (or no transcript)."""
+    if agent == "codex" and agent_session:
+        renamed = agents.codex_titles([agent_session]).get(agent_session)
+        if renamed:
+            return renamed
     path = transcript(agent, agent_session)
     if not path:
         return ""
@@ -394,6 +398,7 @@ def closed_sessions(days, live_ids, live_names=()):
     live_names: (agent, tab name) of open tabs with no known session (found by the daemon before
     any hook event); iTerm2 names such a tab after the session title, so a match counts as open."""
     out = []
+    codex_names = agents.codex_titles()
     for agent, path, mtime in recent_transcripts(days):
         session_id = path.stem if agent == "claude" else path.stem[-36:]
         if session_id in live_ids:
@@ -407,7 +412,8 @@ def closed_sessions(days, live_ids, live_names=()):
                 or meta.get("source") == "exec" or meta.get("originator") == "codex_exec"):
             continue
         cwd = meta.get("cwd", "")
-        name = meta.get("custom_title") or meta.get("ai_title") or meta.get("first_prompt") or Path(cwd).name
+        codex_title = codex_names.get(session_id) if agent == "codex" else None
+        name = codex_title or meta.get("custom_title") or meta.get("ai_title") or meta.get("first_prompt") or Path(cwd).name
         if (agent, name) in live_names:
             continue
         out.append({"agent": agent, "agent_session": session_id, "name": name, "cwd": cwd, "last": mtime,

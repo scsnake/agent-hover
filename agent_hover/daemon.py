@@ -1143,6 +1143,13 @@ async def run(conn, args):
                             names[sid] = name
                         elif names.get(sid) in ("agi", "agy"):
                             names[sid] = ""  # no title yet: let the panel show the folder name
+                codex = {sid: recs[sid].get("agent_session") for sid in listed
+                         if recs[sid].get("agent") == "codex" and recs[sid].get("agent_session")}
+                if codex:  # Codex /rename writes thread_name to ~/.codex/session_index.jsonl
+                    ctitles = agents.codex_titles(codex.values())
+                    for sid, aid in codex.items():
+                        if aid in ctitles:
+                            names[sid] = ctitles[aid]
                 names_ts = now
                 parts["names"] = time.monotonic() - t
             # The open sessions, saved for a reopen after a restart; and the offer of the last restart.

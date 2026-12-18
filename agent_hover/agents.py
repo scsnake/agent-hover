@@ -565,3 +565,52 @@ def codex_turn_update(rec, path, now):
     if detail == "usage limit":
         new["resets_at"] = states.codex_resets_at(path)
     return new
+
+
+CODEX_SESSION_INDEX = Path.home() / ".codex" / "session_index.jsonl"
+_codex_index_cache = {"path": None, "sig": None, "titles": {}}
+
+
+def parse_codex_index(text):
+    """Parse Codex session_index.jsonl lines into {session_id: thread_name} (last entry wins)."""
+    titles = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        sid = obj.get("id")
+        name = obj.get("thread_name")
+        if isinstance(sid, str) and states.UUID_RE.fullmatch(sid) and isinstance(name, str):
+            cleaned = name.strip()
+            if cleaned:
+                titles[sid] = cleaned
+            else:
+                titles.pop(sid, None)
+    return titles
+
+
+def codex_titles(session_ids=None, index_path=None):
+    """session ID -> thread_name (from Codex /rename) in ~/.codex/session_index.jsonl. {} on error."""
+    path = Path(index_path) if index_path is not None else CODEX_SESSION_INDEX
+    try:
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    key = str(path)
+    if _codex_index_cache["path"] != key or _codex_index_cache["sig"] != sig:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return {}
+        _codex_index_cache.update(path=key, sig=sig, titles=parse_codex_index(text))
+    titles = _codex_index_cache["titles"]
+    if session_ids is None:
+        return dict(titles)
+    return {sid: titles[sid] for sid in session_ids if sid in titles}
