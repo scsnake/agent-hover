@@ -17,6 +17,10 @@
 #   ./run.sh remote script|check NAME   remote tmux hosts: the read-only script, or one test scan
 set -euo pipefail
 cd "$(dirname "$0")"
+# An agy profile overrides HOME without symlinking ~/Library (needed for iTerm2's API socket and LaunchAgents).
+if [[ -n "${AGY_PROFILE_REAL_HOME:-}" && -d "$AGY_PROFILE_REAL_HOME" ]]; then
+  export HOME="$AGY_PROFILE_REAL_HOME"
+fi
 HOME_DIR="${AGENT_HOVER_HOME:-$HOME/.agent-hover}"
 PID="$HOME_DIR/daemon.pid"
 PANEL_PID="$HOME_DIR/panel.pid"
