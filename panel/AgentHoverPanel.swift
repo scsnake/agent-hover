@@ -192,7 +192,9 @@ struct Snapshot: Decodable {
     let update: Bool?  // the opt-in update check found a newer version (./run.sh update)
     let rows: [Row]
     let reopen: ReopenOffer?
-    let bus_leads: [String]?  // live agent-bus orchestrator names (bus.py)
+    let bus_leads: [String]?           // live agent-bus orchestrator names (bus.py)
+    let bus_team_names: [String: String]?  // live orchestrator name -> custom team name
+    let bus_available: Bool?           // true when the local `bus` CLI is installed
 }
 
 // Sizes follow config.json "panel": {"font_size": 12, "list_width": 440}; 12 is the base size.
@@ -736,7 +738,11 @@ final class RowView: NSView {
     var onBusRole: ((Row, String, String?) -> Void)?
     var onBusEnd: ((Row) -> Void)?
     var onBusRemove: ((Row) -> Void)?
+    var onBusLead: ((Row) -> Void)?
+    var onBusJoin: ((Row, String) -> Void)?
     var busLeads: [String] = []
+    var busTeamNames: [String: String] = [:]
+    var busAvailable = false
     var canHide = false
     var blinkOff = false  // the limit-over blink, off phase: the agent mark is not drawn
     var teamRole: TeamRole = .none
@@ -778,6 +784,11 @@ final class RowView: NSView {
         }
     }
 
+    private func leadLabel(_ lead: String) -> String {
+        if let tn = busTeamNames[lead], !tn.isEmpty { return "@\(lead) — \(tn)" }
+        return "@\(lead)"
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {  // right-click or control-click
         let pinned = row.pinned == true
         let m = NSMenu()
@@ -817,7 +828,7 @@ final class RowView: NSView {
                 moveRoot.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: nil)
                 let sub = NSMenu()
                 for lead in busLeads {
-                    let li = NSMenuItem(title: "@\(lead)", action: #selector(busMoveTo(_:)), keyEquivalent: "")
+                    let li = NSMenuItem(title: leadLabel(lead), action: #selector(busMoveTo(_:)), keyEquivalent: "")
                     li.target = self
                     li.representedObject = lead
                     if b.lead == lead { li.state = .on; li.isEnabled = false }
@@ -847,7 +858,7 @@ final class RowView: NSView {
                 let sub = NSMenu()
                 let otherLeads = busLeads.filter { $0 != b.name }
                 for lead in otherLeads {
-                    let li = NSMenuItem(title: "Under @\(lead)", action: #selector(busMakeWorker(_:)), keyEquivalent: "")
+                    let li = NSMenuItem(title: "Under \(leadLabel(lead))", action: #selector(busMakeWorker(_:)), keyEquivalent: "")
                     li.target = self
                     li.representedObject = lead
                     sub.addItem(li)
@@ -865,6 +876,33 @@ final class RowView: NSView {
             rm.target = self
             rm.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
             m.addItem(rm)
+        } else if row.host == nil && busAvailable && ["claude", "codex", "agy"].contains(row.agent) {
+            m.addItem(.separator())
+            let header = NSMenuItem(title: "agent-bus", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            m.addItem(header)
+
+            let leadItem = NSMenuItem(title: "Make lead", action: #selector(busRegisterLead), keyEquivalent: "")
+            leadItem.target = self
+            leadItem.image = NSImage(systemSymbolName: "star", accessibilityDescription: nil)
+            m.addItem(leadItem)
+
+            let joinRoot = NSMenuItem(title: "Join team", action: nil, keyEquivalent: "")
+            joinRoot.image = NSImage(systemSymbolName: "person.badge.plus", accessibilityDescription: nil)
+            let sub = NSMenu()
+            for lead in busLeads {
+                let li = NSMenuItem(title: "Join \(leadLabel(lead))", action: #selector(busRegisterJoin(_:)), keyEquivalent: "")
+                li.target = self
+                li.representedObject = lead
+                sub.addItem(li)
+            }
+            if !busLeads.isEmpty { sub.addItem(.separator()) }
+            let unassign = NSMenuItem(title: "Join unassigned (no lead)", action: #selector(busRegisterJoin(_:)), keyEquivalent: "")
+            unassign.target = self
+            unassign.representedObject = "none"
+            sub.addItem(unassign)
+            joinRoot.submenu = sub
+            m.addItem(joinRoot)
         }
         return m
     }
@@ -878,6 +916,8 @@ final class RowView: NSView {
     @objc func busMakeWorker(_ sender: NSMenuItem) { onBusRole?(row, "worker", sender.representedObject as? String ?? "none") }
     @objc func busEndGroup() { onBusEnd?(row) }
     @objc func busRemove() { onBusRemove?(row) }
+    @objc func busRegisterLead() { onBusLead?(row) }
+    @objc func busRegisterJoin(_ sender: NSMenuItem) { onBusJoin?(row, sender.representedObject as? String ?? "none") }
 
     /// Width of the marks at the right end: age, agent mark, and the flame and host icons.
     func rightWidth() -> CGFloat {
@@ -2357,6 +2397,8 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         let busLeads = snapshot?.bus_leads ?? Array(Set((snapshot?.rows ?? []).compactMap {
             $0.host == nil && $0.bus?.role == "orchestrator" ? $0.bus?.name : nil
         })).sorted()
+        let busTeamNames = snapshot?.bus_team_names ?? [:]
+        let busAvailable = snapshot?.bus_available ?? false
         var teamBoxes: [TeamBox] = []
         var currentTeamTop: CGFloat = 0
         var currentTeamTopRow: NSRect = .zero
@@ -2382,6 +2424,8 @@ final class Controller: NSObject, NSSearchFieldDelegate {
                 self?.teamOverlay.needsDisplay = true
             }
             v.busLeads = busLeads
+            v.busTeamNames = busTeamNames
+            v.busAvailable = busAvailable
             v.onBusRename = { [weak self] row in self?.promptBusRename(row) }
             v.onBusTeamName = { [weak self] row in self?.promptBusTeamName(row) }
             v.onBusMove = { [weak self] row, lead in self?.sendBusAction("bus_move", row, extra: ["lead": lead]) }
@@ -2392,6 +2436,8 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             }
             v.onBusEnd = { [weak self] row in self?.confirmBusEnd(row) }
             v.onBusRemove = { [weak self] row in self?.confirmBusRemove(row) }
+            v.onBusLead = { [weak self] row in self?.sendRequest("bus_lead", row.session) }
+            v.onBusJoin = { [weak self] row, lead in self?.sendRequest("bus_join", row.session, extra: ["lead": lead]) }
             v.canHide = r.host == nil && !r.buried && snapshot?.apply == true
             v.blinkOff = blinking.contains(r.session) && !blinkPhase  // rows are rebuilt each second
             if let range = teamOfIndex[i] {

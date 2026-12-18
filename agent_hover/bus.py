@@ -5,8 +5,10 @@ or modifies agent-bus. When agent-bus is not installed or bus.db is missing, eve
 Tier 1 actions (rename, move, role, end, rm) shell out to `bus --as user:hover ...` so agent-bus
 owns all validation, transactions, and agent notices.
 """
+import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -15,6 +17,8 @@ from pathlib import Path
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
 NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm", "bus_team")
+BUS_REGISTER_ACTIONS = ("bus_lead", "bus_join")
+BUS_AGENTS = ("claude", "codex", "agy")
 MAX_TEAM_NAME_CHARS = 64
 ACTION_TIMEOUT_S = 15.0
 
@@ -32,6 +36,28 @@ def bus_cli() -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
+
+
+def bus_python(cli: str | None = None) -> str | None:
+    """Locate the Python interpreter that runs the installed `bus` CLI (from its shebang)."""
+    exe = cli if cli is not None else bus_cli()
+    if not exe:
+        return None
+    try:
+        with open(Path(exe).resolve(), "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline(512).strip()
+    except OSError:
+        return None
+    if not first.startswith("#!"):
+        return None
+    parts = shlex.split(first[2:].strip())
+    if not parts:
+        return None
+    if Path(parts[0]).name == "env" and len(parts) >= 2:
+        cand = shutil.which(parts[1])
+        return cand if cand and os.access(cand, os.X_OK) else None
+    p = Path(parts[0])
+    return str(p) if p.is_file() and os.access(p, os.X_OK) else None
 
 
 def _stat_sig(path: Path):
@@ -127,9 +153,21 @@ def _open_task_counts(con) -> tuple[dict[str, int], dict[str, int], dict[str, in
 
 
 def live_leads(nodes: list[dict]) -> list[str]:
-    """Sorted bus names of live orchestrator nodes (for the panel's Move / Convert submenus)."""
+    """Sorted bus names of live orchestrator nodes (for the panel's Move / Convert / Join submenus)."""
     return sorted({n["name"] for n in nodes if n.get("role") == "orchestrator"
                    and n.get("gone_at") is None and isinstance(n.get("name"), str) and n["name"]})
+
+
+def live_team_names(nodes: list[dict]) -> dict[str, str]:
+    """Mapping of live orchestrator bus name -> custom team_name (omitting default/empty)."""
+    out: dict[str, str] = {}
+    for n in nodes:
+        if n.get("role") == "orchestrator" and n.get("gone_at") is None and isinstance(n.get("name"), str):
+            raw = n.get("team_name")
+            tn = raw.strip() if isinstance(raw, str) else ""
+            if tn:
+                out[n["name"]] = tn
+    return out
 
 
 def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
@@ -370,3 +408,145 @@ def run_action(req: dict, cli: str | None = None, db_path: Path | None = None) -
         return False, msg.splitlines()[0][:200]
     clear_cache()
     return True, ""
+
+
+_REGISTER_SCRIPT = """
+import json, sys
+from agent_bus import adapters, delivery, ops
+from agent_bus.store import Bus, BusError
+
+req = json.loads(sys.stdin.read())
+kind, native_id = req["agent"], req["agent_session"]
+cwd, term_slot = req.get("cwd") or None, req.get("term_slot") or None
+action, name, lead = req["action"], req.get("name") or None, req.get("lead")
+
+b = Bus()
+try:
+    existing = b.node_by_native(kind, native_id)
+    if existing is not None:
+        print(json.dumps({"ok": False, "error": f"session is already @{existing['name']} ({existing['role']})"}))
+        raise SystemExit(0)
+    if kind == "agy":
+        tf = adapters.agy.agy_token_file(b.root, native_id)
+        if not tf.is_file() or not adapters.agy.token_alive(adapters.agy.read_env_file(tf)):
+            print(json.dumps({"ok": False, "code": "no_agy_token", "error": "agy token not captured yet"}))
+            raise SystemExit(0)
+    raw = [f"{kind}:{native_id}"]
+    if kind == "claude":
+        e = adapters.claude.entry_by_session(native_id)
+        if e is None:
+            print(json.dumps({"ok": False, "error": "Claude session socket not found"}))
+            raise SystemExit(0)
+        if e.get("name"):
+            raw.insert(0, f"claude:{e['name']}")
+        if not cwd and e.get("cwd"):
+            cwd = e["cwd"]
+    ident = {"kind": kind, "native_id": native_id, "cwd": cwd, "term_slot": term_slot,
+             "raw": raw, "display": native_id}
+    if action == "bus_lead":
+        r = ops.lead(b, ident, name=name)
+    else:
+        r = ops.join(b, ident, name=name, lead=lead or "none")
+    msg = f"agent-bus: you joined as {r['address']} (from agent-hover).\\n\\n{r['guide']}"
+    m = delivery.send(b, "bus", r["address"], msg, cut=True)
+    print(json.dumps({"ok": True, "address": r["address"], "delivered": m["state"] == "delivered",
+                      "deliver_error": m.get("error")}))
+except BusError as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+finally:
+    b.close()
+"""
+
+
+def validate_register(req: dict, rec: dict | None) -> tuple[dict | None, str | None]:
+    """Validate a bus_lead / bus_join request against the local tab's state record."""
+    action = req.get("action")
+    if action not in BUS_REGISTER_ACTIONS:
+        return None, f"unknown bus register action: {action!r}"
+    if not isinstance(rec, dict):
+        return None, "tab state not found"
+    agent = rec.get("agent")
+    if agent not in BUS_AGENTS:
+        return None, f"{agent or 'unknown'} tabs cannot join agent-bus"
+    aid = rec.get("agent_session")
+    if not isinstance(aid, str) or not aid.strip():
+        return None, f"{agent} session ID not detected yet; try again in a few seconds"
+    name = None
+    if req.get("name"):
+        name = _clean_name(req.get("name"))
+        if not name:
+            return None, "invalid bus name (use 1-32 of a-z, 0-9, -, _)"
+    lead = None
+    if action == "bus_join":
+        raw_lead = req.get("lead")
+        lead = "none" if raw_lead in (None, "", "none") else _clean_name(raw_lead)
+        if not lead:
+            return None, "invalid lead name"
+    sid = req.get("session") or ""
+    payload = {
+        "action": action,
+        "agent": agent,
+        "agent_session": aid.strip(),
+        "cwd": rec.get("cwd") or "",
+        "term_slot": f"iterm:{sid}" if sid else None,
+        "name": name,
+        "lead": lead,
+    }
+    return payload, None
+
+
+def agy_join_prompt(payload: dict) -> str:
+    """Prompt sent to an idle/done uncaptured agy tab so it captures its token and joins agent-bus."""
+    parts = ["bus", "agy-capture", "&&", "bus"]
+    if payload["action"] == "bus_lead":
+        parts.append("lead")
+        if payload.get("name"):
+            parts.append(payload["name"])
+    else:
+        parts.append("join")
+        if payload.get("name"):
+            parts.append(payload["name"])
+        parts += ["--lead", payload.get("lead") or "none"]
+    cmd = " ".join(parts)
+    return f"Run the shell command: {cmd} — then wait."
+
+
+def register_session(req: dict, rec: dict | None, py: str | None = None) -> tuple[bool, str, str]:
+    """Register an unjoined local session directly via the installed agent_bus package.
+
+    Returns (ok, code, message). code is "" on success/error, or "no_agy_token" when an agy
+    conversation needs `bus agy-capture` inside its own shell first.
+    """
+    payload, err = validate_register(req, rec)
+    if err or not payload:
+        return False, "", err or "invalid request"
+    exe = py if py is not None else bus_python()
+    if not exe:
+        return False, "", "agent-bus CLI not found in PATH or ~/.local/bin"
+    try:
+        r = subprocess.run(
+            [exe, "-c", _REGISTER_SCRIPT],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=ACTION_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "", str(e)[:200]
+    out_text = (r.stdout or "").strip()
+    if r.returncode != 0:
+        msg = (r.stderr or out_text or f"agent-bus exited {r.returncode}").strip()
+        return False, "", msg.splitlines()[-1][:200]
+    try:
+        data = json.loads(out_text.splitlines()[-1]) if out_text else {}
+    except ValueError:
+        return False, "", "unexpected response from agent-bus"
+    if not data.get("ok"):
+        return False, str(data.get("code") or ""), str(data.get("error") or "agent-bus join failed")[:200]
+    clear_cache()
+    addr = str(data.get("address") or "")
+    if not data.get("delivered"):
+        err_detail = str(data.get("deliver_error") or "guide message queued").strip()[:160]
+        return True, "guide_undelivered", f"{addr}: {err_detail}" if addr else err_detail
+    return True, "", addr
+

@@ -287,7 +287,8 @@ def remote_order(host_rank, rows):
     return {k: [REMOTE_RANK + host_rank, i] for i, k in enumerate(keys)}
 
 
-def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None):
+def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None,
+                bus_team_names=None, bus_available=None):
     """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
     too, and keeps a row in place while the list is open). reopen_offer:
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
@@ -304,6 +305,10 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
     payload = {"ts": time.time(), "apply": apply, "update": update, "rows": rows, "reopen": reopen_offer}
     if bus_leads is not None:
         payload["bus_leads"] = list(bus_leads)
+    if bus_team_names is not None:
+        payload["bus_team_names"] = dict(bus_team_names)
+    if bus_available is not None:
+        payload["bus_available"] = bool(bus_available)
     tmp.write_text(json.dumps(payload))
     tmp.replace(PANEL_FILE)
 
@@ -530,6 +535,59 @@ async def _exec_bus_action(req):
         notify("agent-bus action failed", err)
 
 
+async def _agy_session_matches(session, expected_conv):
+    """Verify the iTerm2 session's foreground job is still the expected agy conversation."""
+    try:
+        proc_title = await session.async_get_variable("processTitle")
+        cmd_line = await session.async_get_variable("commandLine")
+        pid = as_pid(await session.async_get_variable("jobPid"))
+    except Exception:  # noqa: BLE001 - closed or unreachable iTerm2 session
+        return False
+    if detect_agent(proc_title, cmd_line) != "agy":
+        return False
+    if not pid:
+        return False
+    conv, _ = agy_process_info(pid)
+    return conv == expected_conv if conv else True
+
+
+async def _exec_bus_register(app, sid, req, rec):
+    ok, code, msg = await asyncio.to_thread(bus.register_session, req, rec)
+    if ok:
+        if code == "guide_undelivered":
+            log("bus_register", action=req.get("action"), session=sid, ok=True, delivered=False, warning=msg)
+            notify("agent-bus joined (guide queued)", msg)
+        else:
+            log("bus_register", action=req.get("action"), session=sid, address=msg, ok=True)
+        return
+    if code == "no_agy_token":
+        latest = states.read_state(sid)
+        expected_conv = (rec or {}).get("agent_session")
+        payload, err = bus.validate_register(req, latest)
+        if (latest and payload and not err and latest.get("agent") == "agy"
+                and expected_conv and latest.get("agent_session") == expected_conv
+                and latest.get("state") in (states.IDLE, states.DONE)):
+            session = next((x for x in getattr(app, "buried_sessions", []) or [] if x.session_id == sid), None)
+            if session is None:
+                session = app.get_session_by_id(sid)
+            if session is not None and await _agy_session_matches(session, expected_conv):
+                try:
+                    await session.async_send_text(bus.agy_join_prompt(payload))
+                    await asyncio.sleep(0.1)
+                    await session.async_send_text("\r")
+                    log("bus_register", action=req.get("action"), session=sid, ok=True, via="agy_prompt")
+                    return
+                except Exception as e:  # noqa: BLE001 - closed or unreachable iTerm2 session
+                    msg = f"could not send join prompt to agy tab: {str(e)[:120]}"
+            else:
+                msg = "agy session is no longer active in this tab; run /bus lead or /bus join in the agy tab."
+        else:
+            msg = "agy tab is busy or waiting; run /bus lead or /bus join in that tab once to capture its token."
+    log("bus_register", action=req.get("action"), session=sid, ok=False, error=msg)
+    if msg:
+        notify("agent-bus join failed", msg)
+
+
 async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
                           pins=None, offer=None, recs=None, bus_tasks=None):
     """Clicks from the hover panel: raise the tab (unbury if needed), select it and bring
@@ -611,6 +669,15 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
                 task.add_done_callback(bus_tasks.discard)
             else:
                 await _exec_bus_action(req)
+            continue
+        if req.get("action") in bus.BUS_REGISTER_ACTIONS and sid and not far:
+            rec = (recs or {}).get(sid) or states.read_state(sid)
+            if bus_tasks is not None:
+                task = asyncio.create_task(_exec_bus_register(app, sid, req, rec))
+                bus_tasks.add(task)
+                task.add_done_callback(bus_tasks.discard)
+            else:
+                await _exec_bus_register(app, sid, req, rec)
             continue
         if req.get("action") != "raise" or not sid:
             continue
@@ -1273,7 +1340,9 @@ async def run(conn, args):
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),
                         reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep,
-                        bus_leads=bus.live_leads(bus_nodes))
+                        bus_leads=bus.live_leads(bus_nodes),
+                        bus_team_names=bus.live_team_names(bus_nodes),
+                        bus_available=bool(bus.bus_cli()))
 
             d = decide(tabs, now, cfg, focus.changed_ts, counts, asleep=slept.asleep)
             for sid in release:

@@ -352,3 +352,109 @@ def test_team_name_optional_schema_and_propagation(tmp_path):
     assert matched["S6"]["lead_kind"] == "claude" and matched["S6"]["lead_native_id"] == "c4"
 
 
+def test_validate_register_and_agy_prompt():
+    rec = {"agent": "codex", "agent_session": "thread-1", "cwd": "/tmp/app", "state": "idle"}
+    payload, err = bus.validate_register({"action": "bus_lead", "session": "S1"}, rec)
+    assert err is None and payload == {
+        "action": "bus_lead", "agent": "codex", "agent_session": "thread-1",
+        "cwd": "/tmp/app", "term_slot": "iterm:S1", "name": None, "lead": None,
+    }
+    p2, err2 = bus.validate_register({"action": "bus_join", "session": "S2", "lead": "@lead-a", "name": "api"}, rec)
+    assert err2 is None and p2["lead"] == "lead-a" and p2["name"] == "api"
+    assert bus.agy_join_prompt(payload) == "Run the shell command: bus agy-capture && bus lead — then wait."
+    assert bus.agy_join_prompt(p2) == "Run the shell command: bus agy-capture && bus join api --lead lead-a — then wait."
+    assert "`" not in bus.agy_join_prompt(p2)
+
+    for bad_req, bad_rec in (
+        ({"action": "bus_lead", "session": "S1"}, None),
+        ({"action": "bus_lead", "session": "S1"}, {"agent": "aider", "agent_session": "x"}),
+        ({"action": "bus_lead", "session": "S1"}, {"agent": "claude", "agent_session": None}),
+        ({"action": "bus_join", "session": "S1", "lead": "--bad"}, rec),
+        ({"action": "bus_lead", "session": "S1", "name": "BAD NAME"}, rec),
+    ):
+        p, e = bus.validate_register(bad_req, bad_rec)
+        assert p is None and e
+
+
+def test_bus_python_reads_shebang(tmp_path):
+    import sys
+
+    fake = tmp_path / "bus"
+    fake.write_text(f"#!{sys.executable}\nprint('hi')\n")
+    fake.chmod(0o755)
+    assert bus.bus_python(str(fake)) == sys.executable
+
+
+def test_daemon_handles_bus_register_and_agy_fallback(tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(daemon, "REQUEST_DIR", tmp_path / "requests")
+    monkeypatch.setattr(daemon.states, "HOME", tmp_path)
+    (tmp_path / "requests").mkdir()
+
+    class FakeTabSession:
+        def __init__(self, sid, proc="agy", cmd="agy", pid=42):
+            self.session_id = sid
+            self.vars = {"processTitle": proc, "commandLine": cmd, "jobPid": pid}
+            self.sent = []
+
+        async def async_get_variable(self, name):
+            return self.vars.get(name)
+
+        async def async_send_text(self, text):
+            self.sent.append(text)
+
+    class FakeApp:
+        def __init__(self, sessions):
+            self.sessions = {s.session_id: s for s in sessions}
+            self.buried_sessions = []
+
+        def get_session_by_id(self, sid):
+            return self.sessions.get(sid)
+
+    s_codex = FakeTabSession("S1", proc="codex", cmd="codex", pid=10)
+    s_agy_idle = FakeTabSession("S2", proc="agy", cmd="agy", pid=20)
+    s_agy_wait = FakeTabSession("S3", proc="agy", cmd="agy", pid=30)
+    s_agy_exited = FakeTabSession("S4", proc="-zsh", cmd="-zsh", pid=40)
+    app = FakeApp([s_codex, s_agy_idle, s_agy_wait, s_agy_exited])
+    recs = {
+        "S1": {"agent": "codex", "agent_session": "t-1", "cwd": "/tmp", "state": "working"},
+        "S2": {"agent": "agy", "agent_session": "c-2", "cwd": "/tmp", "state": "idle"},
+        "S3": {"agent": "agy", "agent_session": "c-3", "cwd": "/tmp", "state": "waiting"},
+        "S4": {"agent": "agy", "agent_session": "c-4", "cwd": "/tmp", "state": "idle"},
+    }
+    monkeypatch.setattr(daemon.states, "read_state", lambda sid: recs.get(sid))
+    monkeypatch.setattr(daemon, "agy_process_info", lambda pid: ({20: "c-2", 30: "c-3"}.get(pid), None))
+
+    called, notices = [], []
+
+    def fake_register(req, rec):
+        called.append((req["action"], rec["agent"], req["session"]))
+        if rec["agent"] == "agy":
+            return False, "no_agy_token", "agy token not captured yet"
+        return True, "guide_undelivered", "@codex-1: codex queue failed"
+
+    monkeypatch.setattr(bus, "register_session", fake_register)
+    monkeypatch.setattr(daemon, "notify", lambda title, text: notices.append((title, text)))
+
+    (tmp_path / "requests" / "1.json").write_text(json.dumps({"action": "bus_lead", "session": "S1"}))
+    (tmp_path / "requests" / "2.json").write_text(json.dumps({"action": "bus_join", "session": "S2", "lead": "lead"}))
+    (tmp_path / "requests" / "3.json").write_text(json.dumps({"action": "bus_join", "session": "S3", "lead": "lead"}))
+    (tmp_path / "requests" / "4.json").write_text(json.dumps({"action": "bus_join", "session": "S4", "lead": "lead"}))
+    (tmp_path / "requests" / "5.json").write_text(json.dumps({"action": "bus_lead", "session": "gpu:tmux-1-1"}))
+    asyncio.run(daemon.handle_requests(app, {}, {}, recs=recs))
+
+    assert called == [("bus_lead", "codex", "S1"), ("bus_join", "agy", "S2"), ("bus_join", "agy", "S3"), ("bus_join", "agy", "S4")]
+    assert s_codex.sent == []
+    assert s_agy_idle.sent == [
+        "Run the shell command: bus agy-capture && bus join --lead lead — then wait.",
+        "\r",
+    ]
+    assert s_agy_wait.sent == []    # waiting agy tab must NOT receive keystrokes
+    assert s_agy_exited.sent == []  # exited agy tab (now -zsh) must NOT receive keystrokes
+    assert any(t == "agent-bus joined (guide queued)" and "@codex-1" in m for t, m in notices)
+    assert any("busy or waiting" in m for _, m in notices)
+    assert any("no longer active" in m for _, m in notices)
+
+
+
