@@ -127,7 +127,10 @@ struct BusInfo: Decodable {
     let name: String
     let role: String       // "orchestrator" or "worker"
     let team: String?      // orchestrator's bus name, or nil when unassigned
+    let team_name: String? // optional custom display name set on the orchestrator
     let lead: String?      // worker's lead bus name
+    let lead_kind: String? // orchestrator's agent kind (for verifying worker-initiated bus_team)
+    let lead_native_id: String? // orchestrator's native_id (for verifying worker-initiated bus_team)
     let native_id: String? // bound session/thread/conversation id for verifying actions
     let label: String?
     let tasks: Int?        // total open bus tasks naming this node
@@ -647,7 +650,13 @@ func styledInfo(_ row: Row) -> NSAttributedString {
     }
     if let b = row.bus {
         let busDim = xterm(0xB8D8CE)
-        var parts: [(String, NSColor)] = [("◈ @\(b.name)", inkText)]
+        var parts: [(String, NSColor)] = []
+        if let tn = b.team_name, !tn.isEmpty {
+            parts.append(("◈ \(tn)", inkText))
+            parts.append((" · @\(b.name)", busDim))
+        } else {
+            parts.append(("◈ @\(b.name)", inkText))
+        }
         let roleText = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of @\($0)" } ?? "unassigned")
         parts.append((" · \(roleText)", busDim))
         if let lbl = b.label, !lbl.isEmpty { parts.append((" [\(lbl)]", busDim)) }
@@ -720,7 +729,9 @@ final class RowView: NSView {
     let onClick: (Row) -> Void
     var onPin: ((Row, Bool) -> Void)?
     var onHide: ((Row) -> Void)?
+    var onHoverChange: (() -> Void)?
     var onBusRename: ((Row) -> Void)?
+    var onBusTeamName: ((Row) -> Void)?
     var onBusMove: ((Row, String) -> Void)?
     var onBusRole: ((Row, String, String?) -> Void)?
     var onBusEnd: ((Row) -> Void)?
@@ -743,9 +754,9 @@ final class RowView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseEntered(with event: NSEvent) { needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { needsDisplay = true }
-    override func mouseMoved(with event: NSEvent) { needsDisplay = true }  // the icon under the cursor
+    override func mouseEntered(with event: NSEvent) { needsDisplay = true; onHoverChange?() }
+    override func mouseExited(with event: NSEvent) { needsDisplay = true; onHoverChange?() }
+    override func mouseMoved(with event: NSEvent) { needsDisplay = true; onHoverChange?() }  // the icon under the cursor
 
     /// The cursor in this view, or nil. Read at draw time: the rows are rebuilt each second, and
     /// a new view gets no mouseEntered for a cursor that is already on it.
@@ -793,6 +804,13 @@ final class RowView: NSView {
             rename.target = self
             rename.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
             m.addItem(rename)
+
+            if b.team != nil {
+                let nameTeam = NSMenuItem(title: "Name team…", action: #selector(busNameTeam), keyEquivalent: "")
+                nameTeam.target = self
+                nameTeam.image = NSImage(systemSymbolName: "tag", accessibilityDescription: nil)
+                m.addItem(nameTeam)
+            }
 
             if b.role == "worker" {
                 let moveRoot = NSMenuItem(title: "Move to lead", action: nil, keyEquivalent: "")
@@ -854,6 +872,7 @@ final class RowView: NSView {
     @objc func togglePin() { onPin?(row, row.pinned != true) }
     @objc func hideNow() { onHide?(row) }
     @objc func busRename() { onBusRename?(row) }
+    @objc func busNameTeam() { onBusTeamName?(row) }
     @objc func busMoveTo(_ sender: NSMenuItem) { if let lead = sender.representedObject as? String { onBusMove?(row, lead) } }
     @objc func busMakeLead() { onBusRole?(row, "orchestrator", nil) }
     @objc func busMakeWorker(_ sender: NSMenuItem) { onBusRole?(row, "worker", sender.representedObject as? String ?? "none") }
@@ -861,7 +880,7 @@ final class RowView: NSView {
     @objc func busRemove() { onBusRemove?(row) }
 
     /// Width of the marks at the right end: age, agent mark, and the flame and host icons.
-    private func rightWidth() -> CGFloat {
+    func rightWidth() -> CGFloat {
         var w = ageColumnW + 6 + markColumnW
         if row.hot == true, let flame = flameIcon() { w += flame.size.width + 4 }
         if row.host != nil, let icon = hostIcon() { w += icon.size.width + 4 }
@@ -1161,18 +1180,85 @@ class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// Bounds and metadata of one multi-row agent-bus team frame in listView coordinates.
+struct TeamBox {
+    let rect: NSRect
+    let topRowRect: NSRect
+    let topRightInset: CGFloat
+    let topCanHide: Bool
+    let teamName: String?
+}
+
 /// The list container: draws a subtle rounded frame behind each multi-row agent-bus team.
 final class ListView: FlippedView {
-    var teamFrames: [NSRect] = []
+    var teamBoxes: [TeamBox] = []
+
+    private var cursorPoint: NSPoint? {
+        guard let w = window else { return nil }
+        let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(p) ? p : nil
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        for rect in teamFrames {
-            let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-            NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        let p = cursorPoint
+        for box in teamBoxes {
+            let hovered = p.map { box.rect.contains($0) } ?? false
+            let path = NSBezierPath(roundedRect: box.rect, xRadius: 6, yRadius: 6)
+            NSColor.labelColor.withAlphaComponent(hovered ? 0.08 : 0.055).setFill()
             path.fill()
-            NSColor.labelColor.withAlphaComponent(0.18).setStroke()
+            NSColor.labelColor.withAlphaComponent(hovered ? 0.30 : 0.18).setStroke()
             path.lineWidth = 1
             path.stroke()
+        }
+    }
+}
+
+/// Mouse-transparent overlay above rows: shows a team's custom name pill only while hovering that team.
+final class TeamOverlayView: FlippedView {
+    var teamBoxes: [TeamBox] = []
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private var cursorPoint: NSPoint? {
+        guard let w = window else { return nil }
+        let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(p) ? p : nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let p = cursorPoint else { return }
+        for box in teamBoxes {
+            guard let name = box.teamName, !name.isEmpty, box.rect.contains(p) else { continue }
+            let hoverIconsW: CGFloat = box.topRowRect.contains(p) ? fs(20) * (box.topCanHide ? 2 : 1) + 4 : 0
+            let rightEdge = box.topRowRect.maxX - pad - box.topRightInset - hoverIconsW - 6
+            let maxPillW = min(fs(160), rightEdge - pad - fs(40))
+            guard maxPillW > fs(36) else { continue }
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingTail
+            let attr = NSAttributedString(string: name, attributes: [
+                .font: NSFont.systemFont(ofSize: fs(10), weight: .semibold),
+                .foregroundColor: inkText,
+                .paragraphStyle: style,
+            ])
+            let textSize = attr.size()
+            let hPad: CGFloat = 6
+            let pillW = min(maxPillW, ceil(textSize.width) + hPad * 2)
+            let pillH = fs(15)
+            let pillRect = NSRect(
+                x: rightEdge - pillW,
+                y: box.topRowRect.minY + (box.topRowRect.height - pillH) / 2,
+                width: pillW,
+                height: pillH
+            )
+            pillBus.withAlphaComponent(0.92).setFill()
+            NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4).fill()
+            let textRect = NSRect(
+                x: pillRect.minX + hPad,
+                y: pillRect.minY + (pillH - ceil(textSize.height)) / 2,
+                width: pillW - hPad * 2,
+                height: ceil(textSize.height)
+            )
+            attr.draw(in: textRect)
         }
     }
 }
@@ -1184,6 +1270,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
     var rowViews: [RowView] = []
     let scroll = NSScrollView()   // the row list; scrolls when it is taller than the screen allows
     let listView = ListView()
+    let teamOverlay = TeamOverlayView()
     var snapshot: Snapshot?
     var expanded = false
     var watchTimer: Timer?
@@ -1554,6 +1641,8 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         if searchMode { updatePreview(); return }  // typing: keep the list open
         if panel.frame.contains(NSEvent.mouseLocation) { outsideSince = nil; checkFoldHover(); updatePreview(); return }
         if infoFrameHolds() { outsideSince = nil; updatePreview(); return }
+        listView.needsDisplay = true
+        teamOverlay.needsDisplay = true
         hidePreview()
         if alwaysExpanded { return }
         let now = Date()
@@ -1772,7 +1861,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         } else if infoSession != nil {
             hideInfoFrame()
         }
-        let key = rv.row.session + body!
+        let key = rv.row.session + (onMark ? "" : "\u{0}\(rv.row.bus?.team_name ?? "")") + "\u{0}" + body!
         if key != previewKey || !preview.isVisible {
             previewKey = key
             preview.ignoresMouseEvents = !onMark
@@ -1780,7 +1869,11 @@ final class Controller: NSObject, NSSearchFieldDelegate {
                 infoText = infoFrameText(rv.row, info!)
                 showPreview(infoText!, rv, mono: false)
             } else {
-                let s = NSMutableAttributedString(attributedString: text(rv.row.name + "\n", .labelColor, bold: true))
+                let s = NSMutableAttributedString(attributedString: text(rv.row.name, .labelColor, bold: true))
+                if let tn = rv.row.bus?.team_name, !tn.isEmpty {
+                    s.append(text("  ·  \(tn)", infoColor, size: 11))
+                }
+                s.append(text("\n", .labelColor))
                 s.append(NSAttributedString(string: body!, attributes: [
                     .font: mono ? NSFont.monospacedSystemFont(ofSize: fs(11), weight: .regular) : NSFont.systemFont(ofSize: fs(12)),
                     .foregroundColor: NSColor.labelColor]))
@@ -2047,6 +2140,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             }
             if let b = r.bus {
                 if "@\(b.name)".localizedCaseInsensitiveContains(query) { return (r, "@\(b.name)") }
+                if let tn = b.team_name, tn.localizedCaseInsensitiveContains(query) { return (r, tn) }
                 if let lbl = b.label, lbl.localizedCaseInsensitiveContains(query) { return (r, "@\(b.name) [\(lbl)]") }
             }
             return nil
@@ -2263,22 +2357,33 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         let busLeads = snapshot?.bus_leads ?? Array(Set((snapshot?.rows ?? []).compactMap {
             $0.host == nil && $0.bus?.role == "orchestrator" ? $0.bus?.name : nil
         })).sorted()
-        var teamFrames: [NSRect] = []
+        var teamBoxes: [TeamBox] = []
         var currentTeamTop: CGFloat = 0
+        var currentTeamTopRow: NSRect = .zero
+        var currentTeamRightInset: CGFloat = 0
+        var currentTeamCanHide = false
+        var currentTeamName: String?
+        teamOverlay.removeFromSuperview()
         for (i, (r, note)) in rows.enumerated() {
             if !stale.isEmpty && i == foldAt { addFold() }
             if teamStarts.contains(i) {
                 y += teamOuterGap
                 currentTeamTop = y
                 y += teamInnerPad
+                currentTeamName = nil
             }
             let v = RowView(row: r, frame: NSRect(x: 0, y: y, width: width, height: rowHeight), note: note) {
                 [weak self] row in self?.raise(row)
             }
             v.onPin = { [weak self] row, on in self?.setPin(row, on) }
             v.onHide = { [weak self] row in self?.hide(row) }
+            v.onHoverChange = { [weak self] in
+                self?.listView.needsDisplay = true
+                self?.teamOverlay.needsDisplay = true
+            }
             v.busLeads = busLeads
             v.onBusRename = { [weak self] row in self?.promptBusRename(row) }
+            v.onBusTeamName = { [weak self] row in self?.promptBusTeamName(row) }
             v.onBusMove = { [weak self] row, lead in self?.sendBusAction("bus_move", row, extra: ["lead": lead]) }
             v.onBusRole = { [weak self] row, role, lead in
                 var extra: [String: Any] = ["role": role]
@@ -2295,18 +2400,33 @@ final class Controller: NSObject, NSSearchFieldDelegate {
                 } else {
                     v.teamRole = .worker(connectUp: i > range.lowerBound, connectDown: i < range.upperBound)
                 }
+                if i == range.lowerBound {
+                    currentTeamTopRow = v.frame
+                    currentTeamRightInset = v.rightWidth()
+                    currentTeamCanHide = v.canHide
+                }
+                if currentTeamName == nil, let tn = r.bus?.team_name, !tn.isEmpty {
+                    currentTeamName = tn
+                }
             }
             listView.addSubview(v)
             rowViews.append(v)
             y += rowHeight
             if teamEnds.contains(i) {
                 y += teamInnerPad
-                teamFrames.append(NSRect(x: 4.5, y: currentTeamTop + 0.5, width: width - 9, height: y - currentTeamTop - 1))
+                let boxRect = NSRect(x: 4.5, y: currentTeamTop + 0.5, width: width - 9, height: y - currentTeamTop - 1)
+                teamBoxes.append(TeamBox(rect: boxRect, topRowRect: currentTeamTopRow,
+                                         topRightInset: currentTeamRightInset, topCanHide: currentTeamCanHide,
+                                         teamName: currentTeamName))
                 y += teamOuterGap
             }
         }
-        listView.teamFrames = teamFrames
+        listView.teamBoxes = teamBoxes
         listView.needsDisplay = true
+        teamOverlay.teamBoxes = teamBoxes
+        teamOverlay.frame = listView.bounds
+        listView.addSubview(teamOverlay)
+        teamOverlay.needsDisplay = true
         if !stale.isEmpty && foldAt == rows.count { addFold() }
         if !closed.isEmpty {
             let days = closedDays == closedDays.rounded() ? "\(Int(closedDays))" : "\(closedDays)"
@@ -2511,6 +2631,39 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         let cleaned = raw.hasPrefix("@") ? String(raw.dropFirst()) : raw
         guard !cleaned.isEmpty, cleaned != b.name else { return }
         sendBusAction("bus_rename", row, extra: ["new_name": cleaned])
+    }
+
+    func promptBusTeamName(_ row: Row) {
+        guard let b = row.bus, let leadName = b.team, !leadName.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "Name team of @\(leadName)"
+        alert.informativeText = "Custom team name (max 64 chars). Leave blank to reset to @\(leadName)."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "@\(leadName)"
+        field.stringValue = b.team_name ?? ""
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        NSApp.deactivate()
+        guard answer == .alertFirstButtonReturn else { return }
+        let cleaned = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned != (b.team_name ?? "") else { return }
+        var extra: [String: Any] = ["node": leadName, "team_name": cleaned]
+        if b.role == "orchestrator" {
+            extra["agent"] = row.agent
+            if let nid = b.native_id { extra["native_id"] = nid }
+        } else if let nid = b.lead_native_id {
+            if let kind = b.lead_kind { extra["agent"] = kind }
+            extra["native_id"] = nid
+        } else if let leadRow = snapshot?.rows.first(where: { $0.host == nil && $0.bus?.name == leadName }) {
+            extra["agent"] = leadRow.agent
+            if let nid = leadRow.bus?.native_id { extra["native_id"] = nid }
+        }
+        sendRequest("bus_team", row.session, extra: extra)
     }
 
     func confirmBusEnd(_ row: Row) {

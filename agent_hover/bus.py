@@ -14,7 +14,8 @@ from pathlib import Path
 
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
 NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm")
+BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm", "bus_team")
+MAX_TEAM_NAME_CHARS = 64
 ACTION_TIMEOUT_S = 15.0
 
 
@@ -74,10 +75,12 @@ def load_nodes(db_path: Path | None = None) -> list[dict]:
         has_label = "label" in cols
         has_slot = "term_slot" in cols
         has_gone = "gone_at" in cols
+        has_team_name = "team_name" in cols
         sel = ["name", "kind", "native_id", "role", "lead",
                "label" if has_label else "'' AS label",
                "term_slot" if has_slot else "NULL AS term_slot",
-               "gone_at" if has_gone else "NULL AS gone_at"]
+               "gone_at" if has_gone else "NULL AS gone_at",
+               "team_name" if has_team_name else "NULL AS team_name"]
         rows = [dict(r) for r in con.execute(f"SELECT {', '.join(sel)} FROM nodes")]
         total, worker, created = _open_task_counts(con)
     except sqlite3.Error:
@@ -142,6 +145,8 @@ def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
     slot_for = slot_for or (lambda sid: f"iterm:{sid}")
     by_native = {}
     slot_candidates: dict[tuple[str, str], list[dict]] = {}
+    team_names: dict[str, str] = {}
+    lead_bindings: dict[str, tuple[str, str]] = {}
     for n in nodes:
         kind, nid = n.get("kind"), n.get("native_id")
         if kind and nid:
@@ -149,6 +154,13 @@ def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
         slot = n.get("term_slot")
         if kind and slot and n.get("gone_at") is None:
             slot_candidates.setdefault((kind, slot), []).append(n)
+        if n.get("role") == "orchestrator" and isinstance(n.get("name"), str):
+            raw_tn = n.get("team_name")
+            tn = raw_tn.strip() if isinstance(raw_tn, str) else ""
+            if tn:
+                team_names[n["name"]] = tn
+            if kind and nid:
+                lead_bindings[n["name"]] = (kind, nid)
     by_slot = {k: v[0] for k, v in slot_candidates.items() if len(v) == 1}
 
     matched: dict[str, dict] = {}
@@ -158,7 +170,7 @@ def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
         agent, aid = rec.get("agent"), rec.get("agent_session")
         if agent and aid and (agent, aid) in by_native:
             node = by_native[(agent, aid)]
-            matched[sid] = _bus_entry(node)
+            matched[sid] = _bus_entry(node, team_names, lead_bindings)
             used_names.add(node["name"])
     for sid in listed:
         if sid in matched or recs[sid].get("agent_session"):
@@ -167,17 +179,29 @@ def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
         slot = slot_for(sid) if agent else None
         node = by_slot.get((agent, slot)) if (agent and slot) else None
         if node and node["name"] not in used_names:
-            matched[sid] = _bus_entry(node)
+            matched[sid] = _bus_entry(node, team_names, lead_bindings)
             used_names.add(node["name"])
     return matched
 
 
-def _bus_entry(node: dict) -> dict:
+def _bus_entry(node: dict, team_names: dict[str, str] | None = None,
+               lead_bindings: dict[str, tuple[str, str]] | None = None) -> dict:
     role = node.get("role") or "worker"
     name = node["name"]
     lead = node.get("lead") or None
     team = name if role == "orchestrator" else lead
     entry = {"name": name, "role": role, "team": team, "lead": lead}
+    if team:
+        if team_names is not None:
+            tn = team_names.get(team)
+        elif role == "orchestrator" and isinstance(node.get("team_name"), str):
+            tn = node["team_name"].strip() or None
+        else:
+            tn = None
+        if tn:
+            entry["team_name"] = tn
+    if role == "worker" and lead and lead_bindings and lead in lead_bindings:
+        entry["lead_kind"], entry["lead_native_id"] = lead_bindings[lead]
     if node.get("native_id"):
         entry["native_id"] = node["native_id"]
     if node.get("label"):
@@ -296,6 +320,18 @@ def build_command(req: dict, cli: str | None = None) -> tuple[list[str] | None, 
         elif mode == "force":
             cmd.append("--force")
         return cmd, None
+    if action == "bus_team":
+        raw = req.get("team_name")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return base + ["team", node, "--clear"], None
+        if not isinstance(raw, str):
+            return None, "invalid team name"
+        cleaned = raw.strip()
+        if len(cleaned) > MAX_TEAM_NAME_CHARS or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+            return None, f"invalid team name (max {MAX_TEAM_NAME_CHARS} chars, no control chars)"
+        if cleaned.startswith("-"):
+            return base + ["team", "--", node, cleaned], None
+        return base + ["team", node, cleaned], None
     return None, f"unhandled action: {action!r}"
 
 

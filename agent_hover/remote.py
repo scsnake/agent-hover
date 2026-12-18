@@ -99,7 +99,8 @@ if {"name", "kind", "native_id", "role", "lead"} <= cols:
     sel = ["name", "kind", "native_id", "role", "lead",
            "label" if "label" in cols else "'\'''\'' AS label",
            "term_slot" if "term_slot" in cols else "NULL AS term_slot",
-           "gone_at" if "gone_at" in cols else "NULL AS gone_at"]
+           "gone_at" if "gone_at" in cols else "NULL AS gone_at",
+           "team_name" if "team_name" in cols else "NULL AS team_name"]
     nodes = [dict(r) for r in con.execute("SELECT " + ", ".join(sel) + " FROM nodes")]
     total, worker, created = {}, {}, {}
     try:

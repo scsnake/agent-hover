@@ -4,11 +4,12 @@ import sqlite3
 from agent_hover import bus, daemon
 
 
-def _make_bus_db(path, nodes=(), tasks=()):
+def _make_bus_db(path, nodes=(), tasks=(), with_team_name=False):
     con = sqlite3.connect(path)
     con.execute("PRAGMA journal_mode=WAL")
+    team_col = ",\n            team_name TEXT" if with_team_name else ""
     con.executescript(
-        """
+        f"""
         CREATE TABLE nodes (
             name TEXT PRIMARY KEY,
             device TEXT NOT NULL DEFAULT 'local',
@@ -22,7 +23,7 @@ def _make_bus_db(path, nodes=(), tasks=()):
             joined_at REAL NOT NULL DEFAULT 1,
             updated_at REAL NOT NULL DEFAULT 1,
             seen_at REAL,
-            gone_at REAL
+            gone_at REAL{team_col}
         );
         CREATE TABLE tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -34,20 +35,37 @@ def _make_bus_db(path, nodes=(), tasks=()):
         """
     )
     for n in nodes:
-        con.execute(
-            "INSERT INTO nodes (name, kind, native_id, role, lead, label, term_slot, gone_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                n["name"],
-                n["kind"],
-                n["native_id"],
-                n.get("role", "worker"),
-                n.get("lead"),
-                n.get("label", ""),
-                n.get("term_slot"),
-                n.get("gone_at"),
-            ),
-        )
+        if with_team_name:
+            con.execute(
+                "INSERT INTO nodes (name, kind, native_id, role, lead, label, term_slot, gone_at, team_name)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    n["name"],
+                    n["kind"],
+                    n["native_id"],
+                    n.get("role", "worker"),
+                    n.get("lead"),
+                    n.get("label", ""),
+                    n.get("term_slot"),
+                    n.get("gone_at"),
+                    n.get("team_name"),
+                ),
+            )
+        else:
+            con.execute(
+                "INSERT INTO nodes (name, kind, native_id, role, lead, label, term_slot, gone_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    n["name"],
+                    n["kind"],
+                    n["native_id"],
+                    n.get("role", "worker"),
+                    n.get("lead"),
+                    n.get("label", ""),
+                    n.get("term_slot"),
+                    n.get("gone_at"),
+                ),
+            )
     for t in tasks:
         con.execute(
             "INSERT INTO tasks (creator, assignee, owner, state) VALUES (?, ?, ?, ?)",
@@ -118,7 +136,7 @@ def test_match_rows_by_native_id_and_term_slot():
     nodes.append({"name": "old", "kind": "codex", "native_id": "x-old-2", "role": "worker", "lead": "lead", "term_slot": "iterm:S6"})
     matched = bus.match_rows(list(recs), recs, nodes)
     assert matched["S1"] == {"name": "lead", "role": "orchestrator", "team": "lead", "lead": None, "native_id": "c-1", "label": "boss", "tasks": 1}
-    assert matched["S2"] == {"name": "w1", "role": "worker", "team": "lead", "lead": "lead", "native_id": "x-1"}
+    assert matched["S2"] == {"name": "w1", "role": "worker", "team": "lead", "lead": "lead", "lead_kind": "claude", "lead_native_id": "c-1", "native_id": "x-1"}
     assert "S3" not in matched
     assert matched["S4"] == {"name": "solo", "role": "worker", "team": None, "lead": None, "native_id": "a-1"}
     assert "S5" not in matched
@@ -189,14 +207,32 @@ def test_build_command_validates_and_formats():
         ["/bin/bus", "--as", "user:hover", "rm", "w1", "--cancel"], None)
     assert bus.build_command({"action": "bus_rm", "node": "w1", "mode": "force"}, cli="/bin/bus") == (
         ["/bin/bus", "--as", "user:hover", "rm", "w1", "--force"], None)
+    assert bus.build_command({"action": "bus_team", "node": "@lead", "team_name": "  Release Squad  "}, cli="/bin/bus") == (
+        ["/bin/bus", "--as", "user:hover", "team", "lead", "Release Squad"], None)
+    assert bus.build_command({"action": "bus_team", "node": "lead", "team_name": "--clear"}, cli="/bin/bus") == (
+        ["/bin/bus", "--as", "user:hover", "team", "--", "lead", "--clear"], None)
+    assert bus.build_command({"action": "bus_team", "node": "lead", "team_name": "--help"}, cli="/bin/bus") == (
+        ["/bin/bus", "--as", "user:hover", "team", "--", "lead", "--help"], None)
+    assert bus.build_command({"action": "bus_team", "node": "lead", "team_name": ""}, cli="/bin/bus") == (
+        ["/bin/bus", "--as", "user:hover", "team", "lead", "--clear"], None)
+    assert bus.build_command({"action": "bus_team", "node": "lead", "team_name": "   "}, cli="/bin/bus") == (
+        ["/bin/bus", "--as", "user:hover", "team", "lead", "--clear"], None)
+    assert bus.build_command({"action": "bus_team", "node": "lead"}, cli="/bin/bus") == (
+        ["/bin/bus", "--as", "user:hover", "team", "lead", "--clear"], None)
 
-    # Rejects flag injection / invalid names / bad modes.
+    # Rejects flag injection / invalid names / bad modes / control chars / >64-char team names.
     for bad in (
         {"action": "bus_rename", "node": "--force", "new_name": "ok"},
         {"action": "bus_rename", "node": "ok", "new_name": "BAD NAME"},
         {"action": "bus_move", "node": "w1", "lead": "--help"},
         {"action": "bus_role", "node": "w1", "role": "admin"},
         {"action": "bus_rm", "node": "w1", "mode": "nuke"},
+        {"action": "bus_team", "node": "--lead", "team_name": "ok"},
+        {"action": "bus_team", "node": "lead", "team_name": "a" * 65},
+        {"action": "bus_team", "node": "lead", "team_name": "bad\nname"},
+        {"action": "bus_team", "node": "lead", "team_name": "bad\x1bname"},
+        {"action": "bus_team", "node": "lead", "team_name": "bad\x7fname"},
+        {"action": "bus_team", "node": "lead", "team_name": 123},
     ):
         cmd, err = bus.build_command(bad, cli="/bin/bus")
         assert cmd is None and err
@@ -261,4 +297,58 @@ def test_daemon_runs_bus_actions_in_background_when_bus_tasks_given(tmp_path, mo
         assert started == ["w1"] and len(tasks) == 0
 
     asyncio.run(go())
+
+
+def test_team_name_optional_schema_and_propagation(tmp_path):
+    # Older bus.db without team_name column: loads cleanly and omits team_name.
+    old_db = tmp_path / "old.db"
+    _make_bus_db(
+        old_db,
+        nodes=[
+            {"name": "lead", "kind": "claude", "native_id": "c1", "role": "orchestrator"},
+            {"name": "w1", "kind": "codex", "native_id": "x1", "role": "worker", "lead": "lead"},
+        ],
+        with_team_name=False,
+    )
+    recs = {
+        "S1": {"agent": "claude", "agent_session": "c1"},
+        "S2": {"agent": "codex", "agent_session": "x1"},
+    }
+    old_matched = bus.match_rows(list(recs), recs, bus.load_nodes(old_db))
+    assert old_matched["S1"]["team"] == "lead" and "team_name" not in old_matched["S1"]
+    assert old_matched["S2"]["team"] == "lead" and "team_name" not in old_matched["S2"]
+
+    # Newer bus.db with team_name column: orchestrator team_name propagates to workers; empty/NULL omitted.
+    new_db = tmp_path / "new.db"
+    _make_bus_db(
+        new_db,
+        nodes=[
+            {"name": "lead", "kind": "claude", "native_id": "c1", "role": "orchestrator", "team_name": "Release Squad"},
+            {"name": "w1", "kind": "codex", "native_id": "x1", "role": "worker", "lead": "lead"},
+            {"name": "lead2", "kind": "claude", "native_id": "c2", "role": "orchestrator", "team_name": "   "},
+            {"name": "w2", "kind": "codex", "native_id": "x2", "role": "worker", "lead": "lead2", "team_name": "ignored"},
+            {"name": "lead3", "kind": "claude", "native_id": "c3", "role": "orchestrator", "team_name": None},
+            {"name": "w3", "kind": "agy", "native_id": "a3", "role": "worker", "lead": "lead3"},
+            {"name": "hidden-lead", "kind": "claude", "native_id": "c4", "role": "orchestrator", "team_name": "Ops"},
+            {"name": "w4", "kind": "codex", "native_id": "x4", "role": "worker", "lead": "hidden-lead"},
+        ],
+        with_team_name=True,
+    )
+    recs2 = {
+        "S1": {"agent": "claude", "agent_session": "c1"},
+        "S2": {"agent": "codex", "agent_session": "x1"},
+        "S3": {"agent": "claude", "agent_session": "c2"},
+        "S4": {"agent": "codex", "agent_session": "x2"},
+        "S5": {"agent": "agy", "agent_session": "a3"},
+        "S6": {"agent": "codex", "agent_session": "x4"},  # orchestrator tab not open, still resolves team_name
+    }
+    matched = bus.match_rows(list(recs2), recs2, bus.load_nodes(new_db))
+    assert matched["S1"]["team"] == "lead" and matched["S1"]["team_name"] == "Release Squad"
+    assert matched["S2"]["team"] == "lead" and matched["S2"]["team_name"] == "Release Squad"
+    assert matched["S3"]["team"] == "lead2" and "team_name" not in matched["S3"]
+    assert matched["S4"]["team"] == "lead2" and "team_name" not in matched["S4"]
+    assert matched["S5"]["team"] == "lead3" and "team_name" not in matched["S5"]
+    assert matched["S6"]["team"] == "hidden-lead" and matched["S6"]["team_name"] == "Ops"
+    assert matched["S6"]["lead_kind"] == "claude" and matched["S6"]["lead_native_id"] == "c4"
+
 
