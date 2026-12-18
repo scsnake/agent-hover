@@ -805,6 +805,7 @@ final class RowView: NSView {
     var onBusRemove: ((Row) -> Void)?
     var onBusLead: ((Row) -> Void)?
     var onBusJoin: ((Row, String) -> Void)?
+    weak var menuDelegate: NSMenuDelegate?
     var busLeads: [String] = []
     var busTeamNames: [String: String] = [:]
     var busAvailable = false
@@ -857,6 +858,7 @@ final class RowView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {  // right-click or control-click
         let pinned = row.pinned == true
         let m = NSMenu()
+        m.delegate = menuDelegate
         let item = NSMenuItem(title: pinned ? "Unpin" : "Pin (never park this tab)",
                               action: #selector(togglePin), keyEquivalent: "")
         item.target = self
@@ -1195,6 +1197,7 @@ final class FoldView: NSView {
     let open: Bool
     let onClick: () -> Void
     var onClose: (() -> Void)?  // nil: no local stale tab to close
+    weak var menuDelegate: NSMenuDelegate?
     private var hover = false
 
     init(count: Int, open: Bool, frame: NSRect, onClick: @escaping () -> Void) {
@@ -1231,6 +1234,7 @@ final class FoldView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard onClose != nil else { return nil }
         let m = NSMenu()
+        m.delegate = menuDelegate
         let item = NSMenuItem(title: "Close all stale tabs…", action: #selector(closeAll), keyEquivalent: "")
         item.target = self
         item.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
@@ -1368,7 +1372,7 @@ final class TeamOverlayView: FlippedView {
     }
 }
 
-final class Controller: NSObject, NSSearchFieldDelegate {
+final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     let panel: Panel
     let root = RootView()
     let pill = PillView()
@@ -1378,6 +1382,8 @@ final class Controller: NSObject, NSSearchFieldDelegate {
     let teamOverlay = TeamOverlayView()
     var snapshot: Snapshot?
     var expanded = false
+    var menuOpen = false
+    var modalOpen = false
     var watchTimer: Timer?
     var outsideSince: Date?
     var inLayout = false  // our own setFrame moves the panel too: not a drag
@@ -1741,7 +1747,17 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         }
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        menuOpen = true
+        hidePreview()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuOpen = false
+    }
+
     func checkOutside() {
+        if menuOpen || modalOpen { outsideSince = nil; hidePreview(); return }
         if alwaysExpanded && previewForced { updatePreview(); return }
         if searchMode { updatePreview(); return }  // typing: keep the list open
         if panel.frame.contains(NSEvent.mouseLocation) { outsideSince = nil; checkFoldHover(); updatePreview(); return }
@@ -1913,6 +1929,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
     /// The mouse is on a waiting row (or a chat match in search mode): show its question beside the list (left of the panel, or
     /// right when there is no room). Any other place: hide it.
     func updatePreview() {
+        if menuOpen || modalOpen { hidePreview(); return }
         let inWindow = panel.convertPoint(fromScreen: NSEvent.mouseLocation)
         let inList = scroll.convert(inWindow, from: nil)
         let p = scroll.bounds.contains(inList) ? listView.convert(inWindow, from: nil) : NSPoint(x: -1, y: -1)
@@ -2477,6 +2494,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             if staleRows.contains(where: { $0.host == nil }) {
                 f.onClose = { [weak self] in self?.confirmCloseStale(staleRows) }
             }
+            f.menuDelegate = self
             listView.addSubview(f)
             foldView = f
             y += rowHeight
@@ -2525,6 +2543,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             v.onBusRemove = { [weak self] row in self?.confirmBusRemove(row) }
             v.onBusLead = { [weak self] row in self?.sendRequest("bus_lead", row.session) }
             v.onBusJoin = { [weak self] row, lead in self?.sendRequest("bus_join", row.session, extra: ["lead": lead]) }
+            v.menuDelegate = self
             v.canHide = r.host == nil && !r.buried && snapshot?.apply == true
             v.blinkOff = blinking.contains(r.session) && !blinkPhase  // rows are rebuilt each second
             if let range = teamOfIndex[i] {
@@ -2632,6 +2651,27 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         return o
     }
 
+    /// Show a modal alert cleanly above the floating panel and hide any hover preview/info frames.
+    func runAlert(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        modalOpen = true
+        outsideSince = nil
+        hidePreview()
+        defer { modalOpen = false; outsideSince = nil }
+        let abovePanel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        alert.window.level = abovePanel
+        NSApp.activate(ignoringOtherApps: true)
+        // NSAlert.runModal() resets alert.window.level to .modalPanel (8), below .statusBar (25).
+        // Lift it back above the floating panel once the modal loop starts.
+        DispatchQueue.main.async {
+            guard alert.window.isVisible else { return }
+            alert.window.level = abovePanel
+            alert.window.makeKeyAndOrderFront(nil)
+        }
+        let answer = alert.runModal()
+        NSApp.deactivate()  // the keyboard goes back to the app that had it
+        return answer
+    }
+
     /// The reopen line: a dialog lists the sessions (each with a checkbox, all on). Reopen: the
     /// daemon opens a tab per session and runs its resume command. Discard: forget the list.
     func confirmReopen(_ offer: ReopenOffer) {
@@ -2664,10 +2704,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         alert.addButton(withTitle: "Reopen")  // Return
         alert.addButton(withTitle: "Not Now").keyEquivalent = "\u{1b}"  // Esc
         alert.addButton(withTitle: "Discard")  // forget the list; the sessions stay in the search
-        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        NSApp.deactivate()
+        let answer = runAlert(alert)
         switch answer {
         case .alertFirstButtonReturn:
             let ids = zip(offer.sessions, boxes).filter { $0.1.state == .on }.map { $0.0.agent_session }
@@ -2725,10 +2762,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         close.hasDestructiveAction = true
         close.keyEquivalent = ""
         cancel.keyEquivalent = "\r"  // Return cancels: closing must be a click
-        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        NSApp.deactivate()  // the keyboard goes back to the app that had it
+        let answer = runAlert(alert)
         guard answer == .alertFirstButtonReturn else { return }
         for r in local { sendRequest("close", r.session, extra: ["last": r.last ?? r.since]) }
     }
@@ -2768,10 +2802,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         alert.addButton(withTitle: "Rename")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
-        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        NSApp.deactivate()
+        let answer = runAlert(alert)
         guard answer == .alertFirstButtonReturn else { return }
         let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleaned = raw.hasPrefix("@") ? String(raw.dropFirst()) : raw
@@ -2791,10 +2822,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
-        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        NSApp.deactivate()
+        let answer = runAlert(alert)
         guard answer == .alertFirstButtonReturn else { return }
         let cleaned = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleaned != (b.team_name ?? "") else { return }
@@ -2825,10 +2853,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             cancelOpen.hasDestructiveAction = true
         }
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        NSApp.deactivate()
+        let answer = runAlert(alert)
         if answer == .alertFirstButtonReturn {
             sendBusAction("bus_end", row, extra: ["cancel_open": false])
         } else if createdTasks > 0 && answer == .alertSecondButtonReturn {
@@ -2862,10 +2887,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             rmBtn.keyEquivalent = ""
             alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
         }
-        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        NSApp.deactivate()
+        let answer = runAlert(alert)
         if blocked {
             if answer == .alertFirstButtonReturn {
                 sendBusAction("bus_rm", row, extra: ["mode": "cancel"])
