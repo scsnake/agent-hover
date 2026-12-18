@@ -12,9 +12,15 @@ shell in each tab). Its pin or hide comes back with it.
 """
 import json
 import os
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import threading
 import time
+from pathlib import Path
 
-from agent_hover import commands, search, states
+from agent_hover import agents, commands, search, states
 
 SESSIONS_FILE = states.HOME / "sessions.json"  # {"heartbeat": ts, "history": [{"ts", "sessions"}]}
 OFFER_FILE = states.HOME / "reopen.json"  # {"ts": made, "ended": ts, "sessions": [entry]}
@@ -24,19 +30,30 @@ HISTORY_S = 600.0  # history kept: changes in this time, and the last list befor
 HISTORY_MAX = 100
 CHECK_AFTER_S = 75.0  # after a start, wait this long before the offer: seeding, and a stale record ends (daemon.AGENT_GONE_S)
 OFFER_DAYS = 3.0  # an offer nobody answered goes away after this many days
-AGENTS = ("claude", "codex")  # agents with a resume command
+AGENTS = ("claude", "codex", "agy")  # agents with a resume command
+AGY_CONVERSATIONS = Path.home() / ".gemini" / "antigravity-cli" / "conversations"
+BUS_DB = Path.home() / ".agent-bus" / "bus.db"
+AGY_BUS_CAPTURE_PROMPT = "Run `bus agy-capture` so agent-bus can reach this session, then wait."
+BUS_RECOVER_DELAY_S = 5.0
+BUS_RECOVER_DELAYS_S = (5.0, 15.0, 30.0)
 CANCEL_LINE = "\x03"  # Ctrl-C: a reused shell drops a line typed but not run
 SHELLS = {"zsh", "bash", "fish", "sh", "dash", "tcsh", "csh", "ksh", "nu", "login"}
 
 
 def entry(rec, name, window, index, pinned=False, hidden=None, tab=None):
-    """One open session to save, or None if it cannot be resumed (no agent session yet, agy).
+    """One open session to save, or None if it cannot be resumed (no agent session yet).
     tab: its iTerm2 session ID; iTerm2 keeps it when it restores the tab after a logout."""
     agent, aid = rec.get("agent"), rec.get("agent_session")
     if agent not in AGENTS or not isinstance(aid, str) or not states.UUID_RE.fullmatch(aid):
         return None
     out = {"agent": agent, "agent_session": aid, "cwd": rec.get("cwd") or "", "name": name or "",
            "window": str(window), "index": index}
+    if agent == "agy":
+        agy_dir = rec.get("agy_dir") or (
+            str(d) if (d := agents.agy_dir_from_transcript(rec.get("transcript"))) else ""
+        )
+        if agy_dir:
+            out["agy_dir"] = agy_dir
     if tab:
         out["tab"] = tab
     if pinned:
@@ -102,13 +119,30 @@ def running(agent, aid, saved=None):
                 and commands.process_argv(s["pid"]) == s["argv"])
 
 
+def resumable(agent, aid, agy_dir=None):
+    """True when this session has saved state on disk that its CLI can resume."""
+    if agent == "agy":
+        conv_dir = (Path(agy_dir) / "conversations") if agy_dir else AGY_CONVERSATIONS
+        return (conv_dir / f"{aid}.db").is_file()
+    return search.transcript(agent, aid) is not None
+
+
+def title_for(e):
+    """Best saved title for a session entry (Claude/Codex transcript or agy summary DB)."""
+    agent, aid = e["agent"], e["agent_session"]
+    if agent == "agy":
+        roots = [Path(e["agy_dir"])] if e.get("agy_dir") else ()
+        return agents.agy_titles([aid], roots=roots).get(aid) or agents.agy_first_prompt(aid, roots=roots) or ""
+    return search.session_title(agent, aid)
+
+
 def missing(prev, live, check=None):
     """The sessions of prev that no tab shows now (live: {(agent, agent session)}), that no
-    process runs, and that have a transcript to resume. First of each session only."""
+    process runs, and that have a transcript/conversation to resume. First of each session only."""
     saved = commands.load()
     given_check = check is not None
     check = check or (lambda e: not running(e["agent"], e["agent_session"], saved)
-                      and search.transcript(e["agent"], e["agent_session"]) is not None)
+                      and resumable(e["agent"], e["agent_session"], e.get("agy_dir")))
     out, seen = [], set()
     for e in prev:
         if not isinstance(e, dict):
@@ -121,7 +155,7 @@ def missing(prev, live, check=None):
         seen.add(key)
         if check(e):
             # The saved name may be the folder: a restored tab's shell renamed it before the save.
-            title = search.session_title(e["agent"], e["agent_session"]) if not given_check else ""
+            title = title_for(e) if not given_check else ""
             out.append({**e, "name": title or e.get("name", "")})
     return out
 
@@ -185,9 +219,96 @@ def groups(entries):
     return [sorted(g, key=lambda e: e.get("index", 0)) for g in out.values()]
 
 
+def bus_agy_node(aid, bus_db=None):
+    """'@name' when this agy conversation is a joined agent-bus node, else None (read-only)."""
+    db = Path(bus_db) if bus_db is not None else BUS_DB
+    if not db.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=0.5)
+        try:
+            row = con.execute("SELECT name FROM nodes WHERE kind='agy' AND native_id=?", (aid,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return f"@{row[0]}" if row and row[0] else None
+
+
+def agy_home_prefix(agy_dir):
+    """'HOME=<alt_home> ' when agy_dir is an alternate-account .gemini/antigravity-cli path, else ''."""
+    if not agy_dir:
+        return ""
+    p = Path(agy_dir)
+    try:
+        if p.resolve() == AGY_CONVERSATIONS.parent.resolve():
+            return ""
+    except OSError:
+        if p == AGY_CONVERSATIONS.parent:
+            return ""
+    if p.name == "antigravity-cli" and p.parent.name == ".gemini":
+        return f"HOME={shlex.quote(str(p.parent.parent))} "
+    return ""
+
+
 def line(e):
-    """The text typed into the tab: cd to the folder, then the resume command (it runs)."""
-    return f"{search.resume_command(e['agent'], e['agent_session'], e.get('cwd', ''))}\n"
+    """The text typed into the tab: cd to the folder, then the resume command (it runs).
+    Alternate-account agy sessions restore their HOME prefix; bus-joined agy nodes with the
+    bus CLI installed receive -i so they capture their new wake token on start."""
+    cwd = e.get("cwd", "")
+    run = search.resume_command(e["agent"], e["agent_session"], "")
+    if e["agent"] == "agy":
+        run = f"{agy_home_prefix(e.get('agy_dir'))}{run}"
+        if bus_executable() and bus_agy_node(e["agent_session"]):
+            run = f"{run} -i {shlex.quote(AGY_BUS_CAPTURE_PROMPT)}"
+    cmd = f"cd {shlex.quote(cwd)} && {run}" if cwd else run
+    return f"{cmd}\n"
+
+
+def bus_executable():
+    """Path to the optional agent-bus CLI (`bus`), or None if not installed."""
+    found = shutil.which("bus")
+    if found:
+        return found
+    local = Path.home() / ".local" / "bin" / "bus"
+    return str(local) if local.is_file() and os.access(local, os.X_OK) else None
+
+
+def trigger_bus_recover(delays=BUS_RECOVER_DELAYS_S, delay_s=None, bus_db=None, runner=None):
+    """Optional post-reopen hook: run `bus recover --apply --json` after sessions start, retrying
+    with bounded backoff while any resumed agy node still awaits token capture.
+    Does nothing when agent-bus is not installed or has no bus.db."""
+    if delay_s is not None:
+        delays = (delay_s,)
+    db = Path(bus_db) if bus_db is not None else BUS_DB
+    if not db.is_file():
+        return False
+    exe = bus_executable()
+    if not exe:
+        return False
+    if runner is not None:
+        runner(exe, delays[0] if len(delays) == 1 else delays)
+        return True
+
+    def _run():
+        for d in delays:
+            if d > 0:
+                time.sleep(d)
+            try:
+                r = subprocess.run([exe, "recover", "--apply", "--json"], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                return
+            if r.returncode == 0:
+                try:
+                    data = json.loads(r.stdout or "{}")
+                except ValueError:
+                    return
+                if not data.get("needs_token"):
+                    return
+
+    threading.Thread(target=_run, name="agent-hover-bus-recover", daemon=True).start()
+    return True
 
 
 def main():

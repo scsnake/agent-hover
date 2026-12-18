@@ -737,6 +737,8 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
     if first is not None:
         await first.async_activate(select_tab=True, order_window_front=True)
         await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
+    if todo and reopen.trigger_bus_recover():
+        log("reopen_bus_recover", n=len(todo))
     return handled
 
 
@@ -1190,8 +1192,9 @@ async def run(conn, args):
                 commands_ts = now
                 # After the usage scan (it reads each tab's job). Codex runs its hooks in its
                 # app-server, not under the tab's codex: link tab job and session here.
-                found = {recs[sid]["agent_session"]: ("codex", job_pids[sid]) for sid in listed
-                         if recs[sid].get("agent") == "codex" and recs[sid].get("agent_session") and job_pids.get(sid)}
+                found = {recs[sid]["agent_session"]: (recs[sid]["agent"], job_pids[sid]) for sid in listed
+                         if recs[sid].get("agent") in ("codex", "agy") and recs[sid].get("agent_session")
+                         and job_pids.get(sid)}
                 await asyncio.to_thread(commands.remember, {**found, **agents.running_claude()})
             for sid in listed:
                 if now - models.get(sid, (0, None))[0] > MODEL_REFRESH_S:

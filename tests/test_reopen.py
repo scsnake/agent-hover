@@ -18,7 +18,9 @@ def test_entry_needs_a_resumable_agent_session():
     rec = {"agent": "claude", "agent_session": A, "cwd": "/x"}
     assert reopen.entry(rec, "n", "W", 2, pinned=True) == {
         "agent": "claude", "agent_session": A, "cwd": "/x", "name": "n", "window": "W", "index": 2, "pinned": True}
-    assert reopen.entry({**rec, "agent": "agy"}, "n", "W", 0) is None  # no resume command for agy
+    assert reopen.entry({**rec, "agent": "agy"}, "n", "W", 0)["agent"] == "agy"
+    assert reopen.entry({**rec, "agent": "agy", "agy_dir": "/alt/.gemini/antigravity-cli"}, "n", "W", 0)["agy_dir"] == "/alt/.gemini/antigravity-cli"
+    assert reopen.entry({**rec, "agent": "vim"}, "n", "W", 0) is None  # unknown agent
     assert reopen.entry({**rec, "agent_session": None}, "n", "W", 0) is None  # seeded, no hook event yet
     assert reopen.entry(rec, "n", "W", 0, hidden="done")["hidden"] == "done"
 
@@ -263,3 +265,104 @@ def test_reopen_prefers_the_old_tab_and_leaves_other_old_tabs(monkeypatch, tmp_p
 def test_entry_saves_the_tab_id():
     rec = {"agent": "claude", "agent_session": A, "cwd": "/x"}
     assert reopen.entry(rec, "n", "W", 0, tab="T1")["tab"] == "T1"
+
+
+def test_agy_reopen_resumable_and_bus_capture_prompt(monkeypatch, tmp_path):
+    import sqlite3
+    monkeypatch.setattr(reopen.commands, "load", lambda: {})
+    monkeypatch.setattr(reopen, "bus_executable", lambda: "/usr/local/bin/bus")
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / f"{A}.db").write_bytes(b"")
+    monkeypatch.setattr(reopen, "AGY_CONVERSATIONS", conv_dir)
+    assert reopen.resumable("agy", A) is True
+    assert reopen.resumable("agy", B) is False
+
+    # Plain agy session: no -i prompt appended.
+    assert reopen.line(e(A, agent="agy", cwd="/x")) == f"cd /x && agy --resume {A}\n"
+
+    # Alternate-account agy session restores HOME before agy.
+    alt_entry = e(A, agent="agy", cwd="/x", agy_dir="/tmp/alt acct/.gemini/antigravity-cli")
+    assert reopen.line(alt_entry) == f"cd /x && HOME='/tmp/alt acct' agy --resume {A}\n"
+
+    # Bus-joined agy node: appends -i capture prompt only when `bus` CLI is present.
+    bus_db = tmp_path / "bus.db"
+    con = sqlite3.connect(bus_db)
+    con.execute("CREATE TABLE nodes (name TEXT PRIMARY KEY, kind TEXT, native_id TEXT)")
+    con.execute("INSERT INTO nodes VALUES ('boss', 'agy', ?)", (A,))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(reopen, "BUS_DB", bus_db)
+    assert reopen.bus_agy_node(A) == "@boss"
+    assert reopen.bus_agy_node(B) is None
+    bus_line = reopen.line(e(A, agent="agy", cwd="/x"))
+    assert bus_line.startswith(f"cd /x && agy --resume {A} -i ")
+    assert "bus agy-capture" in bus_line
+    assert reopen.line(e(B, agent="agy", cwd="/x")) == f"cd /x && agy --resume {B}\n"
+
+    # Without the bus CLI installed, do not inject -i even if bus.db still exists.
+    monkeypatch.setattr(reopen, "bus_executable", lambda: None)
+    assert reopen.line(e(A, agent="agy", cwd="/x")) == f"cd /x && agy --resume {A}\n"
+
+
+def test_trigger_bus_recover_runs_only_when_bus_present(monkeypatch, tmp_path):
+    called = []
+    # No bus.db -> False
+    assert reopen.trigger_bus_recover(bus_db=tmp_path / "missing.db", runner=lambda exe, d: called.append((exe, d))) is False
+    assert called == []
+
+    bus_db = tmp_path / "bus.db"
+    bus_db.write_bytes(b"")
+    monkeypatch.setattr(reopen, "bus_executable", lambda: "/usr/local/bin/bus")
+    assert reopen.trigger_bus_recover(delay_s=2.0, bus_db=bus_db, runner=lambda exe, d: called.append((exe, d))) is True
+    assert called == [("/usr/local/bin/bus", 2.0)]
+
+
+def test_trigger_bus_recover_retries_while_needs_token_non_empty(monkeypatch, tmp_path):
+    import subprocess
+    import threading
+    bus_db = tmp_path / "bus.db"
+    bus_db.write_bytes(b"")
+    monkeypatch.setattr(reopen, "bus_executable", lambda: "/usr/local/bin/bus")
+    monkeypatch.setattr(reopen.time, "sleep", lambda _s: None)
+
+    responses = [
+        subprocess.CompletedProcess([], 0, stdout=json.dumps({"needs_token": [{"address": "@a"}]}), stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=json.dumps({"needs_token": []}), stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=json.dumps({"needs_token": []}), stderr=""),
+    ]
+    calls = []
+
+    def fake_run(cmd, **_kw):
+        calls.append(cmd)
+        return responses[len(calls) - 1]
+
+    monkeypatch.setattr(reopen.subprocess, "run", fake_run)
+    threads = []
+    orig_thread = threading.Thread
+
+    def capture_thread(*args, **kwargs):
+        t = orig_thread(*args, **kwargs)
+        threads.append(t)
+        return t
+
+    monkeypatch.setattr(reopen.threading, "Thread", capture_thread)
+    assert reopen.trigger_bus_recover(delays=(1.0, 2.0, 3.0), bus_db=bus_db) is True
+    threads[0].join(timeout=2)
+    assert len(calls) == 2
+    assert calls[0] == ["/usr/local/bin/bus", "recover", "--apply", "--json"]
+
+
+def test_reopen_tabs_reopens_agy_and_triggers_bus_recover(monkeypatch, tmp_path):
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    bus_db = tmp_path / "bus.db"
+    bus_db.write_bytes(b"")
+    monkeypatch.setattr(reopen, "BUS_DB", bus_db)
+    scheduled = []
+    monkeypatch.setattr(reopen, "trigger_bus_recover", lambda: (scheduled.append(True), True)[1])
+    app = FakeApp([FakeWindow()])
+    done, _, _ = reopen_in(app, [e(A, "old1", 0, agent="agy", cwd=str(folder))], monkeypatch, tmp_path)
+    assert done == {("agy", A)}
+    assert app.terminal_windows[0].tabs[1].current_session.typed == [f"cd {folder} && agy --resume {A}\n"]
+    assert scheduled == [True]

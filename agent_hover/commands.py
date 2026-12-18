@@ -44,8 +44,18 @@ CODEX_MANY = {"-i", "--image"}
 CODEX_OPTIONAL = set()
 CODEX_DROP = {"-C", "--cd", "--worktree", "-i", "--image", "--last", "--all", "--include-non-interactive", "-h",
               "--help", "-V", "--version"}
+# agy (agy --help).
+AGY_VALUE = {"--add-dir", "--agent", "--conversation", "--effort", "--hub-port", "--input-format", "--json-schema",
+             "--log-file", "--mode", "--model", "--output-format", "--print-timeout", "--project",
+             "--prompt-interactive", "--resume", "--settings", "-i", "-r"}
+AGY_MANY = set()
+AGY_OPTIONAL = set()
+AGY_DROP = {"-c", "--continue", "-r", "--resume", "--conversation", "-i", "--prompt-interactive", "-p", "--print",
+            "--prompt", "--print-timeout", "--input-format", "--output-format", "--json-schema",
+            "--disable-slash-commands", "--new-project", "--hub", "--hub-port", "-h", "--help", "-v", "--version"}
 TABLES = {"claude": (CLAUDE_VALUE, CLAUDE_MANY, CLAUDE_OPTIONAL, CLAUDE_DROP),
-          "codex": (CODEX_VALUE, CODEX_MANY, CODEX_OPTIONAL, CODEX_DROP)}
+          "codex": (CODEX_VALUE, CODEX_MANY, CODEX_OPTIONAL, CODEX_DROP),
+          "agy": (AGY_VALUE, AGY_MANY, AGY_OPTIONAL, AGY_DROP)}
 
 
 def process_argv(pid):
@@ -74,6 +84,9 @@ def process_argv(pid):
 
 NOT_A_SESSION = {"app-server", "exec", "e", "mcp", "mcp-server", "login", "logout", "cloud", "apply", "sandbox",
                  "completion", "features", "doctor", "update", "plugin", "config", "setup-token", "install"}
+AGY_NOT_A_SESSION = NOT_A_SESSION | {"plugins", "acp", "agent", "agents", "agentview", "changelog",
+                                     "conversations", "help", "mic-serve", "models", "remote-control",
+                                     "server", "usage", "agentapi"}
 
 
 def option_groups(agent, words):
@@ -115,14 +128,18 @@ def agent_index(agent, argv):
     too for a command that is no interactive session ("codex app-server", "claude mcp ...")."""
     for i, word in enumerate((argv or [])[:3]):
         if Path(word).name == agent:
-            groups = option_groups(agent, argv[i + 1:])
+            rest = argv[i + 1:]
+            before_dd = rest[:rest.index("--")] if "--" in rest else rest
+            groups = option_groups(agent, before_dd)
             first = next((g[0] for name, g in groups if name is None), None)
-            printed = agent == "claude" and any(name in ("-p", "--print") for name, _ in groups)
-            return None if first in NOT_A_SESSION or printed else i
+            excluded = AGY_NOT_A_SESSION if agent == "agy" else NOT_A_SESSION
+            printed = (agent == "claude" and any(name in ("-p", "--print") for name, _ in groups)) or (
+                agent == "agy" and any(name in ("-p", "--print", "--prompt", "--hub") for name, _ in groups))
+            return None if first in excluded or printed else i
     return None
 
 
-MODEL_OPTIONS = {"claude": {"--model"}, "codex": {"-m", "--model"}}
+MODEL_OPTIONS = {"claude": {"--model"}, "codex": {"-m", "--model"}, "agy": {"--model"}}
 MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,79}")
 EFFORT_RE = re.compile(r"[a-z]{1,20}")  # Codex reasoning effort: minimal, low, medium, high, xhigh, ...
 EFFORT_KEY = "model_reasoning_effort"
@@ -257,4 +274,6 @@ def resume_words(agent, session_id, model=None, effort=None):
     opts = resume_args(agent, saved.get("argv"), model, effort) if saved.get("agent") == agent else []
     if agent == "claude":
         return ["claude", *opts, "--resume", session_id]
+    if agent == "agy":
+        return ["agy", *opts, "--resume", session_id]
     return ["codex", "resume", *opts, session_id]

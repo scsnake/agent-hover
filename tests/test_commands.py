@@ -118,6 +118,32 @@ def test_claude_aliases_only_known_ones():
         "--model", "opusplan"]
     assert commands.resume_args("claude", ["claude", "--model", "opusplan"], "claude-fable-5-2") == [
         "--model", "claude-fable-5-2"]
+
+
+def test_agy_options_kept_session_ones_dropped_and_resume_words(monkeypatch, tmp_path):
+    monkeypatch.setattr(commands, "COMMANDS", tmp_path / "commands.json")
+    argv = ["agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon", "--effort", "high",
+            "--mode", "auto", "--add-dir", "/extra", "-r", SID, "-i", "initial prompt", "--new-project"]
+    assert commands.resume_args("agy", argv) == [
+        "--dangerously-skip-permissions", "--model", "gemini-4-neon", "--effort", "high",
+        "--mode", "auto", "--add-dir", "/extra"]
+    assert commands.agent_index("agy", ["agy", "-p", "hi"]) is None
+    assert commands.agent_index("agy", ["agy", "--hub"]) is None
+    assert commands.agent_index("agy", ["agy", "agentapi", "send-message", SID, "hi"]) is None
+    assert commands.agent_index("agy", ["agy", "--resume", SID]) == 0
+    monkeypatch.setattr(commands, "process_argv", lambda pid: argv)
+    commands.remember({SID: ("agy", 99)}, now=1000.0)
+    assert commands.resume_words("agy", SID) == [
+        "agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon", "--effort", "high",
+        "--mode", "auto", "--add-dir", "/extra", "--resume", SID]
+
+
+def test_agy_exclusions_do_not_reject_claude_or_codex_prompts():
+    assert commands.agent_index("claude", ["claude", "--model", "opus", "--", "changelog"]) == 0
+    assert commands.agent_index("claude", ["claude", "changelog"]) == 0
+    assert commands.agent_index("codex", ["codex", "help"]) == 0
+    assert commands.agent_index("agy", ["agy", "changelog"]) is None
+    assert commands.agent_index("agy", ["agy", "--model", "gemini-4-neon", "--", "changelog"]) == 0
     # Not a known alias: only an exact match keeps it.
     assert commands.resume_args("claude", ["claude", "--model", "claude"], "claude-opus-5-5") == [
         "--model", "claude-opus-5-5"]

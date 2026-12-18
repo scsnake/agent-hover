@@ -114,6 +114,13 @@ def main():
             return
     if agent == "agy":
         payload = states.agy_payload(sys.argv[2] if len(sys.argv) > 2 else "", payload)
+        if payload.get("hook_event_name") in ("SessionStart", "PreInvocation") and payload.get("session_id"):
+            try:
+                from agent_hover import commands
+                if payload["hook_event_name"] == "SessionStart" or payload["session_id"] not in commands.load():
+                    commands.remember_from_hook("agy", payload["session_id"], os.getppid())
+            except Exception:  # noqa: BLE001 - never break the agent
+                pass
     app_server = agent == "codex" and from_app_server()
     if app_server:
         # Codex can run its hooks in its app-server daemon: its environment is the one of the tab
