@@ -457,4 +457,97 @@ def test_daemon_handles_bus_register_and_agy_fallback(tmp_path, monkeypatch):
     assert any("no longer active" in m for _, m in notices)
 
 
+def test_cross_device_task_counts_and_remote_sessions(tmp_path):
+    db = tmp_path / "bus.db"
+    (tmp_path / "config.json").write_text(
+        json.dumps({"settings": {"device_id": "macbook", "cross_device": True}})
+    )
+    _make_bus_db(
+        db,
+        nodes=[
+            {"name": "lead", "kind": "claude", "native_id": "c1", "role": "orchestrator"},
+            {"name": "api", "kind": "codex", "native_id": "x1", "role": "worker", "lead": "lead"},
+        ],
+        tasks=[
+            # Device-qualified local addresses must count as local.
+            {"creator": "macbook/@lead", "assignee": "macbook/@api", "owner": "@api", "state": "running"},
+            # Cross-device task created by local lead for remote worker: counts for local lead, NOT local api.
+            {"creator": "macbook/@lead", "assignee": "cthgpu/@api", "owner": "cthgpu/@api", "state": "claimed"},
+            # Task created by remote lead for local worker: counts for local api, NOT local lead.
+            {"creator": "cthgpu/@lead", "assignee": "macbook/@api", "owner": None, "state": "queued"},
+            # Purely remote task: counts for neither local node.
+            {"creator": "cthgpu/@lead", "assignee": "cthgpu/@api", "owner": "cthgpu/@api", "state": "running"},
+            # Final task: ignored.
+            {"creator": "macbook/@lead", "assignee": "macbook/@api", "owner": "macbook/@api", "state": "done"},
+        ],
+    )
+    con = sqlite3.connect(db)
+    con.executescript(
+        """
+        CREATE TABLE remote_sessions (
+            device TEXT NOT NULL,
+            address TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT '',
+            cwd TEXT,
+            state TEXT,
+            updated_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            PRIMARY KEY (device, address)
+        );
+        INSERT INTO remote_sessions VALUES ('cthgpu', '@w1', 'claude', 'worker', '/data/p', 'busy', 100.0, 500.0);
+        INSERT INTO remote_sessions VALUES ('cthgpu', '@lead', 'agy', 'orchestrator', '/data/p', 'idle', 100.0, 500.0);
+        INSERT INTO remote_sessions VALUES ('cthgpu', '@expired', 'codex', 'worker', NULL, '?', 50.0, 150.0);
+        INSERT INTO remote_sessions VALUES ('office', '@win-1', 'codex', 'worker', 'C:/src', '?', 110.0, 600.0);
+        INSERT INTO remote_sessions VALUES ('macbook', '@lead', 'claude', 'orchestrator', '/tmp', 'idle', 100.0, 600.0);
+        """
+    )
+    con.commit()
+    con.close()
+
+    nodes, remote_at_200 = bus.load_snapshot(db, now=200.0)
+    by = {n["name"]: n for n in nodes}
+    assert (by["lead"]["tasks"], by["lead"]["worker_tasks"], by["lead"]["created_tasks"]) == (2, 0, 2)
+    assert (by["api"]["tasks"], by["api"]["worker_tasks"], by["api"]["created_tasks"]) == (2, 2, 0)
+    # Ordered by device, orchestrator before worker, excluding expired and local device.
+    assert [(r["device"], r["address"]) for r in remote_at_200] == [
+        ("cthgpu", "@lead"),
+        ("cthgpu", "@w1"),
+        ("office", "@win-1"),
+    ]
+    # Cache filters expires_at in memory even without bus.db-wal changing.
+    _, remote_at_550 = bus.load_snapshot(db, now=550.0)
+    assert [(r["device"], r["address"]) for r in remote_at_550] == [("office", "@win-1")]
+
+    # Deduplication against SSH far_rows uses bus.device when present (even if host label differs).
+    far_rows = [{"host": "gpu-box", "bus": {"name": "lead", "device": "cthgpu"}}]
+    shown = bus.panel_remote_sessions(remote_at_200, far_rows)
+    assert [(r["device"], r["address"]) for r in shown] == [("cthgpu", "@w1"), ("office", "@win-1")]
+
+    # Turning cross_device off stops returning remote_sessions immediately (config.json stat invalidates cache).
+    (tmp_path / "config.json").write_text(
+        json.dumps({"settings": {"device_id": "macbook", "cross_device": False}})
+    )
+    assert bus.load_remote_sessions(db, now=200.0) == []
+
+
+def test_older_bus_db_without_remote_sessions_or_config(tmp_path):
+    db = tmp_path / "bus.db"
+    _make_bus_db(
+        db,
+        nodes=[{"name": "lead", "kind": "claude", "native_id": "c1", "role": "orchestrator"}],
+        tasks=[{"creator": "local/@lead", "assignee": "@lead", "owner": None, "state": "queued"}],
+    )
+    # No config.json -> defaults to device_id="local", cross_device=False.
+    nodes, rem = bus.load_snapshot(db, now=200.0)
+    assert rem == []
+    assert nodes[0]["tasks"] == 1 and nodes[0]["created_tasks"] == 1 and nodes[0]["worker_tasks"] == 1
+
+    # Even if cross_device=True, missing remote_sessions table returns [] cleanly.
+    (tmp_path / "config.json").write_text(json.dumps({"settings": {"device_id": "local", "cross_device": True}}))
+    assert bus.load_remote_sessions(db, now=200.0) == []
+
+
+
+
 

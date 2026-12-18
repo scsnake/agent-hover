@@ -92,6 +92,23 @@ if [ -f "$db" ]; then
   python3 -c '
 import json, pathlib, sqlite3, sys
 p = pathlib.Path(sys.argv[1]).resolve()
+dev = "local"
+try:
+    cfg = json.loads((p.parent / "config.json").read_text(encoding="utf-8"))
+    raw = (cfg.get("settings") or {}).get("device_id") if isinstance(cfg, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        dev = raw.strip()
+except (OSError, ValueError):
+    pass
+def norm(a):
+    if not isinstance(a, str) or not a:
+        return None
+    if a.startswith("@"):
+        return a if len(a) != 1 else None
+    pre = dev + "/@"
+    if a.startswith(pre) and len(a) != len(pre):
+        return "@" + a[len(pre):]
+    return None
 con = sqlite3.connect(f"{p.as_uri()}?mode=ro", uri=True, timeout=0.5)
 con.row_factory = sqlite3.Row
 cols = {r["name"] for r in con.execute("PRAGMA table_info(nodes)")}
@@ -105,10 +122,11 @@ if {"name", "kind", "native_id", "role", "lead"} <= cols:
     total, worker, created = {}, {}, {}
     try:
         for r in con.execute("SELECT creator, assignee, owner FROM tasks WHERE state NOT IN ('\''done'\'','\''failed'\'','\''cancelled'\'','\''orphaned'\'')"):
-            cr = r["creator"]
-            ws = {a for a in (r["assignee"], r["owner"]) if a and a.startswith("@")}
+            cr = norm(r["creator"])
+            ws = {norm(raw) for raw in (r["assignee"], r["owner"])}
+            ws.discard(None)
             alls = set(ws)
-            if cr and cr.startswith("@"):
+            if cr:
                 created[cr] = created.get(cr, 0) + 1
                 alls.add(cr)
             for a in ws:
@@ -119,6 +137,7 @@ if {"name", "kind", "native_id", "role", "lead"} <= cols:
         pass
     for n in nodes:
         a = "@" + n["name"]
+        n["device"] = dev
         n["tasks"] = total.get(a, 0)
         n["worker_tasks"] = worker.get(a, 0)
         n["created_tasks"] = created.get(a, 0)

@@ -12,6 +12,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
@@ -68,36 +69,112 @@ def _stat_sig(path: Path):
         return None
 
 
-_cache = {"path": None, "sig": None, "nodes": []}
+_cache = {"path": None, "sig": None, "nodes": [], "remote": []}
 
 
 def clear_cache():
     _cache["path"] = None
     _cache["sig"] = None
     _cache["nodes"] = []
+    _cache["remote"] = []
 
 
-def load_nodes(db_path: Path | None = None) -> list[dict]:
-    """All nodes in bus.db with their open task counts, cached by (bus.db, bus.db-wal) stat."""
+def _read_settings(bus_root: Path) -> tuple[str, bool]:
+    """Read only settings.device_id and settings.cross_device from config.json.
+
+    Never reads relay.token, relay.age.key, or hub/*. Defaults to ("local", False).
+    """
+    cfg = bus_root / "config.json"
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "local", False
+    settings = data.get("settings") if isinstance(data, dict) else None
+    if not isinstance(settings, dict):
+        return "local", False
+    raw_dev = settings.get("device_id")
+    device_id = raw_dev.strip() if isinstance(raw_dev, str) and raw_dev.strip() else "local"
+    cross_device = settings.get("cross_device") is True
+    return device_id, cross_device
+
+
+def _local_addr(addr, device_id: str) -> str | None:
+    """Normalize local @name or <local_device>/@name to @name; ignore other devices and non-nodes."""
+    if not isinstance(addr, str) or not addr:
+        return None
+    if addr.startswith("@"):
+        return addr if len(addr) > 1 else None
+    prefix = f"{device_id}/@"
+    if device_id and addr.startswith(prefix) and len(addr) > len(prefix):
+        return "@" + addr[len(prefix):]
+    return None
+
+
+def _load_remote_table(con, local_device: str) -> list[dict]:
+    """Read raw remote_sessions rows when the table exists (read-only)."""
+    try:
+        exists = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_sessions'"
+        ).fetchone()
+        if exists is None:
+            return []
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(remote_sessions)")}
+        if not {"device", "address", "kind", "expires_at"} <= cols:
+            return []
+        sel = [
+            "device", "address", "kind",
+            "role" if "role" in cols else "'' AS role",
+            "cwd" if "cwd" in cols else "NULL AS cwd",
+            "state" if "state" in cols else "NULL AS state",
+            "updated_at" if "updated_at" in cols else "0.0 AS updated_at",
+            "expires_at",
+        ]
+        rows = con.execute(
+            f"SELECT {', '.join(sel)} FROM remote_sessions"
+            " ORDER BY device, CASE role WHEN 'orchestrator' THEN 0 ELSE 1 END, address"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    out = []
+    for r in rows:
+        d = dict(r)
+        if not d.get("device") or d["device"] == local_device or not d.get("address"):
+            continue
+        if not isinstance(d.get("expires_at"), (int, float)):
+            continue
+        out.append(d)
+    return out
+
+
+def load_snapshot(db_path: Path | None = None, now: float | None = None) -> tuple[list[dict], list[dict]]:
+    """Read (nodes, live_remote_sessions) from bus.db in read-only mode.
+
+    Cached by (bus.db, bus.db-wal, config.json) stat; expires_at is filtered on every call so
+    expired remote_sessions disappear on time even if bus.db-wal has not changed.
+    """
     raw = Path(db_path) if db_path is not None else bus_db_path()
     try:
         path = raw.resolve()
     except OSError:
-        return []
-    sig = (_stat_sig(path), _stat_sig(Path(f"{path}-wal")))
+        return [], []
+    cfg_path = path.parent / "config.json"
+    sig = (_stat_sig(path), _stat_sig(Path(f"{path}-wal")), _stat_sig(cfg_path))
     if sig[0] is None:
-        return []
+        return [], []
+    ts = time.time() if now is None else float(now)
     if _cache["path"] == path and _cache["sig"] == sig:
-        return _cache["nodes"]
+        live_remote = [r for r in _cache["remote"] if r["expires_at"] >= ts]
+        return _cache["nodes"], live_remote
+    device_id, cross_device = _read_settings(path.parent)
     try:
         con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.5)
         con.row_factory = sqlite3.Row
     except (sqlite3.Error, ValueError):
-        return []
+        return [], []
     try:
         cols = {r["name"] for r in con.execute("PRAGMA table_info(nodes)")}
         if not {"name", "kind", "native_id", "role", "lead"} <= cols:
-            return []
+            return [], []
         has_label = "label" in cols
         has_slot = "term_slot" in cols
         has_gone = "gone_at" in cols
@@ -108,9 +185,10 @@ def load_nodes(db_path: Path | None = None) -> list[dict]:
                "gone_at" if has_gone else "NULL AS gone_at",
                "team_name" if has_team_name else "NULL AS team_name"]
         rows = [dict(r) for r in con.execute(f"SELECT {', '.join(sel)} FROM nodes")]
-        total, worker, created = _open_task_counts(con)
+        total, worker, created = _open_task_counts(con, device_id=device_id)
+        remote_raw = _load_remote_table(con, device_id) if cross_device else []
     except sqlite3.Error:
-        return []
+        return [], []
     finally:
         con.close()
     for n in rows:
@@ -121,11 +199,54 @@ def load_nodes(db_path: Path | None = None) -> list[dict]:
     _cache["path"] = path
     _cache["sig"] = sig
     _cache["nodes"] = rows
-    return rows
+    _cache["remote"] = remote_raw
+    live_remote = [r for r in remote_raw if r["expires_at"] >= ts]
+    return rows, live_remote
 
 
-def _open_task_counts(con) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
-    """(total, worker_only, created_only) open task counts per @name address."""
+def load_nodes(db_path: Path | None = None) -> list[dict]:
+    """All nodes in bus.db with their open task counts, cached by (bus.db, bus.db-wal, config.json) stat."""
+    return load_snapshot(db_path)[0]
+
+
+def load_remote_sessions(db_path: Path | None = None, now: float | None = None) -> list[dict]:
+    """Live cross-device remote_sessions rows (empty when cross_device is off or table is absent)."""
+    return load_snapshot(db_path, now=now)[1]
+
+
+def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()) -> list[dict]:
+    """Project live remote_sessions for panel.json, skipping any already shown via SSH remote hosts."""
+    if not remote_sessions:
+        return []
+    covered = set()
+    for r in far_rows:
+        host = r.get("host")
+        b = r.get("bus")
+        if host and isinstance(b, dict) and b.get("name"):
+            dev = b.get("device")
+            key_dev = dev if isinstance(dev, str) and dev and dev != "local" else host
+            covered.add((key_dev, f"@{b['name']}"))
+    out = []
+    for s in remote_sessions:
+        if (s["device"], s["address"]) in covered:
+            continue
+        out.append({
+            "device": s["device"],
+            "address": s["address"],
+            "kind": s["kind"],
+            "role": s.get("role") or "",
+            "cwd": s.get("cwd") or "",
+            "state": s.get("state") or "?",
+            "updated_at": float(s.get("updated_at") or 0.0),
+        })
+    return out
+
+
+def _open_task_counts(con, device_id: str = "local") -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """(total, worker_only, created_only) open task counts per local @name address.
+
+    Normalizes both `@name` and `<local_device>/@name` to `@name`; ignores `<other_device>/@name`.
+    """
     try:
         marks = ",".join("?" * len(FINAL_TASK_STATES))
         rows = con.execute(
@@ -138,11 +259,11 @@ def _open_task_counts(con) -> tuple[dict[str, int], dict[str, int], dict[str, in
     worker: dict[str, int] = {}
     created: dict[str, int] = {}
     for r in rows:
-        cr = r["creator"]
+        cr = _local_addr(r["creator"], device_id)
         # Matches ops.open_tasks_naming(..., as_worker_only=True): assignee = a OR owner = a.
-        worker_addrs = {a for a in (r["assignee"], r["owner"]) if a and a.startswith("@")}
+        worker_addrs = {a for raw in (r["assignee"], r["owner"]) if (a := _local_addr(raw, device_id))}
         all_addrs = set(worker_addrs)
-        if cr and cr.startswith("@"):
+        if cr:
             created[cr] = created.get(cr, 0) + 1
             all_addrs.add(cr)
         for a in worker_addrs:
@@ -242,6 +363,8 @@ def _bus_entry(node: dict, team_names: dict[str, str] | None = None,
         entry["lead_kind"], entry["lead_native_id"] = lead_bindings[lead]
     if node.get("native_id"):
         entry["native_id"] = node["native_id"]
+    if isinstance(node.get("device"), str) and node["device"] and node["device"] != "local":
+        entry["device"] = node["device"]
     if node.get("label"):
         entry["label"] = node["label"]
     if node.get("tasks"):

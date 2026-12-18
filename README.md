@@ -33,7 +33,7 @@ Keep only a few AI coding agent tabs visible in **iTerm2**. The other agent tabs
 | Model | Hover a row to see the agent and its model (also a custom provider, for example Codex with a local model) |
 | Safe typing | An automatic unbury waits until you stop typing for 3 s, so your keys never go to the wrong agent |
 | Remote hosts | Agents in tmux panes on other machines (SSH) show in the same panel, with a server mark. Read-only: nothing is installed on the host. See [Remote hosts](#remote-hosts-tmux-over-ssh) |
-| Agent teams (`agent-bus`, optional) | Optional integration with **agent-bus** (*repo URL placeholder — TBD*). When `~/.agent-bus/bus.db` is present (read-only; ignored when absent), teamed tabs are grouped in a thin frame with the lead at the top and tree connectors (`├─` / `└─`) for workers, kept out of the stale fold while any teammate is active, and matched on remote tmux hosts too. Custom team names appear on team hover, and right-clicking a local bus row adds team actions (rename, name team, move worker, switch role, end group, remove). For `agent-bus` setup and details, see its main repo (*repo URL placeholder — TBD*) |
+| Agent teams (`agent-bus`, optional) | Optional integration with [agent-bus](https://github.com/scsnake/agent-bus). When `~/.agent-bus/bus.db` is present (read-only; ignored when absent), teamed tabs are grouped in a thin frame with the lead at the top and tree connectors (`├─` / `└─`) for workers, kept out of the stale fold while any teammate is active, and matched on remote tmux hosts too. Custom team names appear on team hover, right-clicking local rows adds team actions (make lead, join team, rename, name team, move worker, switch role, end group, remove), and optional [cross-device](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md) remote sessions appear in a read-only **Remote** section. For `agent-bus` setup and details, see [agent-bus](https://github.com/scsnake/agent-bus) |
 | Settings | `~/.agent-hover/config.json`: font size, panel width, N, idle time |
 
 ## Requirements
@@ -314,7 +314,7 @@ Many tools show agent status. As far as we found (October 2026), none hides and 
 
 Ideas for the agent events came from [agent-board](https://github.com/WenyuChiou/agent-board), a shared progress board for many agents.
 
-Optional multi-agent team support integrates with **agent-bus** (<!-- TODO: replace with agent-bus repo URL -->*repo URL placeholder — TBD*), a separate companion repo. `agent-hover` does not require `agent-bus`; see the `agent-bus` repo for its own setup and commands.
+Optional multi-agent team support integrates with [agent-bus](https://github.com/scsnake/agent-bus) ([cross-device guide](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md)), a separate companion repo. `agent-hover` does not require `agent-bus`; see the `agent-bus` repo for its own setup and commands.
 
 ## License
 

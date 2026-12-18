@@ -33,7 +33,7 @@
 | 模型 | 滑鼠停在某列，會顯示代理與所用的模型（也包含自訂供應商，例如 Codex 接本機模型） |
 | 安全輸入 | 自動叫回分頁前，會等你停止打字 3 秒，避免按鍵送到錯的代理 |
 | 遠端主機 | 其他機器（SSH）上 tmux 窗格裡的代理，也會列在同一個面板，並帶伺服器標記。唯讀：主機上不安裝任何東西。見[遠端主機](#遠端主機) |
-| 代理團隊（`agent-bus`，選用） | 選用整合 **agent-bus**（*專案網址預留位置 — 待補*）。當 `~/.agent-bus/bus.db` 存在時（唯讀；沒有安裝時自動略過），同團隊的分頁會以細框群組在一起，組長在最上方、成員以樹狀線（`├─`／`└─`）連接；只要任一成員仍在活動中就不會被收進陳舊折疊列，也支援遠端 tmux 主機。自訂團隊名稱會在滑鼠移到該團隊時顯示；在已加入的本機列按右鍵可操作團隊（重新命名、命名團隊、移動成員、切換角色、結束團隊、移除節點）。`agent-bus` 的安裝與細節請見其主專案（*專案網址預留位置 — 待補*） |
+| 代理團隊（`agent-bus`，選用） | 選用整合 [agent-bus](https://github.com/scsnake/agent-bus)。當 `~/.agent-bus/bus.db` 存在時（唯讀；沒有安裝時自動略過），同團隊的分頁會以細框群組在一起，組長在最上方、成員以樹狀線（`├─`／`└─`）連接；只要任一成員仍在活動中就不會被收進陳舊折疊列，也支援遠端 tmux 主機。自訂團隊名稱會在滑鼠移到該團隊時顯示；在本機列按右鍵可操作團隊（設為組長、加入團隊、重新命名、命名團隊、移動成員、切換角色、結束團隊、移除節點）；啟用[跨裝置模式](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md)時，遠端工作階段會顯示於唯讀的 **Remote** 區塊。`agent-bus` 的安裝與細節請見 [agent-bus](https://github.com/scsnake/agent-bus) |
 | 設定 | `~/.agent-hover/config.json`：字型大小、面板寬度、N、閒置時間 |
 
 ## 需求
@@ -314,7 +314,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<分頁>.json
 
 代理事件的設計參考了 [agent-board](https://github.com/WenyuChiou/agent-board)（給多個代理共用的進度看板）。
 
-選用的多代理團隊整合搭配另一個獨立專案 **agent-bus**（<!-- TODO: 補上 agent-bus 專案網址 -->*專案網址預留位置 — 待補*）。`agent-hover` 不需要安裝 `agent-bus` 就能正常運作；`agent-bus` 的詳細說明與指令請參考其主專案。
+選用的多代理團隊整合搭配另一個獨立專案 [agent-bus](https://github.com/scsnake/agent-bus)（[跨裝置說明](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md)）。`agent-hover` 不需要安裝 `agent-bus` 就能正常運作；`agent-bus` 的詳細說明與指令請參考其主專案。
 
 ## 授權
 

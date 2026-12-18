@@ -186,6 +186,16 @@ struct ReopenOffer: Decodable {
     let sessions: [Item]
 }
 
+struct BusRemoteSession: Decodable {
+    let device: String
+    let address: String
+    let kind: String
+    let role: String
+    let cwd: String?
+    let state: String?
+    let updated_at: Double?
+}
+
 struct Snapshot: Decodable {
     let ts: Double
     let apply: Bool
@@ -195,6 +205,7 @@ struct Snapshot: Decodable {
     let bus_leads: [String]?           // live agent-bus orchestrator names (bus.py)
     let bus_team_names: [String: String]?  // live orchestrator name -> custom team name
     let bus_available: Bool?           // true when the local `bus` CLI is installed
+    let bus_remote: [BusRemoteSession]?    // live cross-device agent-bus sessions (read-only)
 }
 
 // Sizes follow config.json "panel": {"font_size": 12, "list_width": 440}; 12 is the base size.
@@ -501,6 +512,60 @@ final class HeadingView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let t = text(label, infoColor, bold: true, size: 11)
         t.draw(at: NSPoint(x: pad + fs(14), y: (bounds.height - t.size().height) / 2))
+    }
+}
+
+/// Read-only cross-device agent-bus session row (from bus.db remote_sessions).
+/// Never interactive: no click-to-focus, no hover icons, no context menu.
+final class RemoteBusRowView: NSView {
+    let item: BusRemoteSession
+
+    init(item: BusRemoteSession, frame: NSRect) {
+        self.item = item
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let y = (bounds.height - fs(15)) / 2
+        let st = (item.state ?? "?").lowercased()
+        let glyph: NSAttributedString
+        switch st {
+        case "busy": glyph = stateGlyph("working")
+        case "idle", "live": glyph = stateGlyph("idle")
+        default: glyph = text("?", dimColor, bold: true)
+        }
+        drawCentered(glyph, centerX: pad + fs(20), y: y)
+
+        var rightW = ageColumnW + 6 + markColumnW
+        if let t = item.updated_at, t > 0 {
+            let ageText = text(age(t), infoColor, size: 11)
+            ageText.draw(at: NSPoint(x: bounds.width - pad - ageText.size().width, y: y + 1))
+        }
+        let markX = bounds.width - pad - ageColumnW - 6 - markColumnW / 2
+        drawCentered(agentBadge(item.kind), centerX: markX, y: y + 1)
+        if let icon = hostIcon() {
+            let x = bounds.width - pad - rightW - icon.size.width - 2
+            icon.draw(in: NSRect(x: x, y: (bounds.height - icon.size.height) / 2,
+                                 width: icon.size.width, height: icon.size.height))
+            rightW += icon.size.width + 4
+        }
+
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let s = NSMutableAttributedString(string: "\(item.device)/\(item.address)", attributes: [
+            .font: NSFont.systemFont(ofSize: fs(12)), .foregroundColor: dimColor, .paragraphStyle: style,
+        ])
+        let roleWord = item.role == "orchestrator" ? "lead" : item.role
+        let meta = [roleWord, item.state ?? "?"].filter { !$0.isEmpty }.joined(separator: " · ")
+        if !meta.isEmpty {
+            s.append(NSAttributedString(string: "  \(meta)", attributes: [
+                .font: NSFont.systemFont(ofSize: fs(11)), .foregroundColor: infoColor, .paragraphStyle: style,
+            ]))
+        }
+        let nameW = max(0, bounds.width - rightW - pad * 2 - fs(40))
+        s.draw(in: NSRect(x: pad + fs(32), y: y, width: nameW, height: fs(16)))
     }
 }
 
@@ -2269,7 +2334,13 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         }
         let buried = snap.rows.filter { $0.buried && !isStale($0) }.count
         if buried > 0 { out.append(text("▾ \(buried)", infoColor, bold: true)) }
-        if out.length == 0 { out.append(text("○ \(snap.rows.count) agents", infoColor)) }
+        if out.length == 0 {
+            if let n = snap.bus_remote?.count, n > 0 {
+                out.append(text("○ \(n) remote", infoColor))
+            } else {
+                out.append(text("○ \(snap.rows.count) agents", infoColor))
+            }
+        }
         if !snap.apply { out.append(text("  dry run", dimColor, size: 10)) }
         if snap.update == true { out.append(text("  ↑ update", .systemBlue, size: 10)) }
         if let n = snap.reopen?.sessions.count, n > 0 { out.append(text("  ↻ \(n)", .systemBlue, bold: true)) }
@@ -2327,12 +2398,28 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         let teamEnds = Set(teamOfIndex.values.map { $0.upperBound })
         let teamOuterGap: CGFloat = 2
         let teamInnerPad: CGFloat = 2
-        let open = !all.isEmpty || searchMode || offer != nil
+        let rawBusRemote = expanded && fresh ? (snapshot?.bus_remote ?? []) : []
+        let filteredBusRemote = searchMode && !query.isEmpty ? rawBusRemote.filter { r in
+            "\(r.device)/\(r.address)".localizedCaseInsensitiveContains(query)
+                || r.role.localizedCaseInsensitiveContains(query)
+                || (r.cwd ?? "").localizedCaseInsensitiveContains(query)
+        } : rawBusRemote
+        var remoteBusGroups: [(device: String, items: [BusRemoteSession])] = []
+        for item in filteredBusRemote {
+            if let lastIdx = remoteBusGroups.indices.last, remoteBusGroups[lastIdx].device == item.device {
+                remoteBusGroups[lastIdx].items.append(item)
+            } else {
+                remoteBusGroups.append((device: item.device, items: [item]))
+            }
+        }
+        let remoteBusLines = remoteBusGroups.reduce(0) { $0 + 1 + $1.items.count }
+        let open = !all.isEmpty || !remoteBusGroups.isEmpty || searchMode || offer != nil
         let barH: CGFloat = searchMode ? fs(30) : 0
         let width = open ? max(pillW, listWidth) : pillW
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
         let closed = searchMode && chatQuery == query && query.count >= 2 ? closedResults : []
-        let lines = rows.count + (stale.isEmpty ? 0 : 1) + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1)
+        let lines = rows.count + (stale.isEmpty ? 0 : 1) + remoteBusLines
+            + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1)
         let teamExtra = CGFloat(teamStarts.count) * (teamOuterGap + teamInnerPad) * 2
         let docH = lines == 0 ? 0 : CGFloat(lines) * rowHeight + teamExtra + 6
         // A long list stops at the screen's visible height; the rest scrolls.
@@ -2474,6 +2561,19 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         listView.addSubview(teamOverlay)
         teamOverlay.needsDisplay = true
         if !stale.isEmpty && foldAt == rows.count { addFold() }
+        for group in remoteBusGroups {
+            let h = HeadingView(label: "Remote · \(group.device)",
+                                frame: NSRect(x: 0, y: y, width: width, height: rowHeight))
+            listView.addSubview(h)
+            closedViews.append(h)
+            y += rowHeight
+            for item in group.items {
+                let v = RemoteBusRowView(item: item, frame: NSRect(x: 0, y: y, width: width, height: rowHeight))
+                listView.addSubview(v)
+                closedViews.append(v)
+                y += rowHeight
+            }
+        }
         if !closed.isEmpty {
             let days = closedDays == closedDays.rounded() ? "\(Int(closedDays))" : "\(closedDays)"
             let h = HeadingView(label: "Closed · last \(days) days · click: resume in a new tab",

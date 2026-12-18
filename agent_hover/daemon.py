@@ -288,7 +288,7 @@ def remote_order(host_rank, rows):
 
 
 def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None,
-                bus_team_names=None, bus_available=None):
+                bus_team_names=None, bus_available=None, bus_remote=None):
     """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
     too, and keeps a row in place while the list is open). reopen_offer:
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
@@ -309,6 +309,8 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
         payload["bus_team_names"] = dict(bus_team_names)
     if bus_available is not None:
         payload["bus_available"] = bool(bus_available)
+    if bus_remote:
+        payload["bus_remote"] = list(bus_remote)
     tmp.write_text(json.dumps(payload))
     tmp.replace(PANEL_FILE)
 
@@ -1320,8 +1322,9 @@ async def run(conn, args):
                                 for sid, (w, t, _, i) in where.items()}, ours)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
-            bus_nodes = bus.load_nodes()
+            bus_nodes, bus_remote_raw = bus.load_snapshot(now=now)
             bus_info = bus.match_rows(listed, recs, bus_nodes)
+            bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
             write_panel([{"session": sid, "name": names.get(sid) or Path(recs[sid].get("cwd") or "?").name,
                           "agent": recs[sid].get("agent", ""), "state": recs[sid]["state"],
                           "cwd": recs[sid].get("cwd") or "",
@@ -1342,7 +1345,8 @@ async def run(conn, args):
                         reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep,
                         bus_leads=bus.live_leads(bus_nodes),
                         bus_team_names=bus.live_team_names(bus_nodes),
-                        bus_available=bool(bus.bus_cli()))
+                        bus_available=bool(bus.bus_cli()),
+                        bus_remote=bus_remote)
 
             d = decide(tabs, now, cfg, focus.changed_ts, counts, asleep=slept.asleep)
             for sid in release:
