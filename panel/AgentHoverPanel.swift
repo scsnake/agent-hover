@@ -118,8 +118,21 @@ struct Row: Decodable {
     let quota: Quota?      // the agent's usage limits (daemon quota.py), as of quota.ts
     let status: AgentStatus?  // model, effort and context use of the agent session (quota.py)
     let subagents: Subagents? // the session's subagents (subagents.py)
+    let bus: BusInfo?      // agent-bus node and team membership (bus.py)
     let asleep_s: Double?  // time the Mac slept since `last` (lid closed): not idle time (sleeps.py)
     let order: [Double]?   // place in the tab bars (daemon tab_order), compared as a list; older daemons: none
+}
+
+struct BusInfo: Decodable {
+    let name: String
+    let role: String       // "orchestrator" or "worker"
+    let team: String?      // orchestrator's bus name, or nil when unassigned
+    let lead: String?      // worker's lead bus name
+    let native_id: String? // bound session/thread/conversation id for verifying actions
+    let label: String?
+    let tasks: Int?        // total open bus tasks naming this node
+    let worker_tasks: Int? // open tasks where this node is assignee or owner (bus rm)
+    let created_tasks: Int? // open tasks created by this node (bus end --cancel-open)
 }
 
 struct Subagents: Decodable {
@@ -176,6 +189,7 @@ struct Snapshot: Decodable {
     let update: Bool?  // the opt-in update check found a newer version (./run.sh update)
     let rows: [Row]
     let reopen: ReopenOffer?
+    let bus_leads: [String]?  // live agent-bus orchestrator names (bus.py)
 }
 
 // Sizes follow config.json "panel": {"font_size": 12, "list_width": 440}; 12 is the base size.
@@ -519,7 +533,7 @@ func xterm(_ hex: UInt32) -> NSColor {
 }
 
 let pillModel = xterm(0xD7875F), pillEffort = xterm(0xAF87FF), pillCtx = xterm(0x444444)
-let pill5h = xterm(0x3A3A3A), pill7d = xterm(0x303030), pillSub = xterm(0x005F87)
+let pill5h = xterm(0x3A3A3A), pill7d = xterm(0x303030), pillSub = xterm(0x005F87), pillBus = xterm(0x2E5A4C)
 let inkText = xterm(0xFFFFFF), inkDim = xterm(0x8A8A8A)
 let subTag = NSAttributedString.Key("subagentTag")  // on an info frame line: subagent index, -1 = all
 let keepOpenS = 0.4  // the info frame waits this long for the cursor that left the agent mark
@@ -631,6 +645,15 @@ func styledInfo(_ row: Row) -> NSAttributedString {
                 .font: font, .foregroundColor: NSColor.labelColor, subTag: -1]))
         }
     }
+    if let b = row.bus {
+        let busDim = xterm(0xB8D8CE)
+        var parts: [(String, NSColor)] = [("◈ @\(b.name)", inkText)]
+        let roleText = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of @\($0)" } ?? "unassigned")
+        parts.append((" · \(roleText)", busDim))
+        if let lbl = b.label, !lbl.isEmpty { parts.append((" [\(lbl)]", busDim)) }
+        if let n = b.tasks, n > 0 { parts.append((" · \(n) open", inkText)) }
+        s.append(pillLine(parts, pillBus))
+    }
     var plain = [String]()
     plain.append("Agent: \(row.agent)")
     if let h = row.host { plain.append("Host: \(h)" + (row.place.map { " (tmux \($0))" } ?? "")) }
@@ -682,6 +705,13 @@ func flameIcon() -> NSImage? {
             .applying(NSImage.SymbolConfiguration(paletteColors: [.systemRed])))
 }
 
+/// Position of a row inside an agent-bus team group, for tree connectors and hover inset.
+enum TeamRole {
+    case none
+    case lead(hasWorkers: Bool)
+    case worker(connectUp: Bool, connectDown: Bool)
+}
+
 /// One agent tab in the expanded list. Click raises it. On hover, icons at the end of the row:
 /// pin / unpin, and hide (a visible local tab, apply mode). Right-click: the same as a menu.
 final class RowView: NSView {
@@ -690,8 +720,16 @@ final class RowView: NSView {
     let onClick: (Row) -> Void
     var onPin: ((Row, Bool) -> Void)?
     var onHide: ((Row) -> Void)?
+    var onBusRename: ((Row) -> Void)?
+    var onBusMove: ((Row, String) -> Void)?
+    var onBusRole: ((Row, String, String?) -> Void)?
+    var onBusEnd: ((Row) -> Void)?
+    var onBusRemove: ((Row) -> Void)?
+    var busLeads: [String] = []
     var canHide = false
     var blinkOff = false  // the limit-over blink, off phase: the agent mark is not drawn
+    var teamRole: TeamRole = .none
+    private var inTeam: Bool { if case .none = teamRole { return false }; return true }
 
     init(row: Row, frame: NSRect, note: String? = nil, onClick: @escaping (Row) -> Void) {
         self.row = row
@@ -744,11 +782,83 @@ final class RowView: NSView {
             hide.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)
             m.addItem(hide)
         }
+        if row.host == nil, let b = row.bus {
+            m.addItem(.separator())
+            let roleTag = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of @\($0)" } ?? "unassigned")
+            let header = NSMenuItem(title: "agent-bus: @\(b.name) (\(roleTag))", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            m.addItem(header)
+
+            let rename = NSMenuItem(title: "Rename @\(b.name)…", action: #selector(busRename), keyEquivalent: "")
+            rename.target = self
+            rename.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
+            m.addItem(rename)
+
+            if b.role == "worker" {
+                let moveRoot = NSMenuItem(title: "Move to lead", action: nil, keyEquivalent: "")
+                moveRoot.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: nil)
+                let sub = NSMenu()
+                for lead in busLeads {
+                    let li = NSMenuItem(title: "@\(lead)", action: #selector(busMoveTo(_:)), keyEquivalent: "")
+                    li.target = self
+                    li.representedObject = lead
+                    if b.lead == lead { li.state = .on; li.isEnabled = false }
+                    sub.addItem(li)
+                }
+                if !busLeads.isEmpty { sub.addItem(.separator()) }
+                let unassign = NSMenuItem(title: "Unassigned (no lead)", action: #selector(busMoveTo(_:)), keyEquivalent: "")
+                unassign.target = self
+                unassign.representedObject = "none"
+                if b.lead == nil { unassign.state = .on; unassign.isEnabled = false }
+                sub.addItem(unassign)
+                moveRoot.submenu = sub
+                m.addItem(moveRoot)
+
+                let promote = NSMenuItem(title: "Make orchestrator (lead)", action: #selector(busMakeLead), keyEquivalent: "")
+                promote.target = self
+                promote.image = NSImage(systemSymbolName: "star", accessibilityDescription: nil)
+                m.addItem(promote)
+            } else {
+                let endGrp = NSMenuItem(title: "End group…", action: #selector(busEndGroup), keyEquivalent: "")
+                endGrp.target = self
+                endGrp.image = NSImage(systemSymbolName: "person.2.slash", accessibilityDescription: nil)
+                m.addItem(endGrp)
+
+                let demoteRoot = NSMenuItem(title: "Convert to worker", action: nil, keyEquivalent: "")
+                demoteRoot.image = NSImage(systemSymbolName: "person", accessibilityDescription: nil)
+                let sub = NSMenu()
+                let otherLeads = busLeads.filter { $0 != b.name }
+                for lead in otherLeads {
+                    let li = NSMenuItem(title: "Under @\(lead)", action: #selector(busMakeWorker(_:)), keyEquivalent: "")
+                    li.target = self
+                    li.representedObject = lead
+                    sub.addItem(li)
+                }
+                if !otherLeads.isEmpty { sub.addItem(.separator()) }
+                let unassign = NSMenuItem(title: "Unassigned worker", action: #selector(busMakeWorker(_:)), keyEquivalent: "")
+                unassign.target = self
+                unassign.representedObject = "none"
+                sub.addItem(unassign)
+                demoteRoot.submenu = sub
+                m.addItem(demoteRoot)
+            }
+
+            let rm = NSMenuItem(title: "Remove @\(b.name) from bus…", action: #selector(busRemove), keyEquivalent: "")
+            rm.target = self
+            rm.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+            m.addItem(rm)
+        }
         return m
     }
 
     @objc func togglePin() { onPin?(row, row.pinned != true) }
     @objc func hideNow() { onHide?(row) }
+    @objc func busRename() { onBusRename?(row) }
+    @objc func busMoveTo(_ sender: NSMenuItem) { if let lead = sender.representedObject as? String { onBusMove?(row, lead) } }
+    @objc func busMakeLead() { onBusRole?(row, "orchestrator", nil) }
+    @objc func busMakeWorker(_ sender: NSMenuItem) { onBusRole?(row, "worker", sender.representedObject as? String ?? "none") }
+    @objc func busEndGroup() { onBusEnd?(row) }
+    @objc func busRemove() { onBusRemove?(row) }
 
     /// Width of the marks at the right end: age, agent mark, and the flame and host icons.
     private func rightWidth() -> CGFloat {
@@ -771,7 +881,9 @@ final class RowView: NSView {
         let hover = cursor != nil
         if hover {
             NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 5, yRadius: 5).fill()
+            let inset: CGFloat = inTeam ? 6 : 4
+            let radius: CGFloat = inTeam ? 4 : 5
+            NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: 1), xRadius: radius, yRadius: radius).fill()
         }
         let dim: NSColor = row.buried ? dimColor : .labelColor
         let y = (bounds.height - fs(15)) / 2
@@ -814,10 +926,47 @@ final class RowView: NSView {
         if let n = row.subagents?.running.count, n > 0, row.state != "waiting" {
             label += "  — \(n) subagent\(n > 1 ? "s" : "")"
         }
-        var nameW = bounds.width - rightW - pad * 2 - fs(40)
+        var nameIndent: CGFloat = 0
+        let treeX = (pad + fs(36)).rounded() + 0.5
+        let branchEndX = treeX + fs(6)
+        let treeColor = NSColor.labelColor.withAlphaComponent(0.32)
+        switch teamRole {
+        case .none:
+            break
+        case .lead(let hasWorkers):
+            if hasWorkers {
+                let p = NSBezierPath()
+                p.move(to: NSPoint(x: treeX, y: 0))
+                p.line(to: NSPoint(x: treeX, y: 3))
+                treeColor.setStroke()
+                p.lineWidth = 1.2
+                p.stroke()
+            }
+        case .worker(let up, let down):
+            nameIndent = fs(15)
+            let midY = bounds.midY.rounded() + 0.5
+            let p = NSBezierPath()
+            p.lineWidth = 1.2
+            if up && down {
+                p.move(to: NSPoint(x: treeX, y: bounds.maxY))
+                p.line(to: NSPoint(x: treeX, y: 0))
+            } else if up {
+                p.move(to: NSPoint(x: treeX, y: bounds.maxY))
+                p.line(to: NSPoint(x: treeX, y: midY))
+            } else if down {
+                p.move(to: NSPoint(x: treeX, y: midY))
+                p.line(to: NSPoint(x: treeX, y: 0))
+            }
+            p.move(to: NSPoint(x: treeX, y: midY))
+            p.line(to: NSPoint(x: branchEndX, y: midY))
+            treeColor.setStroke()
+            p.stroke()
+        }
+        let nameX = pad + fs(32) + nameIndent
+        var nameW = bounds.width - rightW - pad * 2 - fs(40) - nameIndent
         if let c = cursor {  // the hover icons take the end of the name's space
             let icons = iconRects()
-            nameW = min(nameW, icons.pin.minX - pad - fs(32) - 2)
+            nameW = min(nameW, icons.pin.minX - nameX - 2)
             let items: [(NSRect, String)] = [(icons.pin, row.pinned == true ? "pin.slash" : "pin")]
                 + (icons.hide.map { [($0, "eye.slash")] } ?? [])
             for (r, symbol) in items {
@@ -832,7 +981,7 @@ final class RowView: NSView {
                 }
             }
         }
-        let nameRect = NSRect(x: pad + fs(32), y: y, width: nameW, height: fs(16))
+        let nameRect = NSRect(x: nameX, y: y, width: max(0, nameW), height: fs(16))
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         let s = NSMutableAttributedString(string: label, attributes: [
@@ -840,6 +989,10 @@ final class RowView: NSView {
         ])
         if let note = note {
             s.append(NSAttributedString(string: "  \(note)", attributes: [
+                .font: NSFont.systemFont(ofSize: fs(11)), .foregroundColor: infoColor, .paragraphStyle: style,
+            ]))
+        } else if let b = row.bus, !label.localizedCaseInsensitiveContains("@\(b.name)") {
+            s.append(NSAttributedString(string: "  @\(b.name)", attributes: [
                 .font: NSFont.systemFont(ofSize: fs(11)), .foregroundColor: infoColor, .paragraphStyle: style,
             ]))
         }
@@ -1004,8 +1157,24 @@ final class RootView: NSVisualEffectView {
 }
 
 /// Rows are laid out top-down in the scroll view's document.
-final class FlippedView: NSView {
+class FlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+/// The list container: draws a subtle rounded frame behind each multi-row agent-bus team.
+final class ListView: FlippedView {
+    var teamFrames: [NSRect] = []
+
+    override func draw(_ dirtyRect: NSRect) {
+        for rect in teamFrames {
+            let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+            NSColor.labelColor.withAlphaComponent(0.055).setFill()
+            path.fill()
+            NSColor.labelColor.withAlphaComponent(0.18).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
+    }
 }
 
 final class Controller: NSObject, NSSearchFieldDelegate {
@@ -1014,7 +1183,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
     let pill = PillView()
     var rowViews: [RowView] = []
     let scroll = NSScrollView()   // the row list; scrolls when it is taller than the screen allows
-    let listView = FlippedView()
+    let listView = ListView()
     var snapshot: Snapshot?
     var expanded = false
     var watchTimer: Timer?
@@ -1038,6 +1207,7 @@ final class Controller: NSObject, NSSearchFieldDelegate {
     var blinkPhase = true
     var hoverBlocked = false  // just docked under the cursor: do not open until the cursor leaves the bar
     var order: [String: Int] = [:]  // row position by session, kept while the list is open
+    var lastTeamSig: [String: String] = [:]  // team/role per session: a change refreshes order
     var pillRow: Row?  // the tab the pill shows; a click on the pill raises it
     // A pin or unpin shows at once: kept here until panel.json agrees (or 5 s pass).
     var pendingPins: [String: (on: Bool, since: Date)] = [:]
@@ -1440,6 +1610,14 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             case (nil, .some): return false
             case (nil, nil): return key(a) < key(b)
             }
+        }
+        let teamSig = Dictionary(uniqueKeysWithValues: rows.compactMap { r -> (String, String)? in
+            guard let b = r.bus else { return nil }
+            return (r.session, "\(r.host ?? ""):\(b.team ?? ""):\(b.role)")
+        })
+        if teamSig != lastTeamSig {
+            lastTeamSig = teamSig
+            order = [:]
         }
         if order.isEmpty || alwaysExpanded {
             let fresh = rows.sorted(by: before)
@@ -1867,6 +2045,10 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             if cwd.localizedCaseInsensitiveContains(query) {
                 return (r, cwd.hasPrefix(home) ? "~" + cwd.dropFirst(home.count) : cwd)
             }
+            if let b = r.bus {
+                if "@\(b.name)".localizedCaseInsensitiveContains(query) { return (r, "@\(b.name)") }
+                if let lbl = b.label, lbl.localizedCaseInsensitiveContains(query) { return (r, "@\(b.name) [\(lbl)]") }
+            }
             return nil
         }
     }
@@ -1979,17 +2161,46 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         let offer = expanded && fresh && !searchMode ? reopenOffer : nil
         let all = expanded && fresh ? sorted(rowsWithPendingPins(snapshot?.rows ?? [])) : []  // no stale list when the daemon is off
         var rows = filtered(all)
+        func teamKey(_ r: Row) -> String? {
+            guard let t = r.bus?.team, !t.isEmpty else { return nil }
+            return "\(r.host ?? ""):\(t)"
+        }
         // Search shows every match; otherwise stale rows go after one fold line.
-        let stale = searchMode ? [] : rows.filter { isStale($0.0) }
-        if !stale.isEmpty { rows = rows.filter { !isStale($0.0) } + (foldOpen ? stale : []) }
+        // Keep an agent-bus team out of the fold while any teammate is active.
+        let activeTeams = Set(rows.compactMap { !isStale($0.0) ? teamKey($0.0) : nil })
+        func isFoldedStale(_ r: Row) -> Bool {
+            guard isStale(r) else { return false }
+            if let k = teamKey(r), activeTeams.contains(k) { return false }
+            return true
+        }
+        let stale = searchMode ? [] : rows.filter { isFoldedStale($0.0) }
+        if !stale.isEmpty { rows = rows.filter { !isFoldedStale($0.0) } + (foldOpen ? stale : []) }
         let foldAt = rows.count - (foldOpen ? stale.count : 0)  // index of the fold line
+        // Maximal contiguous runs of 2+ rows sharing a team (never spanning across the fold line).
+        var teamOfIndex: [Int: ClosedRange<Int>] = [:]
+        var idx = 0
+        while idx < rows.count {
+            let sectionEnd = idx < foldAt ? foldAt : rows.count
+            guard let key = teamKey(rows[idx].0) else { idx += 1; continue }
+            var end = idx
+            while end + 1 < sectionEnd && teamKey(rows[end + 1].0) == key { end += 1 }
+            if end > idx {
+                for k in idx...end { teamOfIndex[k] = idx...end }
+            }
+            idx = end + 1
+        }
+        let teamStarts = Set(teamOfIndex.values.map { $0.lowerBound })
+        let teamEnds = Set(teamOfIndex.values.map { $0.upperBound })
+        let teamOuterGap: CGFloat = 2
+        let teamInnerPad: CGFloat = 2
         let open = !all.isEmpty || searchMode || offer != nil
         let barH: CGFloat = searchMode ? fs(30) : 0
         let width = open ? max(pillW, listWidth) : pillW
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
         let closed = searchMode && chatQuery == query && query.count >= 2 ? closedResults : []
         let lines = rows.count + (stale.isEmpty ? 0 : 1) + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1)
-        let docH = lines == 0 ? 0 : CGFloat(lines) * rowHeight + 6
+        let teamExtra = CGFloat(teamStarts.count) * (teamOuterGap + teamInnerPad) * 2
+        let docH = lines == 0 ? 0 : CGFloat(lines) * rowHeight + teamExtra + 6
         // A long list stops at the screen's visible height; the rest scrolls.
         let maxListH = max(rowHeight * 3, (screen?.visibleFrame.height ?? 800) - pillHeight - barH - 16)
         let listH = lines == 0 ? (searchMode ? 4 : 0) : min(docH, maxListH)
@@ -2049,19 +2260,53 @@ final class Controller: NSObject, NSSearchFieldDelegate {
             foldView = f
             y += rowHeight
         }
+        let busLeads = snapshot?.bus_leads ?? Array(Set((snapshot?.rows ?? []).compactMap {
+            $0.host == nil && $0.bus?.role == "orchestrator" ? $0.bus?.name : nil
+        })).sorted()
+        var teamFrames: [NSRect] = []
+        var currentTeamTop: CGFloat = 0
         for (i, (r, note)) in rows.enumerated() {
             if !stale.isEmpty && i == foldAt { addFold() }
+            if teamStarts.contains(i) {
+                y += teamOuterGap
+                currentTeamTop = y
+                y += teamInnerPad
+            }
             let v = RowView(row: r, frame: NSRect(x: 0, y: y, width: width, height: rowHeight), note: note) {
                 [weak self] row in self?.raise(row)
             }
             v.onPin = { [weak self] row, on in self?.setPin(row, on) }
             v.onHide = { [weak self] row in self?.hide(row) }
+            v.busLeads = busLeads
+            v.onBusRename = { [weak self] row in self?.promptBusRename(row) }
+            v.onBusMove = { [weak self] row, lead in self?.sendBusAction("bus_move", row, extra: ["lead": lead]) }
+            v.onBusRole = { [weak self] row, role, lead in
+                var extra: [String: Any] = ["role": role]
+                if let l = lead { extra["lead"] = l }
+                self?.sendBusAction("bus_role", row, extra: extra)
+            }
+            v.onBusEnd = { [weak self] row in self?.confirmBusEnd(row) }
+            v.onBusRemove = { [weak self] row in self?.confirmBusRemove(row) }
             v.canHide = r.host == nil && !r.buried && snapshot?.apply == true
             v.blinkOff = blinking.contains(r.session) && !blinkPhase  // rows are rebuilt each second
+            if let range = teamOfIndex[i] {
+                if r.bus?.role == "orchestrator" {
+                    v.teamRole = .lead(hasWorkers: i < range.upperBound)
+                } else {
+                    v.teamRole = .worker(connectUp: i > range.lowerBound, connectDown: i < range.upperBound)
+                }
+            }
             listView.addSubview(v)
             rowViews.append(v)
             y += rowHeight
+            if teamEnds.contains(i) {
+                y += teamInnerPad
+                teamFrames.append(NSRect(x: 4.5, y: currentTeamTop + 0.5, width: width - 9, height: y - currentTeamTop - 1))
+                y += teamOuterGap
+            }
         }
+        listView.teamFrames = teamFrames
+        listView.needsDisplay = true
         if !stale.isEmpty && foldAt == rows.count { addFold() }
         if !closed.isEmpty {
             let days = closedDays == closedDays.rounded() ? "\(Int(closedDays))" : "\(closedDays)"
@@ -2235,6 +2480,102 @@ final class Controller: NSObject, NSSearchFieldDelegate {
         pendingHides[row.session] = Date()
         pendingPins.removeValue(forKey: row.session)
         layout()
+    }
+
+    func sendBusAction(_ action: String, _ row: Row, extra: [String: Any] = [:]) {
+        guard let b = row.bus else { return }
+        var body = extra
+        body["node"] = b.name
+        body["agent"] = row.agent
+        if let nid = b.native_id { body["native_id"] = nid }
+        sendRequest(action, row.session, extra: body)
+    }
+
+    func promptBusRename(_ row: Row) {
+        guard let b = row.bus else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename @\(b.name)"
+        alert.informativeText = "Use 1–32 lowercase letters, digits, '-' or '_' (starting with a letter or digit)."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = b.name
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        NSApp.deactivate()
+        guard answer == .alertFirstButtonReturn else { return }
+        let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = raw.hasPrefix("@") ? String(raw.dropFirst()) : raw
+        guard !cleaned.isEmpty, cleaned != b.name else { return }
+        sendBusAction("bus_rename", row, extra: ["new_name": cleaned])
+    }
+
+    func confirmBusEnd(_ row: Row) {
+        guard let b = row.bus else { return }
+        let createdTasks = b.created_tasks ?? 0
+        let alert = NSAlert()
+        alert.messageText = "End group of @\(b.name)?"
+        alert.informativeText = "All workers of @\(b.name) become unassigned and are notified."
+            + (createdTasks > 0 ? " This lead created \(createdTasks) open task\(createdTasks > 1 ? "s" : "")." : "")
+        alert.addButton(withTitle: "End Group")
+        if createdTasks > 0 {
+            let cancelOpen = alert.addButton(withTitle: "End & Cancel Open Tasks")
+            cancelOpen.hasDestructiveAction = true
+        }
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        NSApp.deactivate()
+        if answer == .alertFirstButtonReturn {
+            sendBusAction("bus_end", row, extra: ["cancel_open": false])
+        } else if createdTasks > 0 && answer == .alertSecondButtonReturn {
+            sendBusAction("bus_end", row, extra: ["cancel_open": true])
+        }
+    }
+
+    func confirmBusRemove(_ row: Row) {
+        guard let b = row.bus else { return }
+        let workerTasks = b.worker_tasks ?? 0
+        let blocked = workerTasks > 0
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Remove @\(b.name) from agent-bus?"
+        alert.informativeText = blocked
+            ? "@\(b.name) owns or is assigned \(workerTasks) open task\(workerTasks > 1 ? "s" : ""). Cancel them or force removal (tasks orphan at lease end)."
+            : (b.role == "orchestrator"
+                ? "The agent tab stays open; its agent-bus node is removed and its workers become unassigned."
+                : "The agent tab stays open; only its agent-bus node is removed.")
+        if blocked {
+            let cancelBtn = alert.addButton(withTitle: "Remove & Cancel Tasks")
+            cancelBtn.hasDestructiveAction = true
+            cancelBtn.keyEquivalent = ""
+            let forceBtn = alert.addButton(withTitle: "Force Remove")
+            forceBtn.hasDestructiveAction = true
+            forceBtn.keyEquivalent = ""
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        } else {
+            let rmBtn = alert.addButton(withTitle: "Remove")
+            rmBtn.hasDestructiveAction = true
+            rmBtn.keyEquivalent = ""
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        }
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        NSApp.deactivate()
+        if blocked {
+            if answer == .alertFirstButtonReturn {
+                sendBusAction("bus_rm", row, extra: ["mode": "cancel"])
+            } else if answer == .alertSecondButtonReturn {
+                sendBusAction("bus_rm", row, extra: ["mode": "force"])
+            }
+        } else if answer == .alertFirstButtonReturn {
+            sendBusAction("bus_rm", row, extra: ["mode": "normal"])
+        }
     }
 
     /// The daemon's rows with the pins and hides not yet in panel.json applied.

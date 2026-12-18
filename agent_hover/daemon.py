@@ -23,7 +23,7 @@ from pathlib import Path
 
 import iterm2
 
-from agent_hover import activity, agents, commands, marks, quota, remote, reopen, search, sleeps, states, subagents
+from agent_hover import activity, agents, bus, commands, marks, quota, remote, reopen, search, sleeps, states, subagents
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, agy_process_info, detect_agent, process_table, seed_record, title_state,
@@ -287,12 +287,13 @@ def remote_order(host_rank, rows):
     return {k: [REMOTE_RANK + host_rank, i] for i, k in enumerate(keys)}
 
 
-def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None):
+def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None):
     """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
     too, and keeps a row in place while the list is open). reopen_offer:
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
     sleeps.Sleeps.asleep; each row gets asleep_s, the time the Mac slept since its last event,
     which the panel leaves out of the idle time that folds a row."""
+    bus.group_rows(rows)
     rows.sort(key=lambda r: (r.get("order") or [REMOTE_RANK * 2], r.get("name") or ""))  # no order: older callers
     if asleep is not None:
         now = time.time()
@@ -300,8 +301,10 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None):
             r["asleep_s"] = round(asleep(r.get("last") or r["since"], now))
     states.HOME.mkdir(parents=True, exist_ok=True)
     tmp = PANEL_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"ts": time.time(), "apply": apply, "update": update, "rows": rows,
-                               "reopen": reopen_offer}))
+    payload = {"ts": time.time(), "apply": apply, "update": update, "rows": rows, "reopen": reopen_offer}
+    if bus_leads is not None:
+        payload["bus_leads"] = list(bus_leads)
+    tmp.write_text(json.dumps(payload))
     tmp.replace(PANEL_FILE)
 
 
@@ -519,8 +522,16 @@ def write_peek_lines(sid, lines):
     tmp.replace(PEEK_FILE)
 
 
+async def _exec_bus_action(req):
+    ok, err = await asyncio.to_thread(bus.run_action, req)
+    log("bus_action", action=req.get("action"), node=req.get("node"), ok=ok,
+        **({"error": err} if err else {}))
+    if not ok and err:
+        notify("agent-bus action failed", err)
+
+
 async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
-                          pins=None, offer=None, recs=None):
+                          pins=None, offer=None, recs=None, bus_tasks=None):
     """Clicks from the hover panel: raise the tab (unbury if needed), select it and bring
     iTerm2 to the front. The click counts as a focus, not a pin: the normal rules apply
     from then on, so an idle tab is buried again after idle_park_s without focus.
@@ -592,6 +603,14 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
         if req.get("action") == "close" and sid and not far:
             why = await close_tab(app, sid, req.get("last"), ours)
             log("close", session=sid, ok=why is None, **({"why": why} if why else {}))
+            continue
+        if req.get("action") in bus.BUS_ACTIONS and not far:
+            if bus_tasks is not None:
+                task = asyncio.create_task(_exec_bus_action(req))
+                bus_tasks.add(task)
+                task.add_done_callback(bus_tasks.discard)
+            else:
+                await _exec_bus_action(req)
             continue
         if req.get("action") != "raise" or not sid:
             continue
@@ -848,6 +867,7 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                         "since": r["since"], "last": r["since"], "buried": False, "focused": focused,
                         "pinned": sid in pins, "model": r.get("model"), "cpu": r.get("cpu"),
                         "mem_mb": r.get("mem_mb"), "hot": False, "quota": r.get("quota"), "status": r.get("status"),
+                        "bus": r.get("bus"),
                         "unseen": state == states.DONE and not focused and lf < r["since"],
                         "host": h.name, "place": f"{r['tmux_session']}:{r['window']}", "order": order[key]})
     return out
@@ -923,6 +943,7 @@ async def run(conn, args):
     remote_tabs, remote_done, remote_notified = {}, {}, set()
     for h in hosts:
         h.start()
+    bus_tasks = set()
     log("start", apply=args.apply, n=cfg.n_active, cap_grace_s=cfg.cap_grace_s, idle_park_s=cfg.idle_park_s,
         working_park_s=cfg.working_park_s, remote=[h.name for h in hosts])
     try:
@@ -990,7 +1011,7 @@ async def run(conn, args):
             if pending_requests():
                 t = time.monotonic()
                 await handle_requests(app, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
-                                      offer, real)
+                                      offer, real, bus_tasks=bus_tasks)
                 parts["requests"] = time.monotonic() - t
                 await app.async_refresh()
                 await focus.refresh(app)
@@ -1232,6 +1253,8 @@ async def run(conn, args):
                                 for sid, (w, t, _, i) in where.items()}, ours)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
+            bus_nodes = bus.load_nodes()
+            bus_info = bus.match_rows(listed, recs, bus_nodes)
             write_panel([{"session": sid, "name": names.get(sid) or Path(recs[sid].get("cwd") or "?").name,
                           "agent": recs[sid].get("agent", ""), "state": recs[sid]["state"],
                           "cwd": recs[sid].get("cwd") or "",
@@ -1244,11 +1267,13 @@ async def run(conn, args):
                           "pinned": sid in pins, "hidden": sid in hidden, "model": models.get(sid, (0, None))[1],
                           "cpu": usage.get(sid, (None, None))[0], "mem_mb": usage.get(sid, (None, None))[1],
                           "hot": hot.get(sid, False), "quota": quotas.get(sid), "status": statuses.get(sid),
-                          "subagents": subs.get(sid), "order": orders.get(sid) or [LOCAL_END, 0, 0],
+                          "subagents": subs.get(sid), "bus": bus_info.get(sid),
+                          "order": orders.get(sid) or [LOCAL_END, 0, 0],
                           "unseen": recs[sid]["state"] == states.DONE and not focus.has(sid)
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),
-                        reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep)
+                        reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep,
+                        bus_leads=bus.live_leads(bus_nodes))
 
             d = decide(tabs, now, cfg, focus.changed_ts, counts, asleep=slept.asleep)
             for sid in release:

@@ -9,10 +9,10 @@ CODEX_SID = "01a16727-88f9-7c72-85b6-30d19b5ef933"
 NOW = 1792750000.0
 
 
-def pane(pid, pane_id, session, window, shell, path, title, active="1"):
+def pane(pid, pane_id, session, window, shell, path, title, active="1", pane_index="0"):
     values = {"pid": pid, "pane_id": pane_id, "session_name": session, "window_index": window, "pane_pid": shell,
               "pane_active": active, "window_active": active, "session_attached": "1",
-              "pane_current_path": path, "window_name": "zsh", "pane_title": title}
+              "pane_current_path": path, "window_name": "zsh", "pane_index": pane_index, "pane_title": title}
     return remote.SEP.join(values[f] for f in remote.FIELDS)
 
 
@@ -308,3 +308,48 @@ def test_screen_state_since_kept(monkeypatch):
     h.scan(NOW + 20)
     h.scan(NOW + 25)
     assert h.rows["tmux-2538-5"]["since"] == NOW + 25
+
+
+def test_remote_bus_matching_and_grouping(tmp_path, monkeypatch):
+    m = remote.MARK
+    bus_nodes = [
+        {"name": "gpu-lead", "kind": "codex", "native_id": CODEX_SID, "role": "orchestrator", "lead": None, "tasks": 2},
+        {"name": "gpu-w1", "kind": "claude", "native_id": SID, "role": "worker", "lead": "gpu-lead", "tasks": 1},
+        {"name": "gpu-agy", "kind": "agy", "native_id": "conv-1", "role": "worker", "lead": "gpu-lead",
+         "term_slot": "tmux:b:1.0", "gone_at": None, "tasks": 0},
+    ]
+    out_text = "\n".join([
+        f"{m} host gpu-box.lan",
+        f"{m} panes",
+        pane("2538", "%4", "a", "3", "200", "/data/proj", "Fix the loader"),
+        pane("2538", "%5", "a", "4", "210", "/data/other", "gpu-box", active="0"),
+        pane("2538", "%6", "b", "1", "220", "/data/agy", "agi", active="0", pane_index="0"),
+        f"{m} ps",
+        "200 1 0.0 4000 zsh -zsh",
+        "300 200 12.5 300000 claude claude --resume",
+        "210 1 0.0 4000 zsh -zsh",
+        "400 210 1.0 90000 codex codex",
+        "220 1 0.0 4000 zsh -zsh",
+        "500 220 1.0 90000 agy agy",
+        f"{m} claude", json.dumps({"pid": 300, "sessionId": SID, "cwd": "/data/proj", "status": "busy",
+                                   "statusUpdatedAt": NOW * 1000 - 5000, "tmux": "a:@3.%4", "name": "proj-1"}),
+        f"{m} codex 400 {int(NOW) - 30} /home/me/.codex/sessions/2026/10/23/rollout-2026-10-23T13-06-46-{CODEX_SID}.jsonl",
+        codex_working_tail(),
+        f"{m} bus", json.dumps(bus_nodes),
+        f"{m} end", "",
+    ])
+    parsed = remote.parse_output(out_text)
+    rows = remote.build_rows(parsed, NOW)
+    assert rows["tmux-2538-5"]["bus"]["name"] == "gpu-lead"
+    assert rows["tmux-2538-4"]["bus"]["name"] == "gpu-w1"
+    assert rows["tmux-2538-6"]["bus"]["name"] == "gpu-agy"  # matched via tmux:b:1.0 slot!
+
+    # Remote panel rows carry bus info and group lead-first inside the host's section.
+    (h,) = remote.load_hosts({"remote": {"hosts": [{"name": "gpu", "connect": ["ssh", "gpu"]}]}})
+    h.rows, h.ts, h.online = rows, NOW, True
+    monkeypatch.setattr(daemon, "PANEL_FILE", tmp_path / "panel.json")
+    monkeypatch.setattr(daemon.states, "HOME", tmp_path)
+    far = daemon.remote_panel_rows([h], NOW, NOW - 100, "", {}, set(), {}, set(), False)
+    daemon.write_panel(far, apply=True)
+    panel_rows = json.loads((tmp_path / "panel.json").read_text())["rows"]
+    assert [r["bus"]["name"] for r in panel_rows] == ["gpu-lead", "gpu-w1", "gpu-agy"]

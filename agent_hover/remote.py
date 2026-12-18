@@ -39,7 +39,7 @@ import threading
 import time
 from pathlib import Path
 
-from agent_hover import agents, quota, states
+from agent_hover import agents, bus, quota, states
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 PANE_RE = re.compile(r"%\d+")
@@ -47,7 +47,7 @@ KEY_RE = re.compile(r"tmux-(\d+)-(\d+)")
 MARK = "@@section"
 # The pane title is last: it is split off last, so it can hold any text (also the separator).
 FIELDS = ["pid", "pane_id", "session_name", "window_index", "pane_pid", "pane_active", "window_active",
-          "session_attached", "pane_current_path", "window_name", "pane_title"]
+          "session_attached", "pane_current_path", "window_name", "pane_index", "pane_title"]
 SEP = "|~|"  # tmux prints control characters as \ooo, so not \x1f
 CODEX_TAIL = 65536  # bytes of each Codex session file per scan: the last turn record and limits
 MODEL_EVERY_S = 60.0
@@ -84,6 +84,47 @@ CODEX_PART = r"""for p in $(ps -A -o pid=,args= | awk '{a=$2; sub(".*/","",a); b
     tail -c TAIL "$f"; echo
   done
 done"""
+
+# Read-only snapshot of agent-bus nodes and open task counts on the remote host (no-op if bus.db is absent).
+BUS_PART = r"""db="${AGENT_BUS_DIR:-$HOME/.agent-bus}/bus.db"
+if [ -f "$db" ]; then
+  echo "$S bus"
+  python3 -c '
+import json, pathlib, sqlite3, sys
+p = pathlib.Path(sys.argv[1]).resolve()
+con = sqlite3.connect(f"{p.as_uri()}?mode=ro", uri=True, timeout=0.5)
+con.row_factory = sqlite3.Row
+cols = {r["name"] for r in con.execute("PRAGMA table_info(nodes)")}
+if {"name", "kind", "native_id", "role", "lead"} <= cols:
+    sel = ["name", "kind", "native_id", "role", "lead",
+           "label" if "label" in cols else "'\'''\'' AS label",
+           "term_slot" if "term_slot" in cols else "NULL AS term_slot",
+           "gone_at" if "gone_at" in cols else "NULL AS gone_at"]
+    nodes = [dict(r) for r in con.execute("SELECT " + ", ".join(sel) + " FROM nodes")]
+    total, worker, created = {}, {}, {}
+    try:
+        for r in con.execute("SELECT creator, assignee, owner FROM tasks WHERE state NOT IN ('\''done'\'','\''failed'\'','\''cancelled'\'','\''orphaned'\'')"):
+            cr = r["creator"]
+            ws = {a for a in (r["assignee"], r["owner"]) if a and a.startswith("@")}
+            alls = set(ws)
+            if cr and cr.startswith("@"):
+                created[cr] = created.get(cr, 0) + 1
+                alls.add(cr)
+            for a in ws:
+                worker[a] = worker.get(a, 0) + 1
+            for a in alls:
+                total[a] = total.get(a, 0) + 1
+    except sqlite3.Error:
+        pass
+    for n in nodes:
+        a = "@" + n["name"]
+        n["tasks"] = total.get(a, 0)
+        n["worker_tasks"] = worker.get(a, 0)
+        n["created_tasks"] = created.get(a, 0)
+    print(json.dumps(nodes))
+con.close()
+' "$db" 2>/dev/null
+fi"""
 
 # The tmux clients and the ssh connection each one came in on: its SSH_CONNECTION
 # ("client-ip client-port server-ip server-port", from /proc, so Linux only), and the age in
@@ -234,7 +275,8 @@ def collect_script(models=(), screens=()):
              # Agent detection needs only the first two words of each command line.
              'echo "$S ps"', "ps -A -o pid=,ppid=,pcpu=,rss=,comm=,args= 2>/dev/null | awk '{print $1,$2,$3,$4,$5,$6,$7}'",
              'for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && { echo "$S claude"; cat "$f"; echo; }; done',
-             CODEX_PART.replace("TAIL", str(CODEX_TAIL))]
+             CODEX_PART.replace("TAIL", str(CODEX_TAIL)),
+             BUS_PART]
     for agent, sid, path in models:
         if not states.UUID_RE.fullmatch(str(sid)):
             continue
@@ -252,9 +294,9 @@ def collect_script(models=(), screens=()):
 
 
 def parse_output(text):
-    """The script's output -> {"host", "panes", "ps", "claude", "codex", "models", "screens", "complete"}."""
+    """The script's output -> {"host", "panes", "ps", "claude", "codex", "models", "screens", "bus", "complete"}."""
     out = {"host": "", "panes": [], "ps": {}, "claude": [], "codex": [], "models": {}, "screens": {},
-           "complete": False}
+           "bus": [], "complete": False}
     section, body = None, []
 
     def close():
@@ -293,6 +335,13 @@ def parse_output(text):
         elif kind == "screen":
             if PANE_RE.fullmatch(args.strip()):
                 out["screens"][args.strip()] = body[-SCREEN_LINES:]
+        elif kind == "bus":
+            try:
+                data = json.loads("\n".join(body))
+            except ValueError:
+                return
+            if isinstance(data, list):
+                out["bus"] = [n for n in data if isinstance(n, dict)]
 
     for line in text.splitlines():
         if line.startswith(MARK + " "):
@@ -454,6 +503,7 @@ def build_rows(parsed, now):
         cpu, mem = agents.tree_usage(usage, f["pid"], children)
         waiting = f["state"] == states.WAITING
         rows[key] = {"key": key, "pane": pane, "tmux_session": p["session_name"], "window": p["window_index"],
+                     "pane_index": p["pane_index"],
                      "window_name": p["window_name"], "name": title or f.get("name") or Path(f["cwd"] or "?").name,
                      "agent": f["agent"], "state": f["state"], "detail": f.get("detail", ""), "cwd": f["cwd"],
                      "question": f.get("question") if waiting else None,
@@ -463,6 +513,12 @@ def build_rows(parsed, now):
                      "cpu": cpu, "mem_mb": mem,
                      "active": p["pane_active"] == "1" and p["window_active"] == "1"
                                and p["session_attached"] not in ("", "0")}
+    bus_info = bus.match_rows(
+        list(rows), rows, parsed.get("bus") or [],
+        slot_for=lambda k: f"tmux:{rows[k]['tmux_session']}:{rows[k]['window']}.{rows[k]['pane_index']}",
+    )
+    for k, info in bus_info.items():
+        rows[k]["bus"] = info
     return rows
 
 
