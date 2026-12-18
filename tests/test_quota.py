@@ -210,3 +210,20 @@ def test_daemon_rows_use_their_own_account(tmp_path, monkeypatch):
     q = daemon.row_quotas(list(recs), recs, statuses, {}, codex_q)
     week = lambda sid: [w["used"] for w in q[sid]["windows"] if w["label"] == "7d"]
     assert week("T1") == [80.0] and week("T2") == [10.0] and q["T3"] is codex_q
+
+
+def test_tee_saves_agy_tool_confirmation_pending(tmp_path, monkeypatch):
+    sid = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6"
+    base = {"session_id": sid, "conversation_id": sid, "model": {"id": "Gemini 4 Hydrogen (High)"}}
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+    assert run_tee(tmp_path, "agy", {**base, "tool_confirmation_pending": True}).returncode == 0
+    assert quota.session_status("agy", sid).get("tool_confirmation_pending") is True
+    # False, omitted, or non-bool values omit the key.
+    for extra in ({"tool_confirmation_pending": False}, {}, {"tool_confirmation_pending": "yes"}):
+        assert run_tee(tmp_path, "agy", {**base, **extra}).returncode == 0
+        assert "tool_confirmation_pending" not in quota.session_status("agy", sid)
+    # Claude payloads never write tool_confirmation_pending.
+    csid = "d80d1af4-96fd-42bc-9aca-bf1de4130e11"
+    assert run_tee(tmp_path, "claude", {"session_id": csid, "tool_confirmation_pending": True}).returncode == 0
+    assert "tool_confirmation_pending" not in quota.session_status("claude", csid)
+

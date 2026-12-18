@@ -139,6 +139,8 @@ def session_status(data, now, agent="", acct=None):
               "account": acct}
     if agent == "agy":
         status["subagents"] = agy_subagents(data)
+        if data.get("tool_confirmation_pending") is True:
+            status["tool_confirmation_pending"] = True
     return sid, status
 
 

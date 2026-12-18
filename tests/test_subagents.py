@@ -276,3 +276,24 @@ def test_agy_running_entry_needs_the_database_once_the_input_is_old(tmp_path, mo
     assert len(subagents.agy(AGY_ID, now, {})["running"]) == 1  # no database row: trust the input
     agy_status(tmp_path, monkeypatch, [agy_sub("x", "running")], now - 5)
     assert len(subagents.agy(AGY_ID, now, ended)["running"]) == 1  # just started: the database can lag
+
+
+def test_agy_waiting_subagent_is_active_and_flagged(tmp_path, monkeypatch):
+    subagents._agy_seen.clear()
+    now = time.time()
+    agy_status(tmp_path, monkeypatch, [
+        agy_sub("Code Reviewer", "waiting"),
+        agy_sub("Test Runner", "running"),
+        agy_sub("Old Worker", "completed"),
+    ], now)
+    info = subagents.agy(AGY_ID, now)
+    assert len(info["running"]) == 2 and info["done"] == 1
+    by_what = {r["what"]: r for r in info["running"]}
+    assert by_what["Code Reviewer"].get("waiting") is True
+    assert "waiting" not in by_what["Test Runner"]
+    assert "waiting" not in info["recent"][0]
+    # Once stale beyond STALE_S, a waiting entry becomes ended without the waiting flag.
+    agy_status(tmp_path, monkeypatch, [agy_sub("Code Reviewer", "waiting")], now - subagents.STALE_S - 1)
+    stale = subagents.agy(AGY_ID, now)
+    assert stale["running"] == [] and stale["done"] == 1 and "waiting" not in stale["recent"][0]
+

@@ -67,6 +67,58 @@ def notify(title, text):
         pass
 
 
+def agy_waiting_update(rec, step, asker, root, status, idle, now):
+    """Next state record for an agy tab's approval check, or None when unchanged.
+
+    Prefers SQLite `step` (exact tool + question). Falls back to agy 1.6.0's statusLine
+    `tool_confirmation_pending: true` (e.g. /swarm or run_workflow prompts, or SQLite lag),
+    upgrading to SQLite when `step` appears and clearing cleanly when resolved.
+    """
+    ev = rec.get("event")
+    by_sqlite = ev == "agy_waiting"
+    by_status = ev == "agy_waiting_status"
+    st = status if isinstance(status, dict) else {}
+    st_ts = st.get("ts") if isinstance(st.get("ts"), (int, float)) else None
+    pending = st.get("tool_confirmation_pending") is True and st_ts is not None
+    rec_ts = rec.get("ts", 0) if isinstance(rec.get("ts"), (int, float)) else 0
+    fresh_pending = pending and st_ts >= rec_ts and now - st_ts <= subagents.AGY_FRESH_S
+    still_pending = pending and (now - st_ts <= subagents.AGY_FRESH_S
+                                 or (now - st_ts <= subagents.STALE_S and not idle))
+
+    if step:
+        if not by_sqlite:
+            tool, call = step
+            return {**rec, "state": states.WAITING, "event": "agy_waiting", "ts": now,
+                    "detail": f"approve {tool}" + (" (sub-agent)" if asker != root else ""),
+                    "question": agents.agy_question(tool, call)[:1500]}
+        return None
+    if by_sqlite:
+        new = {**rec, "state": states.DONE if idle else states.WORKING, "detail": "",
+               "event": "agy_idle" if idle else "agy_resumed", "ts": now}
+        new.pop("question", None)
+        return new
+    if by_status:
+        if still_pending:
+            return None
+        new = {**rec, "state": states.DONE if idle else states.WORKING, "detail": "",
+               "event": "agy_idle" if idle else "agy_resumed", "ts": now}
+        new.pop("question", None)
+        return new
+    if fresh_pending:
+        waiting_subs = [s for s in (st.get("subagents") or [])
+                        if isinstance(s, dict) and str(s.get("status") or "").lower() == "waiting"]
+        if waiting_subs:
+            who = ", ".join((s.get("role") or s.get("name") or "sub-agent")[:60] for s in waiting_subs[:3])
+            detail = "approve tool (sub-agent)"
+            question = f"Subagent waiting for tool approval: {who}"
+        else:
+            detail = "approve tool"
+            question = "Waiting for tool approval."
+        return {**rec, "state": states.WAITING, "event": "agy_waiting_status", "ts": now,
+                "detail": detail, "question": question[:1500]}
+    return None
+
+
 def row_quotas(listed, recs, statuses, models, codex_q):
     """session -> usage limits for its row. Claude and agy rows use the account that their status
     file names (none: the default account); agy also the row's model. Codex rows share codex_q."""
@@ -1224,10 +1276,16 @@ async def run(conn, args):
                         rec = recs[sid] = {**rec, "agent_session": root}  # linked to a sub-agent before: fix
                         states.write_state(sid, rec)
                         log("agy_main", session=sid, agent_session=root)
-                    by_us = rec.get("event") == "agy_waiting"
-                    if not (rec.get("state") == states.WORKING or by_us):
+                    by_us = rec.get("event") in ("agy_waiting", "agy_waiting_status")
+                    st = quota.session_status("agy", root)
+                    st_ts = st.get("ts") if isinstance(st, dict) and isinstance(st.get("ts"), (int, float)) else None
+                    rec_ts = rec.get("ts", 0) if isinstance(rec.get("ts"), (int, float)) else 0
+                    fresh_pending = (isinstance(st, dict) and st.get("tool_confirmation_pending") is True
+                                     and st_ts is not None and st_ts >= rec_ts and now - st_ts <= subagents.AGY_FRESH_S)
+                    if not (rec.get("state") == states.WORKING or by_us or fresh_pending):
                         continue
-                    if (not by_us and now - rec.get("ts", now) > AGY_IDLE_S and agents.agy_idle(root, tree)
+                    idle = agents.agy_idle(root, tree)
+                    if (not by_us and not fresh_pending and now - rec.get("ts", now) > AGY_IDLE_S and idle
                             and (states.read_state(sid) or {}).get("ts") == rec.get("ts")):
                         # No Stop seen (or a late PostToolUse after it), and agy says the turn is over.
                         rec = recs[sid] = {**rec, "state": states.DONE, "detail": "", "event": "agy_idle", "ts": now}
@@ -1242,18 +1300,13 @@ async def run(conn, args):
                             break
                     if (states.read_state(sid) or {}).get("ts") != rec.get("ts"):
                         continue  # a hook wrote meanwhile
-                    if step and not by_us:
-                        tool, call = step
-                        new = {**rec, "state": states.WAITING, "event": "agy_waiting", "ts": now,
-                               "detail": f"approve {tool}" + (" (sub-agent)" if asker != root else ""),
-                               "question": agents.agy_question(tool, call)[:1500]}
-                    elif by_us and not step:  # answered, and no hook event yet
-                        new = {**rec, "state": states.WORKING, "detail": "", "event": "agy_resumed", "ts": now}
-                        new.pop("question", None)
-                    else:
+                    new = agy_waiting_update(rec, step, asker, root, st, idle, now)
+                    if not new:
                         continue
                     states.write_state(sid, new)
-                    recs[sid] = new
+                    real[sid] = new
+                    recs[sid] = subagents.overlay({sid: new}, subs)[sid]
+                    subs_ts = 0.0  # refresh subagent waiting badges on next tick
                     log("agy_prompt", session=sid, state=new["state"], detail=new["detail"])
             if now - claude_ts > CLAUDE_SCAN_S:
                 claude_ts = now

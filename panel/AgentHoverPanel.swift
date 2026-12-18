@@ -152,6 +152,7 @@ struct SubagentRun: Decodable {
     let model: String?
     let tool: String?      // its last tool call
     let message: String?   // its last message
+    let waiting: Bool?     // agy 1.6.0: paused waiting for tool approval
 }
 
 struct AgentStatus: Decodable {
@@ -658,21 +659,28 @@ func subagentTitle(_ r: SubagentRun) -> String {
 /// ones and the last that ended). Empty when there is nothing to show.
 func styledSubagents(_ sub: Subagents, _ pick: Int) -> NSAttributedString {
     let one = sub.running.indices.contains(pick)
-    let all = one ? [sub.running[pick]] : Array(sub.running.prefix(6))
+    let ordered = sub.running.filter { $0.waiting == true } + sub.running.filter { $0.waiting != true }
+    let all = one ? [sub.running[pick]] : Array(ordered.prefix(6))
     let more = sub.running.count - all.count
     let s = NSMutableAttributedString()
     func line(_ t: String, _ color: NSColor, bold: Bool = false) {
         s.append(NSAttributedString(string: t + "\n", attributes: [
             .font: NSFont.systemFont(ofSize: fs(12), weight: bold ? .semibold : .regular), .foregroundColor: color]))
     }
-    func block(_ r: SubagentRun, _ when: String) {
+    func block(_ r: SubagentRun, _ when: String, _ whenColor: NSColor = .secondaryLabelColor) {
         if s.length > 0 { line("", .labelColor) }
         line(subagentTitle(r), .labelColor, bold: true)
-        line(([when] + (r.model.map { [$0] } ?? [])).joined(separator: " · "), .secondaryLabelColor)
+        line(([when] + (r.model.map { [$0] } ?? [])).joined(separator: " · "), whenColor)
         if let t = r.tool, !t.isEmpty { line("Tool: " + t, .labelColor) }
         if let m = r.message, !m.isEmpty { line(m, .labelColor) }
     }
-    for r in all { block(r, "running \(shortAge(r.since))") }
+    for r in all {
+        if r.waiting == true {
+            block(r, "● waiting for approval · \(shortAge(r.since))", .systemOrange)
+        } else {
+            block(r, "running \(shortAge(r.since))")
+        }
+    }
     if !one && more > 0 && !s.string.isEmpty { line("and \(more) more running", .secondaryLabelColor) }
     if !one { for r in sub.recent ?? [] { block(r, "ended \(shortAge(r.ended ?? r.since)) ago") } }
     if s.length > 0 { s.deleteCharacters(in: NSRange(location: s.length - 1, length: 1)) }  // the last newline
@@ -699,16 +707,31 @@ func styledInfo(_ row: Row) -> NSAttributedString {
         s.append(pillLine(parts, w.label == "5h" ? pill5h : pill7d))
     }
     if let sub = row.subagents {
+        let waitCount = sub.running.filter { $0.waiting == true }.count
         var parts: [(String, NSColor)] = []
         if !sub.running.isEmpty { parts.append(("⑂ \(sub.running.count) running", inkText)) }
+        if waitCount > 0 { parts.append((" · \(waitCount) waiting", xterm(0xFFD75F))) }
         if sub.done > 0 { parts.append((parts.isEmpty ? "⑂ \(sub.done) done" : " · \(sub.done) done", inkDim)) }
         let head = NSMutableAttributedString(attributedString: pillLine(parts, pillSub))
         head.addAttribute(subTag, value: -1, range: NSRange(location: 0, length: head.length))
         s.append(head)
         let font = NSFont.systemFont(ofSize: fs(12))
-        for (i, r) in sub.running.prefix(3).enumerated() {
-            s.append(NSAttributedString(string: "▸ \(subagentTitle(r)) (\(shortAge(r.since)))\n", attributes: [
-                .font: font, .foregroundColor: NSColor.labelColor, subTag: i]))
+        let boldFont = NSFont.systemFont(ofSize: fs(12), weight: .semibold)
+        let shown = (sub.running.indices.filter { sub.running[$0].waiting == true }
+            + sub.running.indices.filter { sub.running[$0].waiting != true }).prefix(3)
+        for i in shown {
+            let r = sub.running[i]
+            if r.waiting == true {
+                s.append(NSAttributedString(string: "● ", attributes: [
+                    .font: boldFont, .foregroundColor: NSColor.systemOrange, subTag: i]))
+                s.append(NSAttributedString(string: subagentTitle(r), attributes: [
+                    .font: boldFont, .foregroundColor: NSColor.labelColor, subTag: i]))
+                s.append(NSAttributedString(string: " · waiting (\(shortAge(r.since)))\n", attributes: [
+                    .font: font, .foregroundColor: NSColor.systemOrange, subTag: i]))
+            } else {
+                s.append(NSAttributedString(string: "▸ \(subagentTitle(r)) (\(shortAge(r.since)))\n", attributes: [
+                    .font: font, .foregroundColor: NSColor.labelColor, subTag: i]))
+            }
         }
         if sub.running.count > 3 {
             s.append(NSAttributedString(string: "▸ and \(sub.running.count - 3) more\n", attributes: [

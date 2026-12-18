@@ -350,3 +350,55 @@ def test_agy_tab_routing_for_shared_server(tmp_path, monkeypatch):
     states.write_state(u2, {"iterm": u2, "agent": "agy", "state": "idle", "agent_session": c2, "cwd": str(proj)})
     assert states.agy_tab("cccccccc-cccc-cccc-cccc-cccccccccccc", str(proj)) is None
 
+
+def test_agy_waiting_update_status_fallback_upgrade_and_clear():
+    from agent_hover import daemon
+
+    root = CONV
+    sub_id = "99999999-9999-4999-8999-999999999999"
+    base = {"iterm": "S1", "agent": "agy", "state": states.WORKING, "event": "PreToolUse", "ts": 100.0,
+            "agent_session": root}
+
+    # 1. Fresh tool_confirmation_pending=True with no SQLite step -> fallback WAITING naming waiting subagent.
+    st_sub = {"ts": 102.0, "tool_confirmation_pending": True,
+              "subagents": [{"name": "self", "role": "Code Reviewer", "status": "waiting"}]}
+    w1 = daemon.agy_waiting_update(base, None, root, root, st_sub, idle=False, now=103.0)
+    assert w1 is not None and w1["state"] == states.WAITING and w1["event"] == "agy_waiting_status"
+    assert w1["detail"] == "approve tool (sub-agent)" and "Code Reviewer" in w1["question"]
+
+    # 2. Staying WAITING while still pending (even past AGY_FRESH_S while session is not idle).
+    assert daemon.agy_waiting_update(w1, None, root, root, st_sub, idle=False, now=160.0) is None
+
+    # 3. SQLite step arrives -> upgrades fallback to rich SQLite prompt.
+    step = ("run_command", {"CommandLine": "rm -rf /tmp/x"})
+    w2 = daemon.agy_waiting_update(w1, step, sub_id, root, st_sub, idle=False, now=105.0)
+    assert w2 is not None and w2["event"] == "agy_waiting"
+    assert w2["detail"] == "approve run_command (sub-agent)" and "rm -rf /tmp/x" in w2["question"]
+
+    # 4. Rich SQLite prompt stays unchanged when step still present.
+    assert daemon.agy_waiting_update(w2, step, sub_id, root, st_sub, idle=False, now=107.0) is None
+
+    # 5. SQLite clears -> returns to WORKING even if statusLine still lags with old pending=True.
+    resumed = daemon.agy_waiting_update(w2, None, root, root, st_sub, idle=False, now=108.0)
+    assert resumed is not None and resumed["state"] == states.WORKING and resumed["event"] == "agy_resumed"
+    assert "question" not in resumed
+
+    # 6. Pre-hook stale pending timestamp (st_ts < rec["ts"]) must NOT re-enter WAITING.
+    assert daemon.agy_waiting_update(resumed, None, root, root, st_sub, idle=False, now=109.0) is None
+
+    # 7. Fallback clears cleanly when tool_confirmation_pending becomes false/absent.
+    cleared = daemon.agy_waiting_update(w1, None, root, root, {"ts": 110.0}, idle=False, now=111.0)
+    assert cleared is not None and cleared["state"] == states.WORKING and cleared["event"] == "agy_resumed"
+
+    # 8. Idle main session + /swarm pending stays WAITING while fresh, then clears to DONE when resolved or stale.
+    idle_rec = {**base, "state": states.DONE, "event": "Stop", "ts": 200.0}
+    st_swarm = {"ts": 202.0, "tool_confirmation_pending": True}
+    w_swarm = daemon.agy_waiting_update(idle_rec, None, root, root, st_swarm, idle=True, now=203.0)
+    assert w_swarm is not None and w_swarm["state"] == states.WAITING and w_swarm["detail"] == "approve tool"
+    assert daemon.agy_waiting_update(w_swarm, None, root, root, st_swarm, idle=True, now=210.0) is None
+    done_again = daemon.agy_waiting_update(w_swarm, None, root, root, {"ts": 212.0}, idle=True, now=213.0)
+    assert done_again is not None and done_again["state"] == states.DONE and done_again["event"] == "agy_idle"
+    stale_clear = daemon.agy_waiting_update(w_swarm, None, root, root, st_swarm, idle=True, now=230.0)
+    assert stale_clear is not None and stale_clear["state"] == states.DONE
+
+

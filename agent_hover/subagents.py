@@ -234,7 +234,8 @@ def agy(conversation, now, tree=None):
         if not isinstance(s, dict):
             continue
         seen = _agy_seen.setdefault((conversation, i, s.get("name")), [now, None])
-        over = str(s.get("status") or "").lower() in AGY_ENDED or not trusted
+        raw_status = str(s.get("status") or "").lower()
+        over = raw_status in AGY_ENDED or not trusted
         if not over:
             seen[1] = None
         elif seen[1] is None:
@@ -242,6 +243,8 @@ def agy(conversation, now, tree=None):
         entry = {"kind": _short(s.get("name") or "agent", 40), "what": _short(s.get("role"), MAX_TEXT),
                  "since": seen[0], "ended": seen[1] or ts, "model": s.get("model") or None,
                  "tool": None, "message": None}
+        if not over and raw_status == "waiting":
+            entry["waiting"] = True
         (ended if over else running).append(entry)
     if not running and not ended:
         return None
