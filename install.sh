@@ -4,6 +4,9 @@
 #   ./install.sh --apply    back up both files, then add the hooks
 set -euo pipefail
 cd "$(dirname "$0")"
+if [[ -n "${AGY_PROFILE_REAL_HOME:-}" && -d "$AGY_PROFILE_REAL_HOME" ]]; then
+  export HOME="$AGY_PROFILE_REAL_HOME"
+fi
 uv sync -q
 uv run --no-sync python -m agent_hover.config_edit install "$@"
 if [[ "${1:-}" == "--apply" ]]; then

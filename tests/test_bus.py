@@ -548,6 +548,20 @@ def test_older_bus_db_without_remote_sessions_or_config(tmp_path):
     assert bus.load_remote_sessions(db, now=200.0) == []
 
 
+def test_bus_db_path_uses_agy_profile_real_home(tmp_path, monkeypatch):
+    real_home = tmp_path / "real"
+    prof_home = tmp_path / "profile"
+    real_home.mkdir()
+    prof_home.mkdir()
+    monkeypatch.delenv("AGENT_BUS_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(prof_home))
+    monkeypatch.setenv("AGY_PROFILE_REAL_HOME", str(real_home))
+    assert bus.bus_db_path() == real_home / ".agent-bus" / "bus.db"
+
+    monkeypatch.setenv("AGENT_BUS_DIR", str(tmp_path / "override"))
+    assert bus.bus_db_path() == tmp_path / "override" / "bus.db"
+
+
 
 
 

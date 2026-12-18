@@ -35,13 +35,41 @@ CLAUDE_OWN_DIALOGS = {"dialog open"}
 CLAUDE_LIMIT_DETAILS = {"usage limit", "sign-in or account"}
 
 
+AGY_NON_SESSION_SUBCMDS = {"server", "agentview", "agentapi", "changelog", "help", "version",
+                           "login", "logout", "auth", "mcp", "doctor", "update"}
+AGY_NON_SESSION_FLAGS = {"-p", "--print", "--prompt", "--hub", "--help", "-h", "--version", "-v"}
+
+
+def _is_agy_non_session(command_line):
+    """True when an `agy ...` command line is a daemon, dashboard, web hub, or print-mode run
+    rather than an interactive chat tab (agy 1.6.0+: server, agentview, --hub, -p, stream-json)."""
+    tokens = (command_line or "").split()
+    idx = next((i for i, w in enumerate(tokens[:2]) if w.rsplit("/", 1)[-1] == "agy"), None)
+    if idx is None:
+        return False
+    rest = tokens[idx + 1:]
+    for i, tok in enumerate(rest):
+        if tok == "--":
+            break
+        if tok in AGY_NON_SESSION_FLAGS or tok.startswith("--prompt=") or tok.startswith("--print="):
+            return True
+        if tok == "--input-format=stream-json" or (tok == "--input-format" and i + 1 < len(rest)
+                                                   and rest[i + 1] == "stream-json"):
+            return True
+    first_pos = next((t for t in rest if not t.startswith("-")), None)
+    return first_pos in AGY_NON_SESSION_SUBCMDS
+
+
 def detect_agent(process_title, command_line):
     """'claude' or 'codex' if the tab's foreground job is that agent, else None.
 
     iTerm2's jobName is Claude's version (for example 2.1.305), so use processTitle and the
     first two words of commandLine (the second covers 'node .../codex')."""
     names = [process_title or ""] + [w.rsplit("/", 1)[-1] for w in (command_line or "").split()[:2]]
-    return next((a for a in AGENTS if a in names), None)
+    agent = next((a for a in AGENTS if a in names), None)
+    if agent == "agy" and _is_agy_non_session(command_line):
+        return None
+    return agent
 
 
 def title_state(auto_name):
@@ -268,11 +296,14 @@ def agy_process_info(pid):
         return cached if isinstance(cached, tuple) else (cached, None)
     found = None
     try:
+        matches = {}
         for path in open_files(pid):
             m = AGY_LOCK_RE.search(path)
             if m:
-                found = (m.group(2), Path(m.group(1)))
-                break
+                matches[m.group(2)] = Path(m.group(1))
+        if len(matches) == 1:  # multiple locks (e.g. shared `agy server`): ambiguous, skip
+            cid, root = next(iter(matches.items()))
+            found = (cid, root)
     except (TypeError, ValueError):
         found = None
     if found:

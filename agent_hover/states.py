@@ -9,7 +9,13 @@ import re
 import time
 from pathlib import Path
 
-HOME = Path(os.environ.get("AGENT_HOVER_HOME", Path.home() / ".agent-hover"))
+def _default_home():
+    real = os.environ.get("AGY_PROFILE_REAL_HOME")
+    base = Path(real) if real and Path(real).is_dir() else Path.home()
+    return base / ".agent-hover"
+
+
+HOME = Path(os.environ.get("AGENT_HOVER_HOME") or _default_home())
 STATE_DIR = HOME / "state"
 LOG_DIR = HOME / "log"
 BACKUP_DIR = HOME / "backup"
@@ -318,7 +324,14 @@ def agy_print_mode(pid=None):
         ppid, _, args = out.partition(" ")
         words = args.split()
         if words and words[0].rsplit("/", 1)[-1] == "agy":
-            return any(w in AGY_PRINT_FLAGS or w.startswith(("--print=", "--prompt=")) for w in words[1:])
+            rest = words[1:]
+            for i, w in enumerate(rest):
+                if w in AGY_PRINT_FLAGS or w.startswith(("--print=", "--prompt=")):
+                    return True
+                if w == "--input-format=stream-json" or (w == "--input-format" and i + 1 < len(rest)
+                                                         and rest[i + 1] == "stream-json"):
+                    return True
+            return False
         try:
             pid = int(ppid)
         except ValueError:
@@ -404,13 +417,24 @@ def codex_tab(session_id, cwd, max_age_s=120):
     """The open Codex tab (a row of panel.json) of a Codex session, or None: the tab that names
     the session, else the one in this folder (a tab with no session yet first; two such tabs:
     None, no guess). For hooks that run without the tab's environment."""
+    return _panel_tab("codex", session_id, cwd, max_age_s=max_age_s)
+
+
+def agy_tab(session_id, cwd, max_age_s=120):
+    """The open agy tab (a row of panel.json) of an agy conversation when hooks run under a shared
+    `agy server` daemon (whose environment is not the attached tab's). Returns None for detached
+    or IDE conversations that have no matching open iTerm2 agy tab."""
+    return _panel_tab("agy", session_id, cwd, max_age_s=max_age_s)
+
+
+def _panel_tab(agent, session_id, cwd, max_age_s=120):
     try:
         panel = json.loads((HOME / "panel.json").read_text())
     except (OSError, ValueError):
         return None
     if not isinstance(panel, dict) or time.time() - panel.get("ts", 0) > max_age_s:
         return None
-    tabs = [r for r in panel.get("rows", []) if isinstance(r, dict) and r.get("agent") == "codex"
+    tabs = [r for r in panel.get("rows", []) if isinstance(r, dict) and r.get("agent") == agent
             and not r.get("host") and UUID_RE.fullmatch(str(r.get("session")))]
     known = {r["session"]: (read_state(r["session"]) or {}).get("agent_session") for r in tabs}
     named = [t for t, sid in known.items() if session_id and sid == session_id]
@@ -423,7 +447,7 @@ def codex_tab(session_id, cwd, max_age_s=120):
     new = [t for t in here if not known[t]]
     if len(new) == 1:
         return new[0]
-    return here[0] if len(here) == 1 else None
+    return here[0] if len(here) == 1 and agent == "codex" else None
 
 
 def state_path(uuid):

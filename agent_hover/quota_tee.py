@@ -22,7 +22,13 @@ import sys
 import time
 from pathlib import Path
 
-HOME = Path(os.environ.get("AGENT_HOVER_HOME", Path.home() / ".agent-hover"))
+def _default_home():
+    real = os.environ.get("AGY_PROFILE_REAL_HOME")
+    base = Path(real) if real and Path(real).is_dir() else Path.home()
+    return base / ".agent-hover"
+
+
+HOME = Path(os.environ.get("AGENT_HOVER_HOME") or _default_home())
 QUOTA_DIR = HOME / "quota"
 STATUS_DIR = HOME / "status"
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,63}")

@@ -85,6 +85,17 @@ def from_app_server():
     return False
 
 
+def from_agy_server():
+    """True when this hook runs under a shared `agy server` daemon (agy 1.6.0+), whose
+    environment belongs to the server rather than the attached iTerm2 tab."""
+    from agent_hover import commands
+    for pid in commands.parent_pids(os.getppid(), depth=4):
+        argv = commands.process_argv(pid) or []
+        if argv and Path(argv[0]).name == "agy" and "server" in argv[1:3]:
+            return True
+    return False
+
+
 def main():
     agent = sys.argv[1] if len(sys.argv) > 1 else "unknown"
     try:
@@ -122,10 +133,18 @@ def main():
             except Exception:  # noqa: BLE001 - never break the agent
                 pass
     app_server = agent == "codex" and from_app_server()
+    agy_server = agent == "agy" and from_agy_server()
     if app_server:
         # Codex can run its hooks in its app-server daemon: its environment is the one of the tab
         # that started the daemon, so find the tab through the session ID or the folder instead.
         uuid = states.codex_tab(payload.get("session_id"), session_cwd(agent, payload))
+    elif agy_server:
+        # Shared `agy server` (1.6.0+): do not trust the server's ITERM_SESSION_ID; route by
+        # conversation ID (or root conversation for sub-agents) to the matching open agy tab.
+        from agent_hover import agents
+        tree = agents.agy_tree([payload.get("transcript_path")])
+        conv = agents.agy_root(payload.get("session_id"), tree)[0] if payload.get("session_id") else None
+        uuid = states.agy_tab(conv, session_cwd(agent, payload))
     else:
         # A background job has no tab environment: find its tab through the session ID.
         uuid = states.iterm_session_uuid() or (None if agent == "agy" else states.tab_for_session(
@@ -171,7 +190,7 @@ def main():
     if agent == "agy" and payload.get("session_id"):
         # A sub-agent has its own conversation and fires the same hooks: report the main one.
         from agent_hover import agents
-        tree = agents.agy_tree()
+        tree = agents.agy_tree([payload.get("transcript_path")])
         root, sub = agents.agy_root(payload["session_id"], tree)
         if sub and payload.get("hook_event_name") in ("Stop", "SessionStart"):
             return  # a sub-agent started or ended: the main turn goes on

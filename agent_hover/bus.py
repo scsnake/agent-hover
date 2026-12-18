@@ -24,8 +24,13 @@ MAX_TEAM_NAME_CHARS = 64
 ACTION_TIMEOUT_S = 15.0
 
 
+def _real_home() -> Path:
+    real = os.environ.get("AGY_PROFILE_REAL_HOME")
+    return Path(real) if real and Path(real).is_dir() else Path.home()
+
+
 def bus_db_path() -> Path:
-    return Path(os.environ.get("AGENT_BUS_DIR") or Path.home() / ".agent-bus") / "bus.db"
+    return Path(os.environ.get("AGENT_BUS_DIR") or _real_home() / ".agent-bus") / "bus.db"
 
 
 def bus_cli() -> str | None:
@@ -33,7 +38,7 @@ def bus_cli() -> str | None:
     found = shutil.which("bus")
     if found:
         return found
-    for candidate in (Path.home() / ".local/bin/bus", Path("/opt/homebrew/bin/bus"), Path("/usr/local/bin/bus")):
+    for candidate in (_real_home() / ".local/bin/bus", Path("/opt/homebrew/bin/bus"), Path("/usr/local/bin/bus")):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None

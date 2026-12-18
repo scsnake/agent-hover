@@ -7,6 +7,9 @@
 #   ./uninstall.sh --restore-backup --apply [--force]
 set -euo pipefail
 cd "$(dirname "$0")"
+if [[ -n "${AGY_PROFILE_REAL_HOME:-}" && -d "$AGY_PROFILE_REAL_HOME" ]]; then
+  export HOME="$AGY_PROFILE_REAL_HOME"
+fi
 uv sync -q
 APPLY=""; MODE="uninstall"; EXTRA=()
 for a in "$@"; do

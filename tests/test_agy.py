@@ -253,3 +253,100 @@ def test_agy_alternate_home_from_transcript_and_lock(tmp_path, monkeypatch):
     default_seeded = agents.with_agy_session({"detail": "seen by daemon", "state": "idle"},
                                              CONV, native / ".gemini" / "antigravity-cli")
     assert default_seeded == {"detail": "", "state": "idle", "agent_session": CONV}
+
+
+def test_detect_agent_excludes_agy_1_6_non_session_modes():
+    # Interactive sessions (including shared-server client `agy --server` and `-i` resume).
+    assert agents.detect_agent("agy", "agy") == "agy"
+    assert agents.detect_agent("agy", "/opt/homebrew/bin/agy --server") == "agy"
+    assert agents.detect_agent("agy", "agy --resume abc -i 'hi'") == "agy"
+    assert agents.detect_agent("node", "node /opt/bin/agy") == "agy"
+    # Non-session daemons, dashboards, web hub, and headless modes must NOT be treated as tabs.
+    for cmd in (
+        "agy server",
+        "/opt/homebrew/bin/agy server --port 4401",
+        "agy agentview",
+        "agy --hub",
+        "agy --hub --hub-port 4400",
+        "agy -p 'summarize'",
+        "agy --prompt=hello",
+        "agy --input-format stream-json",
+        "agy --input-format=stream-json",
+        "agy agentapi send-message",
+        "agy changelog",
+    ):
+        assert agents.detect_agent("agy", cmd) is None, cmd
+
+
+def test_agy_process_info_rejects_ambiguous_multi_lock_server(monkeypatch):
+    monkeypatch.setattr(agents, "AGY_PIDS", {})
+    c2 = "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setattr(agents, "open_files", lambda pid: [
+        f"/Users/u/.gemini/antigravity-cli/presence/{CONV}.lock",
+        f"/Users/u/.gemini/antigravity-cli/presence/{c2}.lock",
+    ])
+    assert agents.agy_process_info(88888) == (None, None)
+
+
+def test_config_edit_write_preserves_symlinks(tmp_path):
+    target = tmp_path / "real_settings.json"
+    target.write_text('{"old": true}\n')
+    link = tmp_path / "settings.json"
+    link.symlink_to(target)
+    ce.write(link, b'{"new": true}\n', expect=b'{"old": true}\n')
+    assert link.is_symlink()
+    assert link.resolve() == target.resolve()
+    assert target.read_text() == '{"new": true}\n'
+
+
+def test_quota_tee_preserves_vim_mode_and_uses_agy_profile_real_home(tmp_path):
+    real_home = tmp_path / "real"
+    prof_home = tmp_path / "profile"
+    real_home.mkdir()
+    prof_home.mkdir()
+    payload = {
+        "conversation_id": CONV,
+        "model": {"display_name": "Gemini 4 Neon (High)", "effort": "high"},
+        "context_window": {"used_percentage": 42.5, "remaining_percentage": 57.5,
+                           "total_input_tokens": 12000, "total_output_tokens": 3000},
+        "vim": {"mode": "NORMAL"},
+    }
+    env = {"PATH": os.environ["PATH"], "HOME": str(prof_home), "AGY_PROFILE_REAL_HOME": str(real_home)}
+    # Forward raw stdin through a tiny python command that echoes vim.mode back out.
+    cmd = [sys.executable, "-I", str(PROJ / "agent_hover" / "quota_tee.py"), "agy", "--",
+           sys.executable, "-c", "import json, sys; print(json.load(sys.stdin)['vim']['mode'])"]
+    r = subprocess.run(cmd, input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=20)
+    assert r.returncode == 0 and r.stdout.strip() == "NORMAL"
+    saved = json.loads((real_home / ".agent-hover" / "status" / f"agy-{CONV}.json").read_text())
+    assert saved["ctx"] == 42.5 and saved["effort"] == "high"
+    assert not (prof_home / ".agent-hover").exists()
+
+
+def test_agy_tab_routing_for_shared_server(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setattr(states, "HOME", tmp_path)
+    monkeypatch.setattr(states, "STATE_DIR", tmp_path / "state")
+    (tmp_path / "state").mkdir()
+    u1 = "11111111-1111-1111-1111-111111111111"
+    u2 = "22222222-2222-2222-2222-222222222222"
+    c1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    c2 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    states.write_state(u1, {"iterm": u1, "agent": "agy", "state": "idle", "agent_session": c1, "cwd": str(proj)})
+    states.write_state(u2, {"iterm": u2, "agent": "agy", "state": "idle", "agent_session": None, "cwd": str(proj)})
+    (tmp_path / "panel.json").write_text(json.dumps({
+        "ts": time.time(),
+        "rows": [
+            {"session": u1, "agent": "agy", "cwd": str(proj)},
+            {"session": u2, "agent": "agy", "cwd": str(proj)},
+        ],
+    }))
+    # Known conversation routes to its exact tab.
+    assert states.agy_tab(c1, str(proj)) == u1
+    # Unknown conversation routes to the single unlinked agy tab in the same folder.
+    assert states.agy_tab(c2, str(proj)) == u2
+    # Once u2 is linked to c2, a detached third conversation in the same folder does NOT clobber u1 or u2.
+    states.write_state(u2, {"iterm": u2, "agent": "agy", "state": "idle", "agent_session": c2, "cwd": str(proj)})
+    assert states.agy_tab("cccccccc-cccc-cccc-cccc-cccccccccccc", str(proj)) is None
+

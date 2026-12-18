@@ -214,18 +214,20 @@ def plan(mode):
 def write(path, data, expect=None, mode=None):
     """Replace path atomically and keep its permission bits (or use mode).
 
+    Follows symlinks (like agy 1.5.32+) so symlinked settings.json / hooks.json stay symlinks.
     expect: the bytes the plan was made from. If the file changed since then (Claude Code,
     Codex or iTerm2 wrote it), refuse, so their new content is not lost."""
     if expect is not None and (path.read_bytes() if path.exists() else b"") != expect:
         sys.exit(f"Refused: {path} changed while this ran. Nothing more written. Run the command again.")
+    target = path.resolve() if path.is_symlink() else path
     if mode is None:
-        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
-    tmp = path.with_suffix(path.suffix + ".agent-hover-tmp")
+        mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o600
+    tmp = target.with_suffix(target.suffix + ".agent-hover-tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(data)
     os.chmod(tmp, mode)
-    tmp.replace(path)
+    tmp.replace(target)
 
 
 def cmd_install(apply):
