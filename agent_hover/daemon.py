@@ -1438,7 +1438,7 @@ async def run(conn, args):
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),
                         reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep,
-                        bus_leads=bus.live_leads(bus_nodes),
+                        bus_leads=bus.live_leads(bus_nodes, bus_remote_raw),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
                         bus_remote=bus_remote,

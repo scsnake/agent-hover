@@ -17,6 +17,7 @@ from pathlib import Path
 
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
 NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+REMOTE_LEAD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}/@[a-z0-9][a-z0-9_-]{0,31}$")
 BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm", "bus_team")
 BUS_REGISTER_ACTIONS = ("bus_lead", "bus_join")
 BUS_AGENTS = ("claude", "codex", "agy")
@@ -129,6 +130,7 @@ def _load_remote_table(con, local_device: str) -> list[dict]:
         sel = [
             "device", "address", "kind",
             "role" if "role" in cols else "'' AS role",
+            "lead" if "lead" in cols else "NULL AS lead",
             "cwd" if "cwd" in cols else "NULL AS cwd",
             "state" if "state" in cols else "NULL AS state",
             "updated_at" if "updated_at" in cols else "0.0 AS updated_at",
@@ -240,6 +242,7 @@ def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()
             "address": s["address"],
             "kind": s["kind"],
             "role": s.get("role") or "",
+            "lead": s.get("lead") or None,
             "cwd": s.get("cwd") or "",
             "state": s.get("state") or "?",
             "updated_at": float(s.get("updated_at") or 0.0),
@@ -278,10 +281,25 @@ def _open_task_counts(con, device_id: str = "local") -> tuple[dict[str, int], di
     return total, worker, created
 
 
-def live_leads(nodes: list[dict]) -> list[str]:
-    """Sorted bus names of live orchestrator nodes (for the panel's Move / Convert / Join submenus)."""
-    return sorted({n["name"] for n in nodes if n.get("role") == "orchestrator"
-                   and n.get("gone_at") is None and isinstance(n.get("name"), str) and n["name"]})
+def live_remote_leads(remote_sessions: list[dict]) -> list[str]:
+    """Sorted cross-device orchestrator addresses (`<device>/@<name>`) from live remote_sessions."""
+    found = set()
+    for r in remote_sessions or ():
+        if r.get("role") != "orchestrator":
+            continue
+        dev, addr = r.get("device"), r.get("address")
+        if isinstance(dev, str) and isinstance(addr, str):
+            cand = f"{dev}/{addr}"
+            if REMOTE_LEAD_RE.fullmatch(cand):
+                found.add(cand)
+    return sorted(found)
+
+
+def live_leads(nodes: list[dict], remote_sessions: list[dict] = ()) -> list[str]:
+    """Sorted live orchestrator leads: local bare names first, followed by remote `<device>/@<name>`."""
+    local = sorted({n["name"] for n in nodes if n.get("role") == "orchestrator"
+                    and n.get("gone_at") is None and isinstance(n.get("name"), str) and n["name"]})
+    return local + live_remote_leads(remote_sessions)
 
 
 def live_team_names(nodes: list[dict]) -> dict[str, str]:
@@ -433,6 +451,16 @@ def _clean_name(value) -> str | None:
     return s if NODE_RE.fullmatch(s) else None
 
 
+def _clean_lead(value) -> str | None:
+    """Validate a lead target: bare local name (`@lead` -> `lead`) or remote `<device>/@<name>`."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if "/" in s:
+        return s if REMOTE_LEAD_RE.fullmatch(s) else None
+    return _clean_name(s)
+
+
 def build_command(req: dict, cli: str | None = None) -> tuple[list[str] | None, str | None]:
     """Validate a panel bus_* request and build its `bus --as user:hover ...` argv.
 
@@ -455,7 +483,7 @@ def build_command(req: dict, cli: str | None = None) -> tuple[list[str] | None, 
         return base + ["rename", node, new_name], None
     if action == "bus_move":
         raw_lead = req.get("lead")
-        lead = "none" if raw_lead in (None, "", "none") else _clean_name(raw_lead)
+        lead = "none" if raw_lead in (None, "", "none") else _clean_lead(raw_lead)
         if not lead:
             return None, "invalid lead name"
         return base + ["move", node, lead], None
@@ -466,7 +494,7 @@ def build_command(req: dict, cli: str | None = None) -> tuple[list[str] | None, 
         cmd = base + ["role", node, role]
         if role == "worker":
             raw_lead = req.get("lead")
-            lead = "none" if raw_lead in (None, "", "none") else _clean_name(raw_lead)
+            lead = "none" if raw_lead in (None, "", "none") else _clean_lead(raw_lead)
             if not lead:
                 return None, "invalid lead name"
             cmd += ["--lead", lead]
@@ -607,7 +635,7 @@ def validate_register(req: dict, rec: dict | None) -> tuple[dict | None, str | N
     lead = None
     if action == "bus_join":
         raw_lead = req.get("lead")
-        lead = "none" if raw_lead in (None, "", "none") else _clean_name(raw_lead)
+        lead = "none" if raw_lead in (None, "", "none") else _clean_lead(raw_lead)
         if not lead:
             return None, "invalid lead name"
     sid = req.get("session") or ""

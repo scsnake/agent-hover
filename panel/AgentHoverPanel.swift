@@ -192,9 +192,15 @@ struct BusRemoteSession: Decodable {
     let address: String
     let kind: String
     let role: String
+    let lead: String?
     let cwd: String?
     let state: String?
     let updated_at: Double?
+}
+
+/// Format an agent-bus lead address: bare local `lead` -> `@lead`, remote `dev/@lead` -> `dev/@lead`.
+func formatLead(_ lead: String) -> String {
+    lead.contains("/") ? lead : "@\(lead)"
 }
 
 struct BusNotice: Decodable {
@@ -591,7 +597,11 @@ final class RemoteBusRowView: NSView {
         let s = NSMutableAttributedString(string: "\(item.device)/\(item.address)", attributes: [
             .font: NSFont.systemFont(ofSize: fs(12)), .foregroundColor: dimColor, .paragraphStyle: style,
         ])
-        let roleWord = item.role == "orchestrator" ? "lead" : item.role
+        let roleWord: String = {
+            if item.role == "orchestrator" { return "lead" }
+            if item.role == "worker", let l = item.lead, !l.isEmpty { return "worker of \(formatLead(l))" }
+            return item.role
+        }()
         let meta = [roleWord, item.state ?? "?"].filter { !$0.isEmpty }.joined(separator: " · ")
         if !meta.isEmpty {
             s.append(NSAttributedString(string: "  \(meta)", attributes: [
@@ -780,7 +790,7 @@ func styledInfo(_ row: Row) -> NSAttributedString {
         } else {
             parts.append(("◈ @\(b.name)", inkText))
         }
-        let roleText = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of @\($0)" } ?? "unassigned")
+        let roleText = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of \(formatLead($0))" } ?? "unassigned")
         parts.append((" · \(roleText)", busDim))
         if let lbl = b.label, !lbl.isEmpty { parts.append((" [\(lbl)]", busDim)) }
         if let n = b.tasks, n > 0 { parts.append((" · \(n) open", inkText)) }
@@ -907,8 +917,36 @@ final class RowView: NSView {
     }
 
     private func leadLabel(_ lead: String) -> String {
-        if let tn = busTeamNames[lead], !tn.isEmpty { return "@\(lead) — \(tn)" }
-        return "@\(lead)"
+        let addr = formatLead(lead)
+        if !lead.contains("/"), let tn = busTeamNames[lead], !tn.isEmpty { return "\(addr) — \(tn)" }
+        return addr
+    }
+
+    private func appendLeadItems(to sub: NSMenu, prefix: String, action: Selector,
+                                 currentLead: String? = nil, excludeLocal: String? = nil) {
+        let localLeads = busLeads.filter { !$0.contains("/") && $0 != excludeLocal }
+        let remoteLeads = busLeads.filter { $0.contains("/") }
+        for lead in localLeads {
+            let li = NSMenuItem(title: "\(prefix)\(leadLabel(lead))", action: action, keyEquivalent: "")
+            li.target = self
+            li.representedObject = lead
+            if currentLead == lead { li.state = .on; li.isEnabled = false }
+            sub.addItem(li)
+        }
+        if !remoteLeads.isEmpty {
+            if !localLeads.isEmpty { sub.addItem(.separator()) }
+            let rh = NSMenuItem(title: "Remote leads", action: nil, keyEquivalent: "")
+            rh.isEnabled = false
+            sub.addItem(rh)
+            for lead in remoteLeads {
+                let li = NSMenuItem(title: "\(prefix)\(leadLabel(lead))", action: action, keyEquivalent: "")
+                li.target = self
+                li.representedObject = lead
+                if currentLead == lead { li.state = .on; li.isEnabled = false }
+                sub.addItem(li)
+            }
+        }
+        if !localLeads.isEmpty || !remoteLeads.isEmpty { sub.addItem(.separator()) }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {  // right-click or control-click
@@ -929,7 +967,7 @@ final class RowView: NSView {
         }
         if row.host == nil, let b = row.bus {
             m.addItem(.separator())
-            let roleTag = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of @\($0)" } ?? "unassigned")
+            let roleTag = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of \(formatLead($0))" } ?? "unassigned")
             let header = NSMenuItem(title: "agent-bus: @\(b.name) (\(roleTag))", action: nil, keyEquivalent: "")
             header.isEnabled = false
             m.addItem(header)
@@ -939,7 +977,7 @@ final class RowView: NSView {
             rename.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
             m.addItem(rename)
 
-            if b.team != nil {
+            if let team = b.team, !team.isEmpty, !team.contains("/") {
                 let nameTeam = NSMenuItem(title: "Name team…", action: #selector(busNameTeam), keyEquivalent: "")
                 nameTeam.target = self
                 nameTeam.image = NSImage(systemSymbolName: "tag", accessibilityDescription: nil)
@@ -950,14 +988,7 @@ final class RowView: NSView {
                 let moveRoot = NSMenuItem(title: "Move to lead", action: nil, keyEquivalent: "")
                 moveRoot.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: nil)
                 let sub = NSMenu()
-                for lead in busLeads {
-                    let li = NSMenuItem(title: leadLabel(lead), action: #selector(busMoveTo(_:)), keyEquivalent: "")
-                    li.target = self
-                    li.representedObject = lead
-                    if b.lead == lead { li.state = .on; li.isEnabled = false }
-                    sub.addItem(li)
-                }
-                if !busLeads.isEmpty { sub.addItem(.separator()) }
+                appendLeadItems(to: sub, prefix: "", action: #selector(busMoveTo(_:)), currentLead: b.lead)
                 let unassign = NSMenuItem(title: "Unassigned (no lead)", action: #selector(busMoveTo(_:)), keyEquivalent: "")
                 unassign.target = self
                 unassign.representedObject = "none"
@@ -979,14 +1010,7 @@ final class RowView: NSView {
                 let demoteRoot = NSMenuItem(title: "Convert to worker", action: nil, keyEquivalent: "")
                 demoteRoot.image = NSImage(systemSymbolName: "person", accessibilityDescription: nil)
                 let sub = NSMenu()
-                let otherLeads = busLeads.filter { $0 != b.name }
-                for lead in otherLeads {
-                    let li = NSMenuItem(title: "Under \(leadLabel(lead))", action: #selector(busMakeWorker(_:)), keyEquivalent: "")
-                    li.target = self
-                    li.representedObject = lead
-                    sub.addItem(li)
-                }
-                if !otherLeads.isEmpty { sub.addItem(.separator()) }
+                appendLeadItems(to: sub, prefix: "Under ", action: #selector(busMakeWorker(_:)), excludeLocal: b.name)
                 let unassign = NSMenuItem(title: "Unassigned worker", action: #selector(busMakeWorker(_:)), keyEquivalent: "")
                 unassign.target = self
                 unassign.representedObject = "none"
@@ -1013,13 +1037,7 @@ final class RowView: NSView {
             let joinRoot = NSMenuItem(title: "Join team", action: nil, keyEquivalent: "")
             joinRoot.image = NSImage(systemSymbolName: "person.badge.plus", accessibilityDescription: nil)
             let sub = NSMenu()
-            for lead in busLeads {
-                let li = NSMenuItem(title: "Join \(leadLabel(lead))", action: #selector(busRegisterJoin(_:)), keyEquivalent: "")
-                li.target = self
-                li.representedObject = lead
-                sub.addItem(li)
-            }
-            if !busLeads.isEmpty { sub.addItem(.separator()) }
+            appendLeadItems(to: sub, prefix: "Join ", action: #selector(busRegisterJoin(_:)))
             let unassign = NSMenuItem(title: "Join unassigned (no lead)", action: #selector(busRegisterJoin(_:)), keyEquivalent: "")
             unassign.target = self
             unassign.representedObject = "none"
@@ -1173,10 +1191,24 @@ final class RowView: NSView {
             s.append(NSAttributedString(string: "  \(note)", attributes: [
                 .font: NSFont.systemFont(ofSize: fs(11)), .foregroundColor: infoColor, .paragraphStyle: style,
             ]))
-        } else if let b = row.bus, !label.localizedCaseInsensitiveContains("@\(b.name)") {
-            s.append(NSAttributedString(string: "  @\(b.name)", attributes: [
-                .font: NSFont.systemFont(ofSize: fs(11)), .foregroundColor: infoColor, .paragraphStyle: style,
-            ]))
+        } else if let b = row.bus {
+            let showName = !label.localizedCaseInsensitiveContains("@\(b.name)")
+            let remoteLead = (b.role == "worker" && (b.lead?.contains("/") == true)) ? b.lead : nil
+            let suffix: String
+            if showName, let rl = remoteLead {
+                suffix = "  @\(b.name) → \(rl)"
+            } else if showName {
+                suffix = "  @\(b.name)"
+            } else if let rl = remoteLead {
+                suffix = "  → \(rl)"
+            } else {
+                suffix = ""
+            }
+            if !suffix.isEmpty {
+                s.append(NSAttributedString(string: suffix, attributes: [
+                    .font: NSFont.systemFont(ofSize: fs(11)), .foregroundColor: infoColor, .paragraphStyle: style,
+                ]))
+            }
         }
         s.draw(in: nameRect)
     }
@@ -2319,6 +2351,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             if let b = r.bus {
                 if "@\(b.name)".localizedCaseInsensitiveContains(query) { return (r, "@\(b.name)") }
                 if let tn = b.team_name, tn.localizedCaseInsensitiveContains(query) { return (r, tn) }
+                if let ld = b.lead, formatLead(ld).localizedCaseInsensitiveContains(query) { return (r, formatLead(ld)) }
                 if let lbl = b.label, lbl.localizedCaseInsensitiveContains(query) { return (r, "@\(b.name) [\(lbl)]") }
             }
             return nil
@@ -2475,6 +2508,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         let filteredBusRemote = searchMode && !query.isEmpty ? rawBusRemote.filter { r in
             "\(r.device)/\(r.address)".localizedCaseInsensitiveContains(query)
                 || r.role.localizedCaseInsensitiveContains(query)
+                || (r.lead.map(formatLead)?.localizedCaseInsensitiveContains(query) == true)
                 || (r.cwd ?? "").localizedCaseInsensitiveContains(query)
         } : rawBusRemote
         var remoteBusGroups: [(device: String, items: [BusRemoteSession])] = []
@@ -2625,6 +2659,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                 }
                 if currentTeamName == nil, let tn = r.bus?.team_name, !tn.isEmpty {
                     currentTeamName = tn
+                } else if currentTeamName == nil, let ld = r.bus?.lead, ld.contains("/") {
+                    currentTeamName = ld
                 }
             }
             listView.addSubview(v)
@@ -2877,7 +2913,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     func promptBusTeamName(_ row: Row) {
-        guard let b = row.bus, let leadName = b.team, !leadName.isEmpty else { return }
+        guard let b = row.bus, let leadName = b.team, !leadName.isEmpty, !leadName.contains("/") else { return }
         let alert = NSAlert()
         alert.messageText = "Name team of @\(leadName)"
         alert.informativeText = "Custom team name (max 64 chars). Leave blank to reset to @\(leadName)."

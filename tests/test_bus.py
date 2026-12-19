@@ -585,6 +585,103 @@ def test_send_agy_prompt_enters_insert_mode_for_vim(monkeypatch):
     assert sent == [("Run cmd", True), ("\r", True)]
 
 
+def test_clean_lead_and_remote_lead_commands():
+    # Local bare names and @-prefixed names normalize to bare name.
+    assert bus._clean_lead("lead") == "lead"
+    assert bus._clean_lead("@my_lead-1") == "my_lead-1"
+    # Remote leads keep <device>/@<name> form.
+    assert bus._clean_lead("gpubox/@hibike-lead") == "gpubox/@hibike-lead"
+    assert bus._clean_lead("  gpu-2/@lead_a  ") == "gpu-2/@lead_a"
+    # Invalid remote leads are rejected.
+    for bad in ("@gpubox/@lead", "gpubox/lead", "bad_dev/@lead", "gpubox/@Bad", "gpubox/@lead;rm", "../x/@a", "", None):
+        assert bus._clean_lead(bad) is None
+
+    # bus_move, bus_role, and bus_join accept gpubox/@hibike-lead; bus_team rejects remote leads.
+    assert bus.build_command({"action": "bus_move", "node": "hibike-mac", "lead": "gpubox/@hibike-lead"}, cli="bus") == (
+        ["bus", "--as", "user:hover", "move", "hibike-mac", "gpubox/@hibike-lead"], None
+    )
+    assert bus.build_command(
+        {"action": "bus_role", "node": "hibike-mac", "role": "worker", "lead": "gpubox/@hibike-lead"}, cli="bus"
+    ) == (["bus", "--as", "user:hover", "role", "hibike-mac", "worker", "--lead", "gpubox/@hibike-lead"], None)
+    assert bus.build_command({"action": "bus_team", "node": "gpubox/@hibike-lead", "team_name": "X"}, cli="bus")[0] is None
+
+    rec = {"agent": "agy", "agent_session": "8b15eea2-ec7d-4c16-8f8a-1003863468a2", "cwd": "/tmp"}
+    payload, err = bus.validate_register(
+        {"action": "bus_join", "session": "S1", "lead": "gpubox/@hibike-lead"}, rec
+    )
+    assert err is None and payload["lead"] == "gpubox/@hibike-lead"
+    assert bus.agy_join_prompt(payload) == (
+        "Run the shell command: bus agy-capture && bus join --lead gpubox/@hibike-lead — then wait."
+    )
+
+
+def test_remote_table_lead_column_and_live_remote_leads(tmp_path):
+    db = tmp_path / "bus.db"
+    (tmp_path / "config.json").write_text(json.dumps({"settings": {"device_id": "macbook", "cross_device": True}}))
+    _make_bus_db(
+        db,
+        nodes=[
+            {"name": "local-lead", "kind": "agy", "native_id": "a1", "role": "orchestrator"},
+            {"name": "hibike-mac", "kind": "agy", "native_id": "a2", "role": "worker", "lead": "gpubox/@hibike-lead"},
+            {"name": "hibike-codex", "kind": "codex", "native_id": "c2", "role": "worker", "lead": "gpubox/@hibike-lead"},
+        ],
+    )
+    con = sqlite3.connect(db)
+    con.executescript(
+        """
+        CREATE TABLE remote_sessions (
+            device TEXT NOT NULL,
+            address TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT '',
+            lead TEXT,
+            cwd TEXT,
+            state TEXT,
+            updated_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            PRIMARY KEY (device, address)
+        );
+        INSERT INTO remote_sessions VALUES ('gpubox', '@hibike-lead', 'agy', 'orchestrator', NULL, '/data/h', 'idle', 100.0, 500.0);
+        INSERT INTO remote_sessions VALUES ('gpubox', '@hibike-w1', 'claude', 'worker', 'hibike-lead', '/data/h', 'busy', 100.0, 500.0);
+        INSERT INTO remote_sessions VALUES ('office', '@off-lead', 'codex', 'orchestrator', NULL, 'C:/o', 'live', 110.0, 600.0);
+        INSERT INTO remote_sessions VALUES ('gpubox', '@expired-lead', 'agy', 'orchestrator', NULL, '/data', 'idle', 50.0, 150.0);
+        """
+    )
+    con.commit()
+    con.close()
+
+    nodes, rem = bus.load_snapshot(db, now=200.0)
+    by_addr = {(r["device"], r["address"]): r for r in rem}
+    assert by_addr[("gpubox", "@hibike-lead")]["lead"] is None
+    assert by_addr[("gpubox", "@hibike-w1")]["lead"] == "hibike-lead"
+
+    # panel_remote_sessions carries lead through cleanly.
+    proj = bus.panel_remote_sessions(rem)
+    assert next(p for p in proj if p["address"] == "@hibike-w1")["lead"] == "hibike-lead"
+
+    # live_leads includes local leads first, then live remote orchestrators (excluding expired & workers).
+    assert bus.live_leads(nodes, rem) == ["local-lead", "gpubox/@hibike-lead", "office/@off-lead"]
+    assert bus.live_remote_leads(rem) == ["gpubox/@hibike-lead", "office/@off-lead"]
+
+    # Local workers sharing a remote lead carry team=lead (not unassigned) and group together.
+    recs = {
+        "S1": {"agent": "agy", "agent_session": "a2"},
+        "S2": {"agent": "codex", "agent_session": "c2"},
+    }
+    matched = bus.match_rows(["S1", "S2"], recs, nodes)
+    assert matched["S1"]["team"] == "gpubox/@hibike-lead" and matched["S1"]["lead"] == "gpubox/@hibike-lead"
+    assert matched["S2"]["team"] == "gpubox/@hibike-lead" and matched["S2"]["lead"] == "gpubox/@hibike-lead"
+    rows = [
+        {"session": "S1", "name": "a", "order": [0, 1], "bus": matched["S1"]},
+        {"session": "S3", "name": "mid", "order": [0, 2], "bus": None},
+        {"session": "S2", "name": "b", "order": [0, 3], "bus": matched["S2"]},
+    ]
+    bus.group_rows(rows)
+    rows.sort(key=lambda r: r["order"])
+    assert [r["session"] for r in rows] == ["S1", "S2", "S3"]
+
+
+
 
 
 
