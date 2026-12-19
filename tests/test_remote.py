@@ -430,3 +430,22 @@ def test_remote_agy_ignores_sibling_and_non_session_pids():
     assert rows["tmux-2538-7"]["name"] == "Wrapped Session"
 
 
+def test_remote_claude_user_rename_overrides_stale_pane_title():
+    m = remote.MARK
+    out_text = "\n".join([
+        f"{m} host gpu-box.lan",
+        f"{m} panes",
+        pane("2538", "%4", "a", "3", "200", "/data/proj", "Claude Code"),
+        f"{m} ps",
+        "200 1 0.0 4000 zsh -zsh",
+        "300 200 12.5 300000 claude claude --resume",
+        f"{m} claude", json.dumps({"pid": 300, "sessionId": SID, "cwd": "/data/proj", "status": "idle",
+                                   "statusUpdatedAt": NOW * 1000 - 5000, "tmux": "a:@3.%4",
+                                   "name": "Renamed Claude", "nameSource": "user"}),
+        f"{m} end", "",
+    ])
+    rows = remote.build_rows(remote.parse_output(out_text), NOW)
+    assert rows["tmux-2538-4"]["name"] == "Renamed Claude"
+
+
+

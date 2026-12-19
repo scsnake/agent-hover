@@ -369,14 +369,57 @@ def _agy_extra_dirs(roots=()):
     return [p for p in _unique_paths(None, candidates) if p.is_dir()]
 
 
+def claude_titles(session_ids=None):
+    """session ID -> (name, name_source) from ~/.claude/sessions/*.json. {} on error."""
+    out = {}
+    wanted = set(session_ids) if session_ids is not None else None
+    try:
+        files = list(CLAUDE_SESSIONS.glob("*.json")) if CLAUDE_SESSIONS.is_dir() else []
+    except OSError:
+        return {}
+    for p in files:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        sid, name = data.get("sessionId"), data.get("name")
+        if not (isinstance(sid, str) and states.UUID_RE.fullmatch(sid) and isinstance(name, str)):
+            continue
+        if wanted is not None and sid not in wanted:
+            continue
+        cleaned = name.strip()
+        if cleaned:
+            src = data.get("nameSource") if isinstance(data.get("nameSource"), str) else ""
+            out[sid] = (cleaned, src)
+    return out
+
+
+def agy_uses_vim(roots=()):
+    """True if agy's settings.json enables Vim editor mode (profile roots checked first)."""
+    dirs = _unique_paths(None, [*_agy_extra_dirs(roots), AGY_SUMMARIES.parent])
+    for d in dirs:
+        cfg = d / "settings.json"
+        if not cfg.is_file():
+            continue
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and "editorMode" in data:
+            return str(data.get("editorMode") or "").lower() == "vim"
+    return False
+
+
 def agy_titles(conversations, roots=()):
     """conversation ID -> title (agy's /rename, or its own summary title) from agy's summary
-    database (default HOME and any alternate HOME roots passed in), read-only. agy sets a fixed
+    database (session profile roots first, then default HOME), read-only. agy sets a fixed
     terminal title, so this is the row name. {} on error."""
     ids = [c for c in conversations if c and states.UUID_RE.fullmatch(c)]
     if not ids:
         return {}
-    dbs = [p for p in _unique_paths(AGY_SUMMARIES, [d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)])
+    dbs = [p for p in _unique_paths(None, [*(d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)), AGY_SUMMARIES])
            if p.exists()]
     if not dbs:
         return {}
@@ -402,16 +445,16 @@ def agy_titles(conversations, roots=()):
 
 
 def agy_tree(roots=()):
-    """conversation ID -> (parent ID or "", status) for all agy conversations (default HOME and
-    any alternate HOME roots passed in), read-only. A sub-agent has its own conversation, with
+    """conversation ID -> (parent ID or "", status) for all agy conversations (session profile
+    roots first, then default HOME), read-only. A sub-agent has its own conversation, with
     the main one as parent. {} on error."""
-    dbs = [p for p in _unique_paths(AGY_SUMMARIES, [d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)])
+    dbs = [p for p in _unique_paths(None, [*(d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)), AGY_SUMMARIES])
            if p.exists()]
     if not dbs:
         return {}
     import sqlite3
     tree = {}
-    for db in dbs:
+    for db in reversed(dbs):
         try:
             con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
             try:
@@ -567,7 +610,12 @@ def codex_turn_update(rec, path, now):
     return new
 
 
-CODEX_SESSION_INDEX = Path.home() / ".codex" / "session_index.jsonl"
+def _real_home():
+    real = os.environ.get("AGY_PROFILE_REAL_HOME")
+    return Path(real) if real and Path(real).is_dir() else Path.home()
+
+
+CODEX_SESSION_INDEX = _real_home() / ".codex" / "session_index.jsonl"
 _codex_index_cache = {"path": None, "sig": None, "titles": {}}
 
 

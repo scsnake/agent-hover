@@ -31,7 +31,7 @@ from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_p
 from agent_hover.rules import Config, Tab, decide
 
 TICK_S = 1.0
-NAME_REFRESH_S = 5.0
+NAME_REFRESH_S = 1.5
 MODEL_REFRESH_S = 30.0  # read each tab's model from its transcript this often
 COMMANDS_SCAN_S = 30.0  # save the command line of running Claude sessions (for resume), this often
 USAGE_SCAN_S = 5.0  # CPU and memory of each agent's process tree, this often
@@ -340,7 +340,7 @@ def remote_order(host_rank, rows):
 
 
 def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None,
-                bus_team_names=None, bus_available=None, bus_remote=None):
+                bus_team_names=None, bus_available=None, bus_remote=None, bus_notice=None):
     """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
     too, and keeps a row in place while the list is open). reopen_offer:
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
@@ -363,6 +363,8 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
         payload["bus_available"] = bool(bus_available)
     if bus_remote:
         payload["bus_remote"] = list(bus_remote)
+    if isinstance(bus_notice, dict) and time.time() - bus_notice.get("ts", 0) < 6.0:
+        payload["bus_notice"] = dict(bus_notice)
     tmp.write_text(json.dumps(payload))
     tmp.replace(PANEL_FILE)
 
@@ -581,11 +583,20 @@ def write_peek_lines(sid, lines):
     tmp.replace(PEEK_FILE)
 
 
-async def _exec_bus_action(req):
+BUS_NOTICE_S = 6.0
+
+
+def _set_notice(notice_ref, text, ok):
+    if notice_ref is not None:
+        notice_ref[0] = {"text": str(text)[:180], "ok": bool(ok), "ts": time.time()}
+
+
+async def _exec_bus_action(req, notice_ref=None):
     ok, err = await asyncio.to_thread(bus.run_action, req)
     log("bus_action", action=req.get("action"), node=req.get("node"), ok=ok,
         **({"error": err} if err else {}))
     if not ok and err:
+        _set_notice(notice_ref, err, ok=False)
         notify("agent-bus action failed", err)
 
 
@@ -605,14 +616,28 @@ async def _agy_session_matches(session, expected_conv):
     return conv == expected_conv if conv else True
 
 
-async def _exec_bus_register(app, sid, req, rec):
+async def _send_agy_prompt(session, text, vim_mode=False):
+    """Send a chat prompt to an idle agy TUI safely, entering INSERT mode first when Vim mode is on."""
+    if vim_mode:
+        await session.async_send_text("\x1b", suppress_broadcast=True)
+        await asyncio.sleep(0.08)
+        await session.async_send_text("i", suppress_broadcast=True)
+        await asyncio.sleep(0.08)
+    await session.async_send_text(text, suppress_broadcast=True)
+    await asyncio.sleep(0.15)
+    await session.async_send_text("\r", suppress_broadcast=True)
+
+
+async def _exec_bus_register(app, sid, req, rec, notice_ref=None):
     ok, code, msg = await asyncio.to_thread(bus.register_session, req, rec)
     if ok:
         if code == "guide_undelivered":
             log("bus_register", action=req.get("action"), session=sid, ok=True, delivered=False, warning=msg)
+            _set_notice(notice_ref, f"Joined ({msg})", ok=True)
             notify("agent-bus joined (guide queued)", msg)
         else:
             log("bus_register", action=req.get("action"), session=sid, address=msg, ok=True)
+            _set_notice(notice_ref, f"Joined agent-bus as {msg}", ok=True)
         return
     if code == "no_agy_token":
         latest = states.read_state(sid)
@@ -626,24 +651,26 @@ async def _exec_bus_register(app, sid, req, rec):
                 session = app.get_session_by_id(sid)
             if session is not None and await _agy_session_matches(session, expected_conv):
                 try:
-                    await session.async_send_text(bus.agy_join_prompt(payload))
-                    await asyncio.sleep(0.1)
-                    await session.async_send_text("\r")
-                    log("bus_register", action=req.get("action"), session=sid, ok=True, via="agy_prompt")
+                    vim_mode = agents.agy_uses_vim(agents.agy_roots([latest]))
+                    await _send_agy_prompt(session, bus.agy_join_prompt(payload), vim_mode=vim_mode)
+                    verb = "lead" if payload["action"] == "bus_lead" else "join"
+                    _set_notice(notice_ref, f"Sent agent-bus {verb} command to agy tab…", ok=True)
+                    log("bus_register", action=req.get("action"), session=sid, ok=True, via="agy_prompt", vim=vim_mode)
                     return
                 except Exception as e:  # noqa: BLE001 - closed or unreachable iTerm2 session
                     msg = f"could not send join prompt to agy tab: {str(e)[:120]}"
             else:
                 msg = "agy session is no longer active in this tab; run /bus lead or /bus join in the agy tab."
         else:
-            msg = "agy tab is busy or waiting; run /bus lead or /bus join in that tab once to capture its token."
+            msg = "agy tab is busy or waiting; try again when idle (or run /bus lead in that tab)."
     log("bus_register", action=req.get("action"), session=sid, ok=False, error=msg)
     if msg:
+        _set_notice(notice_ref, msg, ok=False)
         notify("agent-bus join failed", msg)
 
 
 async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
-                          pins=None, offer=None, recs=None, bus_tasks=None):
+                          pins=None, offer=None, recs=None, bus_tasks=None, bus_notice=None):
     """Clicks from the hover panel: raise the tab (unbury if needed), select it and bring
     iTerm2 to the front. The click counts as a focus, not a pin: the normal rules apply
     from then on, so an idle tab is buried again after idle_park_s without focus.
@@ -718,20 +745,20 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
             continue
         if req.get("action") in bus.BUS_ACTIONS and not far:
             if bus_tasks is not None:
-                task = asyncio.create_task(_exec_bus_action(req))
+                task = asyncio.create_task(_exec_bus_action(req, notice_ref=bus_notice))
                 bus_tasks.add(task)
                 task.add_done_callback(bus_tasks.discard)
             else:
-                await _exec_bus_action(req)
+                await _exec_bus_action(req, notice_ref=bus_notice)
             continue
         if req.get("action") in bus.BUS_REGISTER_ACTIONS and sid and not far:
             rec = (recs or {}).get(sid) or states.read_state(sid)
             if bus_tasks is not None:
-                task = asyncio.create_task(_exec_bus_register(app, sid, req, rec))
+                task = asyncio.create_task(_exec_bus_register(app, sid, req, rec, notice_ref=bus_notice))
                 bus_tasks.add(task)
                 task.add_done_callback(bus_tasks.discard)
             else:
-                await _exec_bus_register(app, sid, req, rec)
+                await _exec_bus_register(app, sid, req, rec, notice_ref=bus_notice)
             continue
         if req.get("action") != "raise" or not sid:
             continue
@@ -1065,6 +1092,7 @@ async def run(conn, args):
     for h in hosts:
         h.start()
     bus_tasks = set()
+    bus_notice = [None]
     log("start", apply=args.apply, n=cfg.n_active, cap_grace_s=cfg.cap_grace_s, idle_park_s=cfg.idle_park_s,
         working_park_s=cfg.working_park_s, remote=[h.name for h in hosts])
     try:
@@ -1132,7 +1160,7 @@ async def run(conn, args):
             if pending_requests():
                 t = time.monotonic()
                 await handle_requests(app, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
-                                      offer, real, bus_tasks=bus_tasks)
+                                      offer, real, bus_tasks=bus_tasks, bus_notice=bus_notice)
                 parts["requests"] = time.monotonic() - t
                 await app.async_refresh()
                 await focus.refresh(app)
@@ -1176,10 +1204,17 @@ async def run(conn, args):
                       and (sid in where or sid in buried_now)]
             if now - names_ts > NAME_REFRESH_S or any(sid not in names for sid in listed):
                 t = time.monotonic()
+                claude_ids = {sid: recs[sid].get("agent_session") for sid in listed
+                              if recs[sid].get("agent") == "claude" and recs[sid].get("agent_session")}
+                claude_names = agents.claude_titles(claude_ids.values()) if claude_ids else {}
                 for sid in listed:
                     session = app.get_session_by_id(sid)
                     if session is not None:
                         names[sid] = clean_name(await session.async_get_variable("autoName"))
+                    if sid in claude_ids and claude_ids[sid] in claude_names:
+                        cname, csrc = claude_names[claude_ids[sid]]
+                        if csrc == "user" or names.get(sid) in agents.PLACEHOLDER_NAMES:
+                            names[sid] = cname
                     if names.get(sid) in agents.PLACEHOLDER_NAMES and recs[sid].get("agent_session"):
                         if now - tab_titles.get(sid, (0, ""))[0] > MODEL_REFRESH_S:
                             tab_titles[sid] = (now, await asyncio.to_thread(
@@ -1406,7 +1441,8 @@ async def run(conn, args):
                         bus_leads=bus.live_leads(bus_nodes),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
-                        bus_remote=bus_remote)
+                        bus_remote=bus_remote,
+                        bus_notice=bus_notice[0])
 
             d = decide(tabs, now, cfg, focus.changed_ts, counts, asleep=slept.asleep)
             for sid in release:

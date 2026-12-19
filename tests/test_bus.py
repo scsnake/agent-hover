@@ -401,7 +401,7 @@ def test_daemon_handles_bus_register_and_agy_fallback(tmp_path, monkeypatch):
         async def async_get_variable(self, name):
             return self.vars.get(name)
 
-        async def async_send_text(self, text):
+        async def async_send_text(self, text, suppress_broadcast=False):
             self.sent.append(text)
 
     class FakeApp:
@@ -425,6 +425,7 @@ def test_daemon_handles_bus_register_and_agy_fallback(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(daemon.states, "read_state", lambda sid: recs.get(sid))
     monkeypatch.setattr(daemon, "agy_process_info", lambda pid: ({20: "c-2", 30: "c-3"}.get(pid), None))
+    monkeypatch.setattr(daemon.agents, "agy_uses_vim", lambda roots=(): False)
 
     called, notices = [], []
 
@@ -560,6 +561,29 @@ def test_bus_db_path_uses_agy_profile_real_home(tmp_path, monkeypatch):
 
     monkeypatch.setenv("AGENT_BUS_DIR", str(tmp_path / "override"))
     assert bus.bus_db_path() == tmp_path / "override" / "bus.db"
+
+
+def test_send_agy_prompt_enters_insert_mode_for_vim(monkeypatch):
+    import asyncio
+    from agent_hover import daemon
+
+    sent = []
+
+    class FakeSession:
+        async def async_send_text(self, text, suppress_broadcast=False):
+            sent.append((text, suppress_broadcast))
+
+    async def no_sleep(_):
+        pass
+
+    monkeypatch.setattr(daemon.asyncio, "sleep", no_sleep)
+    asyncio.run(daemon._send_agy_prompt(FakeSession(), "Run cmd", vim_mode=True))
+    assert sent == [("\x1b", True), ("i", True), ("Run cmd", True), ("\r", True)]
+
+    sent.clear()
+    asyncio.run(daemon._send_agy_prompt(FakeSession(), "Run cmd", vim_mode=False))
+    assert sent == [("Run cmd", True), ("\r", True)]
+
 
 
 

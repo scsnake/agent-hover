@@ -402,3 +402,41 @@ def test_agy_waiting_update_status_fallback_upgrade_and_clear():
     assert stale_clear is not None and stale_clear["state"] == states.DONE
 
 
+def test_agy_uses_vim_and_profile_title_priority(tmp_path, monkeypatch):
+    import sqlite3
+
+    def make_db(path, cid, title):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+        con.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (cid, title))
+        con.commit()
+        con.close()
+
+    default_dir = tmp_path / "default"
+    profile_dir = tmp_path / "profile"
+    make_db(default_dir / "conversation_summaries.db", CONV, "Stale Default Title")
+    make_db(profile_dir / "conversation_summaries.db", CONV, "Renamed Profile Title")
+    (default_dir / "settings.json").write_text(json.dumps({"editorMode": "default"}))
+    (profile_dir / "settings.json").write_text(json.dumps({"editorMode": "vim"}))
+    monkeypatch.setattr(agents, "AGY_SUMMARIES", default_dir / "conversation_summaries.db")
+
+    # Profile root takes priority over default HOME for both titles and vim mode.
+    assert agents.agy_titles([CONV], roots=[profile_dir]) == {CONV: "Renamed Profile Title"}
+    assert agents.agy_titles([CONV]) == {CONV: "Stale Default Title"}
+    assert agents.agy_uses_vim(roots=[profile_dir]) is True
+    assert agents.agy_uses_vim() is False
+
+
+def test_claude_titles_reads_user_rename_from_sessions(tmp_path, monkeypatch):
+    sdir = tmp_path / "sessions"
+    sdir.mkdir()
+    sid = "d9d562fc-1efe-441b-876f-61e0a17260c9"
+    (sdir / "123.json").write_text(json.dumps({
+        "pid": 123, "sessionId": sid, "name": "My Renamed Claude", "nameSource": "user",
+    }))
+    monkeypatch.setattr(agents, "CLAUDE_SESSIONS", sdir)
+    assert agents.claude_titles([sid]) == {sid: ("My Renamed Claude", "user")}
+
+
+

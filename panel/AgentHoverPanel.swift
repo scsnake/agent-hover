@@ -197,6 +197,12 @@ struct BusRemoteSession: Decodable {
     let updated_at: Double?
 }
 
+struct BusNotice: Decodable {
+    let text: String
+    let ok: Bool
+    let ts: Double
+}
+
 struct Snapshot: Decodable {
     let ts: Double
     let apply: Bool
@@ -207,6 +213,7 @@ struct Snapshot: Decodable {
     let bus_team_names: [String: String]?  // live orchestrator name -> custom team name
     let bus_available: Bool?           // true when the local `bus` CLI is installed
     let bus_remote: [BusRemoteSession]?    // live cross-device agent-bus sessions (read-only)
+    let bus_notice: BusNotice?         // transient agent-bus action feedback (daemon.py)
 }
 
 // Sizes follow config.json "panel": {"font_size": 12, "list_width": 440}; 12 is the base size.
@@ -513,6 +520,32 @@ final class HeadingView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let t = text(label, infoColor, bold: true, size: 11)
         t.draw(at: NSPoint(x: pad + fs(14), y: (bounds.height - t.size().height) / 2))
+    }
+}
+
+/// Transient 1-line feedback banner for agent-bus actions (e.g., Make lead sent / busy error).
+final class NoticeView: NSView {
+    let notice: BusNotice
+    init(notice: BusNotice, frame: NSRect) {
+        self.notice = notice
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ dirtyRect: NSRect) {
+        let accent: NSColor = notice.ok ? .systemGreen : .systemOrange
+        accent.withAlphaComponent(0.14).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 6, dy: 2), xRadius: 5, yRadius: 5).fill()
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let prefix = notice.ok ? "✓ " : "! "
+        let s = NSMutableAttributedString(string: prefix, attributes: [
+            .font: NSFont.systemFont(ofSize: fs(11), weight: .semibold), .foregroundColor: accent, .paragraphStyle: style,
+        ])
+        s.append(NSAttributedString(string: notice.text, attributes: [
+            .font: NSFont.systemFont(ofSize: fs(11)), .foregroundColor: NSColor.labelColor, .paragraphStyle: style,
+        ]))
+        let rect = NSRect(x: pad + fs(6), y: (bounds.height - fs(14)) / 2, width: max(0, bounds.width - pad * 2 - fs(12)), height: fs(15))
+        s.draw(in: rect)
     }
 }
 
@@ -2453,13 +2486,17 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             }
         }
         let remoteBusLines = remoteBusGroups.reduce(0) { $0 + 1 + $1.items.count }
-        let open = !all.isEmpty || !remoteBusGroups.isEmpty || searchMode || offer != nil
+        let busNotice: BusNotice? = {
+            guard expanded && fresh, let n = snapshot?.bus_notice, Date().timeIntervalSince1970 - n.ts < 6 else { return nil }
+            return n
+        }()
+        let open = !all.isEmpty || !remoteBusGroups.isEmpty || searchMode || offer != nil || busNotice != nil
         let barH: CGFloat = searchMode ? fs(30) : 0
         let width = open ? max(pillW, listWidth) : pillW
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
         let closed = searchMode && chatQuery == query && query.count >= 2 ? closedResults : []
         let lines = rows.count + (stale.isEmpty ? 0 : 1) + remoteBusLines
-            + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1)
+            + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1) + (busNotice == nil ? 0 : 1)
         let teamExtra = CGFloat(teamStarts.count) * (teamOuterGap + teamInnerPad) * 2
         let docH = lines == 0 ? 0 : CGFloat(lines) * rowHeight + teamExtra + 6
         // A long list stops at the screen's visible height; the rest scrolls.
@@ -2493,6 +2530,12 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         scroll.frame = NSRect(x: 0, y: 0, width: width, height: listH)
         listView.frame = NSRect(x: 0, y: 0, width: width, height: max(docH, listH))
         var y: CGFloat = 2
+        if let n = busNotice {
+            let v = NoticeView(notice: n, frame: NSRect(x: 0, y: y, width: width, height: rowHeight))
+            listView.addSubview(v)
+            closedViews.append(v)
+            y += rowHeight
+        }
         if let o = offer {
             let v = ReopenLineView(count: o.sessions.count, ended: o.ended,
                                    frame: NSRect(x: 0, y: y, width: width, height: rowHeight)) {

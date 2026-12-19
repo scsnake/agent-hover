@@ -571,7 +571,8 @@ def build_rows(parsed, now):
                        "since": changed / 1000 if isinstance(changed, (int, float)) else now,
                        "cwd": info.get("cwd") if isinstance(info.get("cwd"), str) else "",
                        "agent_session": sid if isinstance(sid, str) and states.UUID_RE.fullmatch(sid) else None,
-                       "name": info.get("name") if isinstance(info.get("name"), str) else ""}
+                       "name": info.get("name") if isinstance(info.get("name"), str) else "",
+                       "name_source": info.get("nameSource") if isinstance(info.get("nameSource"), str) else ""}
 
     for c in parsed["codex"]:
         pane = pane_of(c["pid"])
@@ -657,7 +658,7 @@ def build_rows(parsed, now):
             title = ""  # tmux's default title (the host name), or agy's fixed one
         cpu, mem = agents.tree_usage(usage, f["pid"], children)
         waiting = f["state"] == states.WAITING
-        if f["agent"] in ("codex", "agy"):
+        if f["agent"] in ("codex", "agy") or f.get("name_source") == "user":
             row_name = f.get("name") or title or Path(f["cwd"] or "?").name
         else:
             row_name = title or f.get("name") or Path(f["cwd"] or "?").name
