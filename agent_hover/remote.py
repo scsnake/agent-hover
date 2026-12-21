@@ -44,6 +44,7 @@ from agent_hover import agents, bus, quota, states
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 PANE_RE = re.compile(r"%\d+")
 KEY_RE = re.compile(r"tmux-(\d+)-(\d+)")
+REMOTE_TERMINALS = ("auto", "wezterm", "iterm2")
 MARK = "@@section"
 # The pane title is last: it is split off last, so it can hold any text (also the separator).
 FIELDS = ["pid", "pane_id", "session_name", "window_index", "pane_pid", "pane_active", "window_active",
@@ -261,9 +262,14 @@ def split_sid(sid):
     return (host, key) if NAME_RE.fullmatch(host) and KEY_RE.fullmatch(key) else None
 
 
-def parse_clients(text):
-    """[(tmux session, client ip, client port, session age in s or None)] of the clients that
-    came in over ssh."""
+def parse_clients_detail(text):
+    """`(identified_clients, unidentified_sessions)` from `CLIENTS_SCRIPT`.
+
+    `identified_clients`: `[(tmux_session, client_ip, client_port, age_s_or_None)]` for clients
+    with `SSH_CONNECTION` in `/proc`.
+    `unidentified_sessions`: `{tmux_session}` for attached tmux clients with no `/proc`
+    `SSH_CONNECTION` (e.g. `mosh`, local console, or non-Linux remote hosts).
+    """
     sessions, conns, part = {}, {}, "clients"
     for line in text.splitlines():
         if line == f"{MARK} ssh":
@@ -275,7 +281,15 @@ def parse_clients(text):
             m = re.fullmatch(r"(\d+) +(\d+)? *SSH_CONNECTION=(\S+) (\d+) \S+ \d+", line.strip())
             if m:
                 conns[m[1]] = (m[3], int(m[4]), float(m[2]) if m[2] else None)
-    return [(sessions[pid], *conns[pid]) for pid in sessions if pid in conns]
+    identified = [(sessions[pid], *conns[pid]) for pid in sessions if pid in conns]
+    unidentified = {sessions[pid] for pid in sessions if pid not in conns}
+    return identified, unidentified
+
+
+def parse_clients(text):
+    """[(tmux session, client ip, client port, session age in s or None)] of the clients that
+    came in over ssh."""
+    return parse_clients_detail(text)[0]
 
 
 def elapsed_s(text):
@@ -290,8 +304,9 @@ def elapsed_s(text):
     return float(secs + int(days or 0) * 86400)
 
 
-def local_ssh_ends(ttys):
-    """{tty: {(local ip, local port): age in s}} of the ssh processes on these ttys ("/dev/ttys003"):
+def local_ssh_ends(ttys=None):
+    """{tty: {(local ip, local port): age in s}} of the ssh processes on these ttys ("/dev/ttys003"),
+    or on every local terminal tty when `ttys is None`:
     the TCP connection each one has, or, for one that goes through a ControlMaster (a unix
     socket to the master process), the master's."""
     try:
@@ -304,8 +319,9 @@ def local_ssh_ends(ttys):
         parts = line.split(None, 3)
         if len(parts) == 4 and Path(parts[3].split()[0].rstrip(":")).name == "ssh":  # a master: "ssh: /path [mux]"
             ssh.append(parts[0])
-            if f"/dev/{parts[2]}" in ttys:
-                tabs[parts[0]] = (f"/dev/{parts[2]}", elapsed_s(parts[1]))
+            tty_dev = f"/dev/{parts[2]}" if parts[2] and not parts[2].startswith("?") else ""
+            if tty_dev and (ttys is None or tty_dev in ttys):
+                tabs[parts[0]] = (tty_dev, elapsed_s(parts[1]))
     if not tabs:
         return {}
     try:
@@ -345,23 +361,38 @@ def local_ssh_ends(ttys):
     return ends
 
 
-def match_tab(clients, local, tmux_session):
-    """The tty of the local tab where a tmux client of this session runs, or None. A client
-    matches the tab whose ssh has the client's connection. When several tabs (one ControlMaster)
-    or several clients share that connection: the tab whose ssh age is closest to the age of the
-    client's ssh session, within AGE_SLACK_S."""
+def match_tabs(clients, local, tmux_session):
+    """All local ttys where a tmux client of `tmux_session` runs (in client order, deduplicated).
+
+    Pass `local` containing all local ssh ttys (`local_ssh_ends(None)`) when multiple terminals run
+    so shared ControlMaster connections disambiguate by ssh session age (`AGE_SLACK_S`).
+    """
+    out = []
     for session, ip, port, age in clients:
         if session != tmux_session:
             continue
         end = (ip, port)
         tabs = {tty: ends[end] for tty, ends in local.items() if end in ends}
+        tty = None
         if len(tabs) == 1 and sum((c[1], c[2]) == end for c in clients) == 1:
-            return next(iter(tabs))
-        near = [(abs(a - age), tty) for tty, a in tabs.items()
-                if age is not None and a is not None and abs(a - age) <= AGE_SLACK_S]
-        if near:
-            return min(near)[1]
-    return None
+            tty = next(iter(tabs))
+        else:
+            near = [(abs(a - age), t) for t, a in tabs.items()
+                    if age is not None and a is not None and abs(a - age) <= AGE_SLACK_S]
+            if near:
+                tty = min(near)[1]
+        if tty and tty not in out:
+            out.append(tty)
+    return out
+
+
+def match_tab(clients, local, tmux_session):
+    """The tty of the local tab where a tmux client of this session runs, or None. A client
+    matches the tab whose ssh has the client's connection. When several tabs (one ControlMaster)
+    or several clients share that connection: the tab whose ssh age is closest to the age of the
+    client's ssh session, within AGE_SLACK_S."""
+    found = match_tabs(clients, local, tmux_session)
+    return found[0] if found else None
 
 
 def collect_script(models=(), screens=()):
@@ -704,15 +735,21 @@ def with_ssh_options(connect, share=True):
     return [connect[0]] + added + connect[1:]
 
 
+def _norm_terminal(value, default="auto"):
+    raw = value.strip().lower() if isinstance(value, str) else ""
+    return raw if raw in REMOTE_TERMINALS else default
+
+
 class Host:
     """One remote host: a thread scans it each interval; peek and select run on request."""
 
-    def __init__(self, cfg, log=None):
+    def __init__(self, cfg, log=None, default_terminal="auto"):
         self.name = cfg["name"]
         self.user_connect = list(cfg["connect"])
         self.connect = with_ssh_options(self.user_connect, cfg.get("share_connection", True) is not False)
         attach = cfg.get("attach")
         self.attach = attach if isinstance(attach, str) and attach else self.default_attach()
+        self.terminal = _norm_terminal(cfg.get("terminal"), default=_norm_terminal(default_terminal))
         interval = cfg.get("interval_s", 5)
         self.interval = float(interval) if isinstance(interval, (int, float)) and interval >= 1 else 5.0
         self.log = log or (lambda kind, **kw: None)
@@ -809,16 +846,32 @@ class Host:
         return [line.rstrip() for line in out.splitlines()] if code == 0 else []
 
     def select(self, pane):
-        """Make the pane the current one of its tmux window and session (a click on its row)."""
-        if PANE_RE.fullmatch(str(pane)):
-            command = f"tmux select-window -t {pane} \\; select-pane -t {pane}"
-            self.log("remote_command", host=self.name, command=command)
-            self.run(command, timeout=10)
+        """Make the pane the current one of its tmux window and session (a click on its row).
+        Returns True when tmux accepted the selection, False otherwise."""
+        if not PANE_RE.fullmatch(str(pane)):
+            return False
+        command = f"tmux select-window -t {pane} \\; select-pane -t {pane}"
+        self.log("remote_command", host=self.name, command=command)
+        code, _ = self.run(command, timeout=10)
+        return code == 0
 
     def clients(self):
         """The host's tmux clients now (see parse_clients)."""
         code, out = self.run(CLIENTS_SCRIPT, timeout=10)
         return parse_clients(out) if code == 0 else []
+
+    def client_snapshot(self):
+        """Return `(identified_clients, unidentified_sessions_or_None)`.
+
+        `unidentified_sessions_or_None` is `None` when the remote query failed (transient SSH error).
+        Honors instance-level `host.clients` monkeypatches in tests.
+        """
+        if "clients" in self.__dict__:
+            return self.clients(), set()
+        code, out = self.run(CLIENTS_SCRIPT, timeout=10)
+        if code != 0:
+            return [], None
+        return parse_clients_detail(out)
 
     def attach_command(self, row):
         """The attach command for one row, or None (no "attach" for a non-ssh connect)."""
@@ -836,6 +889,7 @@ def load_hosts(config, log=None):
     """Hosts from config.json "remote": {"hosts": [...]}. A host needs a "name" and a "connect"
     command; without them it is skipped, and nothing connects. None by default."""
     remote = config.get("remote") if isinstance(config.get("remote"), dict) else {}
+    default_terminal = _norm_terminal(remote.get("terminal"), default="auto")
     hosts, names = [], set()
     say = log or (lambda kind, **kw: print(kind, kw, file=sys.stderr))
     for cfg in remote.get("hosts") or []:
@@ -849,7 +903,7 @@ def load_hosts(config, log=None):
             say("remote_skip", why="no connect command", name=name)
             continue  # no connect command, no connection
         names.add(name)
-        hosts.append(Host(cfg, log=log))
+        hosts.append(Host(cfg, log=log, default_terminal=default_terminal))
     return hosts
 
 

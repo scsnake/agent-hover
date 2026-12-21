@@ -46,6 +46,19 @@ panel_alive() {
   [[ -f "$PANEL_PID" ]] && ps -p "$(cat "$PANEL_PID")" -o command= 2>/dev/null | grep -q agent-hover-panel
 }
 
+# True when config.json configures at least one enabled remote host (Stage 1 WezTerm autostart gate).
+has_remote_hosts() {
+  [[ -f "$HOME_DIR/config.json" ]] || return 1
+  python3 -c '
+import json, sys
+try: d = json.load(open(sys.argv[1]))
+except Exception: d = {}
+r = d.get("remote") if isinstance(d, dict) else None
+h = r.get("hosts") if isinstance(r, dict) else None
+sys.exit(0 if isinstance(h, list) and any(isinstance(x, dict) and x.get("enabled", True) is not False and x.get("name") and x.get("connect") for x in h) else 1)
+' "$HOME_DIR/config.json" 2>/dev/null
+}
+
 mode() { [[ " $1 " == *" --apply "* ]] && echo "APPLY mode" || echo "DRY-RUN mode"; }
 
 # Start time of a process in epoch seconds, or nothing.
@@ -198,6 +211,10 @@ case "${1:-up}" in
     else ok "iTerm2 $ITV"; fi
     if [[ "$(defaults read com.googlecode.iterm2 EnableAPIServer 2>/dev/null || echo 0)" == 1 ]]; then ok "iTerm2 Python API is on"
     else bad "iTerm2 Python API is off" "iTerm2 → Settings → General → Magic → Enable Python API"; fi
+    if command -v wezterm >/dev/null 2>&1 || [[ -x /opt/homebrew/bin/wezterm || -x /Applications/WezTerm.app/Contents/MacOS/wezterm ]]; then
+      WZV="$((command -v wezterm >/dev/null 2>&1 && wezterm --version) || /opt/homebrew/bin/wezterm --version 2>/dev/null || /Applications/WezTerm.app/Contents/MacOS/wezterm --version 2>/dev/null || echo wezterm)"
+      ok "$WZV (remote tmux tabs supported)"
+    fi
     if command -v uv >/dev/null; then ok "uv $(uv --version 2>/dev/null | awk '{print $2}')"
     else bad "uv not found" "install uv: https://docs.astral.sh/uv/"; fi
     if xcrun --find swiftc >/dev/null 2>&1 || command -v swiftc >/dev/null; then ok "swiftc (for the panel)"
@@ -288,7 +305,7 @@ PY
         echo "$(date '+%F %T') panel $(cat "$PANEL_PID") is from an older login session: ending it"
         end_process "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"
       fi
-      if [[ ! -f "$PAUSED" ]] && pgrep -x iTerm2 >/dev/null; then
+      if [[ ! -f "$PAUSED" ]] && { pgrep -a -x iTerm2 >/dev/null || { pgrep -a -x wezterm-gui >/dev/null && has_remote_hosts; }; }; then
         alive || "$0" start --apply || true
         panel_alive || "$0" panel || true
       fi

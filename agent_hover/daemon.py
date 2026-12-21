@@ -12,6 +12,7 @@ import ctypes
 import fcntl
 import json
 import os
+import plistlib
 import re
 import shlex
 import signal
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import iterm2
 
-from agent_hover import activity, agents, bus, commands, marks, quota, remote, reopen, search, sleeps, states, subagents
+from agent_hover import activity, agents, bus, commands, marks, quota, remote, reopen, search, sleeps, states, subagents, wezterm_cli
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, agy_process_info, detect_agent, process_table, seed_record, title_state,
@@ -685,7 +686,7 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
     "reopen" / "reopen_discard" (the panel's reopen line): reopen or forget the sessions open
     before a restart ("sessions": their agent session IDs; none: all). See reopen_tabs.
     A remote row (session "host:tmux-..."): "peek" reads its tmux pane, "raise" see raise_remote."""
-    buried_now = {x.session_id for x in app.buried_sessions}
+    buried_now = {x.session_id for x in app.buried_sessions} if app is not None else set()
     hidden = {} if hidden is None else hidden
     pins = load_pins() if pins is None else pins
     for f in pending_requests():
@@ -704,17 +705,19 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
             elif req["action"] == "peek":
                 write_peek_lines(sid, (await asyncio.to_thread(host.peek, row["pane"]))[-PEEK_LINES:])
             else:
-                await raise_remote(app, host, row, {} if remote_tabs is None else remote_tabs)
-                last_focus[sid] = time.time()
-            continue
-        if req.get("action") == "peek" and sid:
-            await write_peek(app, sid)
+                if await raise_remote(app, host, row, {} if remote_tabs is None else remote_tabs):
+                    last_focus[sid] = time.time()
             continue
         if req.get("action") in ("pin", "unpin") and sid:
             (pins.add if req["action"] == "pin" else pins.discard)(sid)
             if req["action"] == "pin":
                 hidden.pop(sid, None)  # a pinned tab shows again
             log(req["action"], session=sid)
+            continue
+        if app is None:
+            continue
+        if req.get("action") == "peek" and sid:
+            await write_peek(app, sid)
             continue
         if req.get("action") == "hide" and sid and not far:
             rec = states.read_state(sid) or {}
@@ -910,6 +913,7 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
 
 
 REMOTE_VAR = "user.remoteTmux"  # on a local tab that the daemon opened for a remote tmux session
+WZ_PROBE_S = 15.0  # throttle SSH client probes for untagged focused WezTerm ssh panes
 
 
 async def remote_tag(session, remote_tabs):
@@ -923,8 +927,10 @@ async def remote_tag(session, remote_tabs):
 
 
 async def attached_tab(app, host, tmux_session):
-    """The local tab whose ssh is the connection of a tmux client of this session on the host
+    """The local iTerm2 tab whose ssh is the connection of a tmux client of this session on the host
     (any tab, also one the person opened), or None. See remote.match_tab."""
+    if app is None:
+        return None
     clients = await asyncio.to_thread(host.clients)
     if not any(c[0] == tmux_session for c in clients):
         return None
@@ -941,46 +947,383 @@ async def attached_tab(app, host, tmux_session):
     return next((s for s, t in ttys.items() if tty and t == tty), None)
 
 
+def _host_transports(host):
+    """Executable names that can hold a live remote connection for `host` (`ssh`, `mosh-client`, ...)."""
+    names = {"ssh"}
+    if getattr(host, "user_connect", None):
+        names.add(Path(host.user_connect[0]).name)
+    attach = getattr(host, "attach", None)
+    if isinstance(attach, str) and attach.strip():
+        try:
+            first = shlex.split(attach)[0]
+        except ValueError:
+            first = attach.split()[0]
+        if first:
+            names.add(Path(first).name)
+    if "mosh" in names:
+        names.add("mosh-client")
+    return names
+
+
+async def _attached_remote_target(app, host, tmux_session, wz_panes):
+    """Find `('wezterm', WezPane)` or `('iterm2', Session)` attached to `host` `tmux_session`,
+    plus `(host_in_wezterm, all_attached_sessions_or_None, other_matched_ttys)`."""
+    snap_fn = getattr(host, "client_snapshot", None)
+    if callable(snap_fn):
+        clients, unidentified = await asyncio.to_thread(snap_fn)
+    else:
+        clients, unidentified = await asyncio.to_thread(host.clients), set()
+    all_attached = None if unidentified is None else ({c[0] for c in clients} | set(unidentified))
+    iterm_ttys = {}
+    if app is not None:
+        for w in app.terminal_windows:
+            for t in w.tabs:
+                for s in t.sessions:
+                    try:
+                        tty_val = await s.async_get_variable("tty")
+                        if tty_val:
+                            iterm_ttys[s] = tty_val
+                    except Exception:  # noqa: BLE001 - a closed session
+                        pass
+    wz_ttys = {p: p.tty for p in wz_panes if p.tty}
+    if not iterm_ttys and not wz_ttys:
+        return None, False, all_attached, set()
+    # Query all local ssh ttys (`None`) so ControlMaster age disambiguation sees every terminal's ssh.
+    local = await asyncio.to_thread(remote.local_ssh_ends, None)
+    if not clients or not local:
+        return None, False, all_attached, set()
+    by_sess = {sess: remote.match_tabs(clients, local, sess) for sess in {c[0] for c in clients}}
+    other_matched = {t for sess, ttys in by_sess.items() if sess != tmux_session for t in ttys}
+    wz_tty_set = set(wz_ttys.values())
+    host_in_wezterm = bool(wz_tty_set) and any(t in wz_tty_set for ttys in by_sess.values() for t in ttys)
+    matched_ttys = by_sess.get(tmux_session) or []
+    if not matched_ttys:
+        return None, host_in_wezterm, all_attached, other_matched
+    wz_hit = next((("wezterm", p) for t in matched_ttys for p, pt in wz_ttys.items() if pt == t), None)
+    it_hit = next((("iterm2", s) for t in matched_ttys for s, st in iterm_ttys.items() if st == t), None)
+    pref = getattr(host, "terminal", "auto")
+    if pref == "iterm2":
+        return it_hit or wz_hit, host_in_wezterm, all_attached, other_matched
+    return wz_hit or it_hit, host_in_wezterm, all_attached, other_matched
+
+
+def _tagged_pane_disposition(job, tty, host, tmux_session, all_attached, other_matched_ttys):
+    """Classify an unattached tagged pane: `'reconnect'` (plain shell), `'select'` (NAT, proxy, or
+    custom transport while `tmux_session` still has an attached client), or `'stale'` (unrelated
+    foreground app, zero attached clients for `tmux_session`, or positively matched elsewhere)."""
+    if job in remote.SHELLS:
+        return "reconnect"
+    if job not in _host_transports(host):
+        return "stale"
+    if all_attached is not None and tmux_session not in all_attached:
+        return "stale"
+    if tty and tty in other_matched_ttys:
+        return "stale"
+    return "select"
+
+
+def new_wz_focus_state():
+    return {"verified_pids": {}, "probed_at": {}, "in_flight": set(), "tasks": set()}
+
+
+async def cancel_wz_focus_tasks(wz_state):
+    tasks = list((wz_state or {}).get("tasks") or ())
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if isinstance(wz_state, dict):
+        wz_state.get("tasks", set()).clear()
+        wz_state.get("in_flight", set()).clear()
+
+
+async def _probe_wezterm_ssh(sid, tty, fg_pid, hosts, remote_tabs, wz_state, probe_ts=None):
+    """Background SSH probe: verify or update which `host:tmux_session` a focused WezTerm ssh pane attaches to."""
+    try:
+        verified_at = time.time() if probe_ts is None else probe_ts
+        local = await asyncio.to_thread(remote.local_ssh_ends, None)
+        matched_tag = None
+        old_host, _, old_sess = remote_tabs.get(sid, "").partition(":")
+        old_all_attached = "unprobed"
+        online_hosts = [h for h in hosts if getattr(h, "online", True) or getattr(h, "ts", 0.0) == 0.0]
+        for h in online_hosts:
+            snap_fn = getattr(h, "client_snapshot", None)
+            if callable(snap_fn):
+                clients, unidentified = await asyncio.to_thread(snap_fn)
+            else:
+                clients, unidentified = await asyncio.to_thread(h.clients), set()
+            if h.name == old_host:
+                old_all_attached = None if unidentified is None else ({c[0] for c in clients} | set(unidentified))
+            if tty in local:
+                for tmux_session in sorted({c[0] for c in clients}):
+                    if tty in remote.match_tabs(clients, local, tmux_session):
+                        matched_tag = f"{h.name}:{tmux_session}"
+                        break
+            if matched_tag:
+                break
+        cur_pid, _ = await asyncio.to_thread(wezterm_cli.tty_foreground_process, tty)
+        if cur_pid != fg_pid:
+            return
+        if matched_tag:
+            changed = remote_tabs.get(sid) != matched_tag
+            remote_tabs[sid] = matched_tag
+            if changed:
+                wezterm_cli.save_remote_tabs(remote_tabs)
+                host_name, _, sess_name = matched_tag.partition(":")
+                log("remote_wezterm_attach_detected", host=host_name, tmux_session=sess_name, tab=sid)
+            wz_state["verified_pids"][sid] = (fg_pid, verified_at)
+        elif old_host and isinstance(old_all_attached, set):
+            if old_sess in old_all_attached:
+                # NAT or ProxyCommand: endpoint match was inconclusive, but `old_sess` is attached on `old_host`.
+                wz_state["verified_pids"][sid] = (fg_pid, verified_at)
+            else:
+                # `old_host` confirmed zero clients are attached to `old_sess`: drop the stale tag.
+                wz_state["verified_pids"].pop(sid, None)
+                remote_tabs.pop(sid, None)
+                wezterm_cli.save_remote_tabs(remote_tabs)
+        else:
+            wz_state["verified_pids"].pop(sid, None)
+    finally:
+        wz_state["in_flight"].discard(sid)
+
+
+async def wezterm_focus_tag(hosts, remote_tabs, wz_state, now, background=True):
+    """Return `'host:tmux_session'` when WezTerm is frontmost on a verified remote ssh pane, else ''.
+
+    Never blocks the 1 s daemon tick on `h.clients()`: unverified or expired foreground `ssh` PIDs
+    are probed in a background task (`background=False` runs inline for deterministic unit tests).
+    """
+    if not hosts:
+        return ""
+    if "verified_pids" not in wz_state:
+        wz_state.update(new_wz_focus_state())
+    sock, gui_pid = wezterm_cli.gui_socket_and_pid()
+    if sock is None or gui_pid is None:
+        wezterm_cli.prune_remote_tabs(remote_tabs)
+        wz_state["verified_pids"].clear()
+        return ""
+    if not await asyncio.to_thread(wezterm_cli.is_frontmost):
+        return ""
+    wz_panes, focused_sid, _, _ = await wezterm_cli.snapshot(sock_info=(sock, gui_pid))
+    live_sids = {p.sid for p in wz_panes}
+    if live_sids:
+        wezterm_cli.prune_remote_tabs(remote_tabs, live_sids)
+        for dead in [k for k in wz_state["verified_pids"] if k not in live_sids]:
+            wz_state["verified_pids"].pop(dead, None)
+    if not focused_sid:
+        return ""
+    pane = next((p for p in wz_panes if p.sid == focused_sid), None)
+    if pane is None or not pane.tty:
+        return ""
+    fg_pid, job = await asyncio.to_thread(wezterm_cli.tty_foreground_process, pane.tty)
+    if not job or job in remote.SHELLS:
+        wz_state["verified_pids"].pop(pane.sid, None)
+        return ""  # disconnected local shell: keep tag for re-attach, do not report focus
+    remote_cmds = {cmd for h in hosts for cmd in _host_transports(h)}
+    if job not in remote_cmds or fg_pid is None:
+        wz_state["verified_pids"].pop(pane.sid, None)
+        return ""  # local editor/tool in a previously tagged pane: not viewing remote tmux
+    tag = remote_tabs.get(pane.sid, "")
+    ver = wz_state["verified_pids"].get(pane.sid)
+    ver_pid, ver_ts = ver if isinstance(ver, tuple) and len(ver) == 2 else (ver, 0.0)
+    if tag and ver_pid == fg_pid and now - ver_ts < WZ_PROBE_S:
+        return tag
+    if job != "ssh":
+        if not tag:
+            return ""
+        tag_host = next((h for h in hosts if h.name == tag.partition(":")[0]), None)
+        return tag if (tag_host is not None and job in _host_transports(tag_host)) else ""
+    probe_key = (pane.sid, fg_pid)
+    can_probe = pane.sid not in wz_state["in_flight"] and now - wz_state["probed_at"].get(probe_key, 0.0) >= WZ_PROBE_S
+    if can_probe:
+        wz_state["probed_at"][probe_key] = now
+        wz_state["in_flight"].add(pane.sid)
+        if not background:
+            await _probe_wezterm_ssh(pane.sid, pane.tty, fg_pid, hosts, remote_tabs, wz_state, probe_ts=now)
+            ver2 = wz_state["verified_pids"].get(pane.sid)
+            vp2 = ver2[0] if isinstance(ver2, tuple) else ver2
+            return remote_tabs.get(pane.sid, "") if vp2 == fg_pid else ""
+        task = asyncio.create_task(_probe_wezterm_ssh(pane.sid, pane.tty, fg_pid, hosts, remote_tabs, wz_state, probe_ts=now))
+        wz_state["tasks"].add(task)
+        task.add_done_callback(wz_state["tasks"].discard)
+    # Never report an expired tag while background revalidation is in flight or throttled.
+    return ""
+
+
 async def raise_remote(app, host, row, remote_tabs):
-    """A click on a remote row. A local tab already attached to that host and tmux session (found
-    by its ssh connection, or opened here before): select the row's window and pane there (tmux),
-    or attach again if the connection ended. Else a new tab in the front window that runs the
-    host's "attach" command."""
+    """A click on a remote row. A local tab (WezTerm or iTerm2) already attached to that host and
+    tmux session (found by its ssh connection, or opened here before): select the row's window and
+    pane there (tmux), or attach again if the connection ended. Else open a new tab in the target
+    terminal (`host.terminal`: 'wezterm', 'iterm2', or 'auto') and run the host's attach command.
+    Returns True when the tab was raised/activated, False on failure."""
     tag = f"{host.name}:{row['tmux_session']}"
-    target = await attached_tab(app, host, row["tmux_session"])
-    if target is not None:  # a tab the person attached in: tag it, so focus on it counts as seen
-        if await remote_tag(target, remote_tabs) != tag:
-            await target.async_set_variable(REMOTE_VAR, tag)
-            remote_tabs[target.session_id] = tag
-    for w in app.terminal_windows:
-        for t in w.tabs:
-            for s in t.sessions:
-                if target is None and await remote_tag(s, remote_tabs) == tag:
-                    target = s
+    pref = getattr(host, "terminal", "auto")
+    sock, gui_pid = wezterm_cli.gui_socket_and_pid()
+    sock_info = (sock, gui_pid) if (sock is not None and gui_pid is not None) else None
+    wz_panes, wz_focused_sid, wz_active_ws, wz_gui_pid = await wezterm_cli.snapshot(sock_info=sock_info)
+    if sock_info is None and wz_gui_pid is not None:
+        sock_info = wezterm_cli.socket_for_sid(wezterm_cli.make_sid(wz_gui_pid, 0))
+    live_wz_sids = {p.sid for p in wz_panes}
+    wezterm_cli.prune_remote_tabs(remote_tabs, live_wz_sids)
+
+    target, host_in_wezterm, all_attached, other_matched = await _attached_remote_target(
+        app, host, row["tmux_session"], wz_panes,
+    )
+    target_mode = "select" if target is not None else None
+    if target is not None:
+        kind, obj = target
+        if kind == "wezterm":
+            if remote_tabs.get(obj.sid) != tag:
+                remote_tabs[obj.sid] = tag
+                wezterm_cli.save_remote_tabs(remote_tabs)
+        elif await remote_tag(obj, remote_tabs) != tag:
+            await obj.async_set_variable(REMOTE_VAR, tag)
+            remote_tabs[obj.session_id] = tag
+
+    if target is None:
+        wz_tagged = None
+        for p in wz_panes:
+            if remote_tabs.get(p.sid) != tag:
+                continue
+            p_job = await asyncio.to_thread(wezterm_cli.tty_foreground_job, p.tty)
+            disp = _tagged_pane_disposition(p_job, p.tty, host, row["tmux_session"], all_attached, other_matched)
+            if disp != "stale":
+                wz_tagged = ("wezterm", p, disp)
+                break
+            remote_tabs.pop(p.sid, None)
+            wezterm_cli.save_remote_tabs(remote_tabs)
+        it_tagged = None
+        if app is not None:
+            for w in app.terminal_windows:
+                for t in w.tabs:
+                    for s in t.sessions:
+                        if it_tagged is None and await remote_tag(s, remote_tabs) == tag:
+                            s_job = await s.async_get_variable("jobName")
+                            try:
+                                s_tty = await s.async_get_variable("tty")
+                            except Exception:  # noqa: BLE001
+                                s_tty = ""
+                            disp = _tagged_pane_disposition(
+                                s_job, s_tty, host, row["tmux_session"], all_attached, other_matched,
+                            )
+                            if disp != "stale":
+                                it_tagged = ("iterm2", s, disp)
+                            else:
+                                await s.async_set_variable(REMOTE_VAR, "")
+                                remote_tabs[s.session_id] = ""
+        chosen = (it_tagged or wz_tagged) if pref == "iterm2" else (wz_tagged or it_tagged)
+        if chosen is not None:
+            target = (chosen[0], chosen[1])
+            target_mode = chosen[2]
+
     command = host.attach_command(row)
     if target is not None:
-        if await target.async_get_variable("jobName") in remote.SHELLS:
-            if command:  # the connection ended: attach again in the same tab
-                await target.async_send_text(command + "\n")
+        kind, obj = target
+        if kind == "wezterm":
+            bound_sock = sock_info if (sock_info and sock_info[1] == obj.gui_pid) else wezterm_cli.socket_for_sid(obj.sid)
+            if bound_sock is None:
+                log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                    why="wezterm gui gone", tab=obj.sid, terminal="wezterm")
+                return False
+            if target_mode == "reconnect":
+                if not command:
+                    log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                        why="no attach command", tab=obj.sid, terminal="wezterm")
+                    return False
+                if not await wezterm_cli.send_text(obj.pane_id, command + "\n",
+                                                   sock_info=bound_sock, require_socket=True):
+                    log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                        why="wezterm send-text failed", tab=obj.sid, terminal="wezterm")
+                    return False
+            else:
+                if await asyncio.to_thread(host.select, row["pane"]) is False:
+                    log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                        why="remote select failed", tab=obj.sid, terminal="wezterm")
+                    return False
+            if not await wezterm_cli.activate_pane(obj.pane_id, sock_info=bound_sock, require_socket=True):
+                log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                    why="wezterm activate-pane failed", tab=obj.sid, terminal="wezterm")
+                return False
+            log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=obj.sid, terminal="wezterm")
+            return True
+        if target_mode == "reconnect":
+            if not command:
+                log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                    why="no attach command", tab=obj.session_id, terminal="iterm2")
+                return False
+            await obj.async_send_text(command + "\n")
         else:
-            await asyncio.to_thread(host.select, row["pane"])
-    elif command:
-        window = app.current_terminal_window
-        if window is not None:
-            target = (await window.async_create_tab()).current_session
-        else:
-            window = await iterm2.Window.async_create(app.connection)
-            target = window.current_tab.current_session
-        await target.async_set_variable(REMOTE_VAR, tag)
-        remote_tabs[target.session_id] = tag
-        await asyncio.sleep(0.5)  # let the new shell start, so it reads the typed text at its prompt
-        await target.async_send_text(command + "\n")
-    else:
+            if await asyncio.to_thread(host.select, row["pane"]) is False:
+                log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                    why="remote select failed", tab=obj.session_id, terminal="iterm2")
+                return False
+        await obj.async_activate(select_tab=True, order_window_front=True)
+        await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
+        log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=obj.session_id, terminal="iterm2")
+        return True
+
+    if not command:
         log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="no attach command")
-        return
-    await target.async_activate(select_tab=True, order_window_front=True)
+        return False
+
+    if pref == "wezterm" or app is None:
+        use_wezterm = True
+    elif pref == "iterm2":
+        use_wezterm = False
+    else:
+        wz_has_host = host_in_wezterm or any(
+            remote_tabs.get(sid, "").startswith(f"{host.name}:") for sid in live_wz_sids
+        )
+        wz_front = bool(wz_gui_pid) and await asyncio.to_thread(wezterm_cli.is_frontmost)
+        use_wezterm = bool(wz_has_host or wz_front)
+
+    if use_wezterm:
+        focused_wp = next((p for p in wz_panes if p.sid == wz_focused_sid and p.workspace == wz_active_ws), None)
+        any_vis = focused_wp or next((p for p in wz_panes if p.workspace == wz_active_ws), None)
+        win_id = any_vis.window_id if any_vis is not None else None
+        spawned = await wezterm_cli.spawn_tab(window_id=win_id, workspace=wz_active_ws, sock_info=sock_info)
+        if spawned is not None:
+            new_sid, new_pane_id = spawned
+            await asyncio.sleep(0.5)  # let the new shell start, so it reads the typed text at its prompt
+            bound_new = (sock_info if (sock_info and wezterm_cli.parse_sid(new_sid)
+                                       and sock_info[1] == wezterm_cli.parse_sid(new_sid)[0]
+                                       and wezterm_cli.pid_alive(sock_info[1]))
+                         else wezterm_cli.socket_for_sid(new_sid))
+            if bound_new is None:
+                log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                    why="wezterm gui gone", tab=new_sid, terminal="wezterm")
+                return False
+            if not await wezterm_cli.send_text(new_pane_id, command + "\n",
+                                               sock_info=bound_new, require_socket=True):
+                log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                    why="wezterm send-text failed", tab=new_sid, terminal="wezterm")
+                return False
+            remote_tabs[new_sid] = tag
+            wezterm_cli.save_remote_tabs(remote_tabs)
+            if not await wezterm_cli.activate_pane(new_pane_id, sock_info=bound_new, require_socket=True):
+                log("remote_raise", host=host.name, pane=row["pane"], ok=False,
+                    why="wezterm activate-pane failed", tab=new_sid, terminal="wezterm")
+                return False
+            log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=new_sid, terminal="wezterm")
+            return True
+        if app is None or pref == "wezterm":
+            log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="wezterm spawn failed")
+            return False
+
+    window = app.current_terminal_window
+    if window is not None:
+        it_target = (await window.async_create_tab()).current_session
+    else:
+        window = await iterm2.Window.async_create(app.connection)
+        it_target = window.current_tab.current_session
+    await it_target.async_set_variable(REMOTE_VAR, tag)
+    remote_tabs[it_target.session_id] = tag
+    await asyncio.sleep(0.5)  # let the new shell start, so it reads the typed text at its prompt
+    await it_target.async_send_text(command + "\n")
+    await it_target.async_activate(select_tab=True, order_window_front=True)
     await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
-    log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=target.session_id)
+    log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=it_target.session_id, terminal="iterm2")
+    return True
 
 
 def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at, notified, notify_reset):
@@ -1032,7 +1375,35 @@ async def restore_all(app):
         save_buried(buried)
 
 
-async def run(conn, args):
+def new_remote_runtime(shared_hosts=False):
+    return {"done": {}, "notified": set(), "last_focus": {}, "hosts": None, "shared_hosts": bool(shared_hosts)}
+
+
+def _acquire_remote_hosts(rt):
+    """Return `(hosts, owns_hosts)`. When `rt['shared_hosts']` is True (`run_reconnecting`),
+    hosts start once and keep scanning across mode transitions and failed iTerm2 connect retries."""
+    if rt is not None and rt.get("shared_hosts"):
+        if rt.get("hosts") is None:
+            hosts = remote.load_hosts(states.load_config(), log=log)
+            for h in hosts:
+                h.start()
+            rt["hosts"] = hosts
+        return rt["hosts"], False
+    hosts = remote.load_hosts(states.load_config(), log=log)
+    for h in hosts:
+        h.start()
+    return hosts, True
+
+
+def stop_remote_runtime(rt):
+    hosts = (rt or {}).get("hosts")
+    if hosts:
+        for h in hosts:
+            h.stop()
+        rt["hosts"] = None
+
+
+async def run(conn, args, remote_rt=None):
     app = await iterm2.async_get_app(conn)
     if args.restore:
         await restore_all(app)
@@ -1051,8 +1422,13 @@ async def run(conn, args):
     # Last focus and state start of each tab, from before a restart (activity.py): a tab with
     # them keeps its real last activity, so a restart does not make every tab look recent.
     saved_focus, saved_since = activity.load(started)
-    known = set(saved_focus)
-    last_focus, pinned, last_sig = dict(saved_focus), {}, None
+    rt = new_remote_runtime() if remote_rt is None else remote_rt
+    merged_focus = dict(saved_focus)
+    for k, ts_val in rt["last_focus"].items():
+        if ts_val > merged_focus.get(k, 0.0):
+            merged_focus[k] = ts_val
+    known = set(merged_focus)
+    last_focus, pinned, last_sig = merged_focus, {}, None
     activity_ts = started
     # Pins and hides, saved by tab and agent session: they come back after an iTerm2 restore.
     pins = load_pins()
@@ -1087,10 +1463,10 @@ async def run(conn, args):
     update = load_update() if update_on else {}
     update_ts = update.get("checked", 0.0) if isinstance(update.get("checked"), (int, float)) else 0.0
     seed_checked, seed_ts = {}, 0.0
-    hosts = remote.load_hosts(states.load_config(), log=log)  # config.json "remote": none by default
-    remote_tabs, remote_done, remote_notified = {}, {}, set()
-    for h in hosts:
-        h.start()
+    hosts, owns_hosts = _acquire_remote_hosts(rt)
+    remote_tabs = wezterm_cli.load_remote_tabs()
+    remote_done, remote_notified = rt["done"], rt["notified"]
+    wz_focus = new_wz_focus_state()
     bus_tasks = set()
     bus_notice = [None]
     log("start", apply=args.apply, n=cfg.n_active, cap_grace_s=cfg.cap_grace_s, idle_park_s=cfg.idle_park_s,
@@ -1410,8 +1786,15 @@ async def run(conn, args):
                 quota.prune_status(now)
                 states.prune_codex_subagents(now)
                 quotas = row_quotas(listed, recs, statuses, models, codex_q)
-            focus_tag = (await remote_tag(app.get_session_by_id(focus.session), remote_tabs)
-                         if hosts and focus.session and focus.app_active and app.get_session_by_id(focus.session) else "")
+            if hosts:
+                if focus.session and focus.app_active and app.get_session_by_id(focus.session):
+                    focus_tag = await remote_tag(app.get_session_by_id(focus.session), remote_tabs)
+                elif not focus.app_active:
+                    focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
+                else:
+                    focus_tag = ""
+            else:
+                focus_tag = ""
             orders = tab_order([w.window_id for w in windows(app)],
                                {sid: (w.window_id, i, [x.session_id for x in t.all_sessions].index(sid))
                                 for sid, (w, t, _, i) in where.items()}, ours)
@@ -1486,8 +1869,11 @@ async def run(conn, args):
                 if stop.is_set() or pending_requests():
                     break
     finally:  # also when run_watched cancels this task: iTerm2 went away
-        for h in hosts:
-            h.stop()
+        await cancel_wz_focus_tasks(wz_focus)
+        if owns_hosts:
+            for h in hosts:
+                h.stop()
+        rt["last_focus"].update(last_focus)
         try:  # the next start (an update, a restart) goes on with these times
             activity.save(last_focus, since, time.time())
         except OSError:
@@ -1506,11 +1892,13 @@ def connection_closed(conn):
     return ws is None or ws.closed
 
 
-async def run_watched(conn, args):
+async def run_watched(conn, args, remote_rt=None):
     """Run run() and watch the websocket. When iTerm2 quits (or the connection drops), the
     library's reader task dies and every pending API call waits forever: run() would hang with
     a live pid. So cancel run() then, and return LOST: main() connects again."""
-    task = asyncio.ensure_future(run(conn, args))
+    sig_params = run.__code__.co_varnames[:run.__code__.co_argcount] if hasattr(run, "__code__") else ()
+    coro = run(conn, args, remote_rt=remote_rt) if "remote_rt" in sig_params else run(conn, args)
+    task = asyncio.ensure_future(coro)
     while not task.done():
         await asyncio.wait({task}, timeout=WATCH_S)
         if not task.done() and connection_closed(conn):
@@ -1583,13 +1971,174 @@ def start_login_watch():
     return t
 
 
+ITERM_RETRY_COOLDOWN_S = 5.0  # while remote_only runs, pause this long after a failed iTerm2 API connect
+
+
+def iterm2_running():
+    """True when the local iTerm2 application process is currently running.
+
+    macOS `pgrep` hides ancestor processes unless `-a` is passed (matters when `./run.sh start`
+    is launched from inside an iTerm2 tab).
+    """
+    try:
+        return subprocess.run(["pgrep", "-a", "-x", "iTerm2"], capture_output=True, timeout=2).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def iterm2_api_enabled(home=None):
+    """True when iTerm2's Python API (`EnableAPIServer`) is enabled and its Unix socket exists."""
+    base = Path(home) if home is not None else wezterm_cli.real_home()
+    pref = base / "Library" / "Preferences" / "com.googlecode.iterm2.plist"
+    try:
+        data = plistlib.loads(pref.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return True  # unreadable prefs: let a single connect attempt check
+    if not isinstance(data, dict) or not data.get("EnableAPIServer"):
+        return False
+    sock = base / "Library" / "Application Support" / "iTerm2" / "private" / "socket"
+    return sock.exists()
+
+
+def iterm2_connectable():
+    return iterm2_running() and iterm2_api_enabled()
+
+
+def try_run_iterm2_once(args, runner=None, remote_rt=None):
+    """Run one non-retrying iTerm2 connection attempt.
+
+    Returns `(True, result)` if the connection ran (`result == LOST` when iTerm2 later closed,
+    else normal stop), or `(False, None)` immediately if iTerm2 refused/failed to connect so
+    `run_remote_only` can keep remote monitoring alive without blocking.
+    """
+    conn = iterm2.Connection()
+    try:
+        fn = runner or (lambda c: conn.run_until_complete(c, retry=False))
+        res = fn(lambda c: run_watched(c, args, remote_rt=remote_rt))
+        return True, res
+    except (ConnectionRefusedError, OSError, Exception) as e:  # noqa: BLE001 - fall back to remote_only
+        log("iterm2_connect_deferred", error=repr(e)[:160])
+        return False, None
+    finally:
+        if getattr(conn, "loop", None) is not None and not conn.loop.is_closed():
+            try:
+                conn.loop.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0, remote_rt=None):
+    """Keep remote tmux rows (`gpubox`) and WezTerm interactions live while iTerm2 is unavailable.
+
+    Hands off (`'iterm2-ready'`) once `check_iterm()` is True and `time.monotonic() >= retry_after`;
+    returns `'stopped'` on SIGTERM/SIGINT.
+    """
+    rt = new_remote_runtime() if remote_rt is None else remote_rt
+    hosts, owns_hosts = _acquire_remote_hosts(rt)
+    if not hosts:
+        return "no-hosts"
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    started = time.time()
+    saved_focus, saved_since = activity.load(started)
+    last_focus = dict(saved_focus)
+    for k, ts_val in rt["last_focus"].items():
+        if ts_val > last_focus.get(k, 0.0):
+            last_focus[k] = ts_val
+    remote_done, remote_notified = rt["done"], rt["notified"]
+    activity_ts = started
+    pins = load_pins()
+    slept = sleeps.Sleeps()
+    last_sleep = sleeps.kernel_last_sleep()
+    if last_sleep:
+        slept.add(*last_sleep)
+    slept.observe(started)
+    daemon_cfg = states.load_config().get("daemon")
+    notify_reset = not (isinstance(daemon_cfg, dict) and daemon_cfg.get("notify_limit_reset") is False)
+    update_on = states.load_config().get("update_check") is True
+    update = load_update() if update_on else {}
+    remote_tabs = wezterm_cli.load_remote_tabs()
+    wz_focus = new_wz_focus_state()
+    log("start_remote_only", apply=args.apply, remote=[h.name for h in hosts])
+    try:
+        while not stop.is_set():
+            if time.monotonic() >= retry_after and check_iterm():
+                log("iterm2_detected")
+                return "iterm2-ready"
+            now = time.time()
+            slept.observe(now)
+            if pending_requests():
+                await handle_requests(None, {}, last_focus, hosts, remote_tabs, apply=args.apply, pins=pins)
+            focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
+            far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
+                                         remote_notified, notify_reset)
+            if now - activity_ts > activity.SAVE_S:
+                activity_ts = now
+                rt["last_focus"].update(last_focus)
+                try:
+                    activity.save(last_focus, saved_since, now)
+                except OSError:
+                    pass
+            bus_nodes, bus_remote_raw = bus.load_snapshot(now=now)
+            bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
+            write_panel(far_rows, args.apply, update=bool(update_on and update.get("available")),
+                        asleep=slept.asleep,
+                        bus_leads=bus.live_leads(bus_nodes, bus_remote_raw),
+                        bus_team_names=bus.live_team_names(bus_nodes),
+                        bus_available=bool(bus.bus_cli()),
+                        bus_remote=bus_remote)
+            for _ in range(int(TICK_S / 0.2)):
+                try:
+                    await asyncio.wait_for(stop.wait(), 0.2)
+                except asyncio.TimeoutError:
+                    pass
+                if stop.is_set() or pending_requests():
+                    break
+    finally:
+        await cancel_wz_focus_tasks(wz_focus)
+        if owns_hosts:
+            for h in hosts:
+                h.stop()
+        rt["last_focus"].update(last_focus)
+        try:
+            activity.save(last_focus, saved_since, time.time())
+        except OSError:
+            pass
+    log("stop")
+    return "stopped"
+
+
 def run_reconnecting(args):
-    """Connect to iTerm2 (retry: wait until it runs), run, and connect again when it goes away."""
-    while True:
-        if iterm2.run_until_complete(lambda conn: run_watched(conn, args), retry=True) != LOST:
-            return
-        log("iterm2_lost")
-        time.sleep(WATCH_S)
+    """Connect to iTerm2 (or serve remote hosts via WezTerm while iTerm2 is closed or its API is off)."""
+    retry_after = 0.0
+    remote_rt = new_remote_runtime(shared_hosts=True)
+    try:
+        while True:
+            has_remote = bool(remote_rt.get("hosts")) or bool(
+                remote.load_hosts(states.load_config(), log=lambda *a, **k: None)
+            )
+            if not has_remote:
+                if iterm2.run_until_complete(lambda conn: run_watched(conn, args, remote_rt=remote_rt), retry=True) != LOST:
+                    return
+                log("iterm2_lost")
+                time.sleep(WATCH_S)
+                continue
+            if time.monotonic() < retry_after or not iterm2_connectable():
+                if asyncio.run(run_remote_only(args, retry_after=retry_after, remote_rt=remote_rt)) == "stopped":
+                    return
+                retry_after = 0.0
+            connected, res = try_run_iterm2_once(args, remote_rt=remote_rt)
+            if not connected:
+                retry_after = time.monotonic() + ITERM_RETRY_COOLDOWN_S
+                continue
+            if res != LOST:
+                return
+            log("iterm2_lost")
+            time.sleep(WATCH_S)
+    finally:
+        stop_remote_runtime(remote_rt)
 
 
 DAEMON_DEFAULTS = {"n":("n_active", 5), "cap_grace_min": ("cap_grace_min", 5.0), "idle_min": ("idle_min", 20.0),
