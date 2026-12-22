@@ -33,6 +33,7 @@ import argparse
 import json
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import threading
@@ -244,7 +245,10 @@ for p in $(tmux list-clients -F '#{client_pid}' 2>/dev/null); do
     q=$pp
   done
   echo "$p $(ps -o etimes= -p $q | tr -d ' ') $(tr '\0' '\n' < /proc/$p/environ | grep '^SSH_CONNECTION=')"
-done"""
+done
+echo @@section self
+echo "$SSH_CONNECTION"
+"""
 AGE_SLACK_S = 10.0  # a local ssh and the remote session it started: ages this close
 
 
@@ -284,6 +288,23 @@ def parse_clients_detail(text):
     identified = [(sessions[pid], *conns[pid]) for pid in sessions if pid in conns]
     unidentified = {sessions[pid] for pid in sessions if pid not in conns}
     return identified, unidentified
+
+
+def parse_seen_ip(text):
+    """The address that the host sees this Mac's own query come from (CLIENTS_SCRIPT), or ""."""
+    _, found, rest = text.partition(f"{MARK} self\n")
+    return rest.split()[0] if found and rest.split() else ""
+
+
+def is_local_ip(ip):
+    """True when `ip` is an address of this Mac (no NAT or proxy between it and who saw it)."""
+    try:
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.bind((ip, 0))  # only a local address can be bound; sends nothing
+        return bool(ip)
+    except (OSError, UnicodeError):
+        return False
 
 
 def parse_clients(text):
@@ -384,6 +405,27 @@ def match_tabs(clients, local, tmux_session):
         if tty and tty not in out:
             out.append(tty)
     return out
+
+
+def runs_elsewhere(host, tty, clients, unidentified, local, tmux_session):
+    """True when the ssh on `tty` is proven not to show `tmux_session`, although the session has a
+    client: for example the pane went on to another host, and a phone is attached to the session.
+
+    False means "not proven": behind NAT or a proxy the host sees another address than the local
+    ssh has, so no match says nothing there."""
+    ends = local.get(tty)
+    ours = [c for c in clients if c[0] == tmux_session]
+    if not ends or not ours or tmux_session in (unidentified or ()):
+        return False
+    matched = match_tabs(clients, local, tmux_session)
+    if tty in matched:
+        return False
+    if len(matched) == len(ours):
+        return True  # each client of the session runs in another local tab
+    # The host sees this Mac's own address, and the pane uses the same route: the pane's
+    # connection would be in the list. A custom "attach" can take another route.
+    direct = host.attach == host.default_attach() and is_local_ip(host.seen_ip)
+    return direct and not any((ip, port) in ends for _, ip, port, _ in ours)
 
 
 def match_tab(clients, local, tmux_session):
@@ -754,6 +796,7 @@ class Host:
         self.interval = float(interval) if isinstance(interval, (int, float)) and interval >= 1 else 5.0
         self.log = log or (lambda kind, **kw: None)
         self.rows, self.ts, self.online = {}, 0.0, False
+        self.seen_ip = ""  # this Mac's address as the host sees it (client_snapshot)
         self.models, self.models_ts = {}, 0.0  # agent session -> model
         self.lock = threading.Lock()
         self.stopped = threading.Event()
@@ -871,6 +914,7 @@ class Host:
         code, out = self.run(CLIENTS_SCRIPT, timeout=10)
         if code != 0:
             return [], None
+        self.seen_ip = parse_seen_ip(out)
         return parse_clients_detail(out)
 
     def attach_command(self, row):
