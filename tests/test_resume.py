@@ -1,6 +1,7 @@
 import asyncio
 
 from agent_hover import daemon
+from agent_hover.backends.iterm2_backend import ITerm2Backend
 
 SID = "65684c64-134b-42bc-814e-74fef75929bf"
 
@@ -25,6 +26,8 @@ class FakeTab:
 
 
 class FakeWindow:
+    window_id = "W"
+
     def __init__(self):
         self.tabs = []
 
@@ -45,7 +48,7 @@ def run(req, monkeypatch):
     real_sleep = asyncio.sleep
     monkeypatch.setattr(daemon.asyncio, "sleep", lambda s: real_sleep(0))
     app = FakeApp()
-    asyncio.run(daemon.open_resume_tab(app, req))
+    asyncio.run(daemon.open_resume_tab(ITerm2Backend(app), req))
     return app.current_terminal_window.tabs
 
 

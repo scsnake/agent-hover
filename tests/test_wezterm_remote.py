@@ -8,6 +8,8 @@ import types
 import pytest
 
 from agent_hover import daemon, remote, wezterm_cli
+from agent_hover.backends import iterm2_backend
+from agent_hover.backends.iterm2_backend import ITerm2Backend
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +166,8 @@ class FakeITermSession:
 
 
 class FakeITermWindow:
+    window_id = "W"
+
     def __init__(self, sessions=()):
         self.tabs = [types.SimpleNamespace(sessions=list(sessions))] if sessions else []
         self.created = []
@@ -228,13 +232,13 @@ def test_raise_remote_selects_existing_wezterm_ssh_tab_and_respects_preference(t
     app = FakeITermApp([it_sess])
     remote_tabs = {}
     # Default "auto" prefers WezTerm when attached.
-    ok = asyncio.run(daemon.raise_remote(app, host, {"pane": "%4", "window": "3", "tmux_session": "a"}, remote_tabs))
+    ok = asyncio.run(daemon.raise_remote(ITerm2Backend(app), host, {"pane": "%4", "window": "3", "tmux_session": "a"}, remote_tabs))
     assert ok is True and selected == ["%4"] and activated == [0] and not it_sess.activated
 
     # Explicit "iterm2" preference selects the attached iTerm2 tab even when WezTerm is also attached.
     host.terminal = "iterm2"
     activated.clear()
-    ok2 = asyncio.run(daemon.raise_remote(app, host, {"pane": "%4", "window": "3", "tmux_session": "a"}, remote_tabs))
+    ok2 = asyncio.run(daemon.raise_remote(ITerm2Backend(app), host, {"pane": "%4", "window": "3", "tmux_session": "a"}, remote_tabs))
     assert ok2 is True and it_sess.activated is True and activated == []
 
 
@@ -276,7 +280,7 @@ def test_raise_remote_reattaches_spawns_and_ignores_stale_quit_wezterm_tags(tmp_
     monkeypatch.setattr(host, "clients", list)
     monkeypatch.setattr(wezterm_cli, "tty_foreground_job", lambda tty: "-zsh")
     remote_tabs = {"wz-65289-0": "gpubox:a"}
-    assert asyncio.run(daemon.raise_remote(FakeITermApp(), host, {"pane": "%4", "window": "3", "tmux_session": "a"}, remote_tabs)) is True
+    assert asyncio.run(daemon.raise_remote(ITerm2Backend(FakeITermApp()), host, {"pane": "%4", "window": "3", "tmux_session": "a"}, remote_tabs)) is True
     assert len(sent) == 1 and sent[0][0] == 0 and "tmux attach -t %4" in sent[0][1] and sent[0][2] is False
     assert activated == [0]
 
@@ -286,7 +290,7 @@ def test_raise_remote_reattaches_spawns_and_ignores_stale_quit_wezterm_tags(tmp_
     monkeypatch.setattr(host, "clients", lambda: [("a", "10.0.0.2", 55000, 120.0)])
     monkeypatch.setattr(remote, "local_ssh_ends", lambda ttys=None: {"/dev/ttys018": {("10.0.0.2", 55000): 121.0}})
     monkeypatch.setattr(wezterm_cli, "tty_foreground_job", lambda tty: "ssh")
-    assert asyncio.run(daemon.raise_remote(FakeITermApp(), host, {"pane": "%9", "window": "1", "tmux_session": "b"}, remote_tabs)) is True
+    assert asyncio.run(daemon.raise_remote(ITerm2Backend(FakeITermApp()), host, {"pane": "%9", "window": "1", "tmux_session": "b"}, remote_tabs)) is True
     assert spawned_calls == [(7, "default")]
     assert remote_tabs["wz-65289-5"] == "gpubox:b"
 
@@ -295,7 +299,7 @@ def test_raise_remote_reattaches_spawns_and_ignores_stale_quit_wezterm_tags(tmp_
     spawned_calls.clear()
     monkeypatch.setattr(host, "clients", list)
     app = FakeITermApp()
-    assert asyncio.run(daemon.raise_remote(app, host, {"pane": "%9", "window": "1", "tmux_session": "b"}, remote_tabs)) is True
+    assert asyncio.run(daemon.raise_remote(ITerm2Backend(app), host, {"pane": "%9", "window": "1", "tmux_session": "b"}, remote_tabs)) is True
     assert spawned_calls == []
     assert len(app.win.created) == 1  # opened in iTerm2 instead of relaunching quit WezTerm
     assert not any(k.startswith("wz-") for k in remote_tabs)
@@ -475,8 +479,8 @@ def test_pass2_shared_controlmaster_and_stale_vim_tag_and_socket_binding(tmp_pat
     })
     wp = _make_wz_pane(0, "/dev/ttys018", win_id=2)
     it_sess = FakeITermSession("IT-1", "/dev/ttys003", "ssh")
-    hit, host_in_wz, _, _ = asyncio.run(daemon._attached_remote_target(FakeITermApp([it_sess]), host, "a", [wp]))
-    assert hit == ("iterm2", it_sess) and host_in_wz is False
+    hit, host_in_wz, _, _ = asyncio.run(daemon._attached_remote_target(ITerm2Backend(FakeITermApp([it_sess])), host, "a", [wp]))
+    assert hit == ("iterm2", "IT-1") and host_in_wz is False
 
     # Pass-2 P1 #2: unattached tagged WezTerm pane now runs `vim` (not a shell): raise_remote drops stale tag
     # and spawns a new tab instead of calling host.select on the vim pane!
@@ -639,7 +643,7 @@ def test_pass3_missing_socket_custom_transports_bg_expiry_and_select_status(tmp_
     monkeypatch.setattr(mosh_host, "run", lambda script, timeout=10: (0, f"77|~|a\n{remote.MARK} ssh\n"))
     monkeypatch.setattr(remote, "local_ssh_ends", lambda ttys=None: {})
     it_mosh = FakeITermSession("IT-MOSH", "/dev/ttys004", "mosh-client")
-    it_mosh.vars[daemon.REMOTE_VAR] = "moshbox:a"
+    it_mosh.vars[iterm2_backend.TAG_VAR] = "moshbox:a"
     app_mosh = FakeITermApp([it_mosh])
 
     select_ok = [False]
@@ -658,16 +662,16 @@ def test_pass3_missing_socket_custom_transports_bg_expiry_and_select_status(tmp_
     (tmp_path / "requests").mkdir()
     (tmp_path / "requests" / "1.json").write_text(json.dumps({"action": "raise", "session": "moshbox:tmux-1-7"}))
     last_focus, rt_map = {}, {}
-    asyncio.run(daemon.handle_requests(app_mosh, {}, last_focus, hosts=[mosh_host], remote_tabs=rt_map))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(app_mosh), {}, last_focus, hosts=[mosh_host], remote_tabs=rt_map))
     assert selected_panes == ["%7"]
     assert "moshbox:tmux-1-7" not in last_focus
-    assert it_mosh.vars[daemon.REMOTE_VAR] == "moshbox:a"  # tag preserved!
+    assert it_mosh.vars[iterm2_backend.TAG_VAR] == "moshbox:a"  # tag preserved!
     assert app_mosh.win.created == []  # did NOT spawn duplicate tab!
 
     # Second click: host.select succeeds (returns True) -> reuses existing mosh tab and updates last_focus!
     select_ok[0] = True
     (tmp_path / "requests" / "2.json").write_text(json.dumps({"action": "raise", "session": "moshbox:tmux-1-7"}))
-    asyncio.run(daemon.handle_requests(app_mosh, {}, last_focus, hosts=[mosh_host], remote_tabs=rt_map))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(app_mosh), {}, last_focus, hosts=[mosh_host], remote_tabs=rt_map))
     assert selected_panes == ["%7", "%7"] and it_mosh.activated is True
     assert "moshbox:tmux-1-7" in last_focus and app_mosh.win.created == []
 

@@ -174,7 +174,7 @@ def test_hosts_added_while_the_daemon_runs_are_loaded_after_iterm2_quits(monkeyp
         return "stopped"
 
     monkeypatch.setattr(daemon, "run_watched", run_watched)
-    monkeypatch.setattr(daemon.iterm2, "run_until_complete", with_iterm2)
+    monkeypatch.setattr(daemon.iterm2_backend, "run_until_complete", with_iterm2)
     monkeypatch.setattr(daemon, "iterm2_connectable", lambda: False)
     monkeypatch.setattr(daemon, "run_remote_only", remote_only)
     daemon.run_reconnecting(types.SimpleNamespace(apply=True))

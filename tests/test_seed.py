@@ -1,6 +1,7 @@
 import json
 
 from agent_hover import agents, daemon
+from agent_hover.backends.iterm2_backend import ITerm2Backend
 
 SID = "9ff5d09d-0bd1-475d-8291-6345e387acec"
 
@@ -49,11 +50,11 @@ def test_tab_seeded_again_when_its_state_file_is_gone(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon, "claude_session", lambda pid: None)
     app = type("A", (), {"terminal_windows": [Win([Sess("S", 50), Sess("Z", 60, title="zsh", cmd="-zsh")])]})()
     checked = {}
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))
     assert (tmp_path / "S.json").exists() and not (tmp_path / "Z.json").exists()
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))  # the seeded record is kept
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))  # the seeded record is kept
     (tmp_path / "S.json").unlink()  # lost (an old prune deleted the files of idle tabs)
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))
     assert (tmp_path / "S.json").exists()
     assert checked["Z"] == ("no agent", 60)  # a shell tab is not read again until its job changes
 
@@ -80,10 +81,10 @@ def test_hook_record_ends_when_agent_is_gone(tmp_path, monkeypatch):
     rec = {"iterm": "S", "agent": "claude", "state": "idle", "event": "Notification", "ts": time.time() - 5}
     daemon.states.write_state("S", rec)
     checked = {}
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))
     assert daemon.states.read_state("S")["state"] == "idle"  # too fresh: maybe the agent only paused
     daemon.states.write_state("S", {**rec, "ts": time.time() - daemon.AGENT_GONE_S - 5})
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))
     new = daemon.states.read_state("S")
     assert (new["state"], new["event"]) == ("ended", "agent_gone")
 
@@ -99,10 +100,10 @@ def test_codex_app_server_session_end_ends_at_once_when_codex_quit(tmp_path, mon
            "agent_session": SID, "ts": time.time()}
     daemon.states.write_state("S", rec)
     checked = {}
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))
     assert daemon.states.read_state("S") == rec  # the app-server restarted: Codex still runs in the tab
     codex.vars.update(jobPid=81, processTitle="zsh", commandLine="-zsh")  # Codex quit
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))
     new = daemon.states.read_state("S")
     assert (new["state"], new["event"]) == ("ended", "agent_gone")  # no AGENT_GONE_S wait
 
@@ -119,7 +120,7 @@ def test_seeded_record_ends_when_a_restored_tab_runs_a_shell(tmp_path, monkeypat
     daemon.states.write_state("S", {**rec, "agent_session": SID})
     shell = Sess("S", 80, title="zsh", cmd="-zsh")
     app = type("A", (), {"terminal_windows": [Win([shell])]})()
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), {}))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), {}))
     assert daemon.states.read_state("S")["state"] == "ended"
 
 
@@ -133,7 +134,7 @@ def test_seeded_record_kept_while_its_agent_runs(tmp_path, monkeypatch):
     daemon.states.write_state("S", rec)
     app = type("A", (), {"terminal_windows": [Win([Sess("S", 90)])]})()
     checked = {}
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), checked))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), checked))
     assert daemon.states.read_state("S")["state"] == "idle" and checked["S"] == 90
 
 
@@ -145,6 +146,6 @@ def test_buried_agent_tab_is_seeded(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon.states, "STATE_DIR", tmp_path)
     monkeypatch.setattr(daemon, "claude_session", lambda pid: {"pid": pid, "sessionId": SID, "cwd": "/w/x"})
     app = type("A", (), {"terminal_windows": [Win([Sess("V", 50)])], "buried_sessions": [Sess("B", 51)]})()
-    asyncio.run(daemon.seed_agents(app, daemon.states.read_states(), {}))
+    asyncio.run(daemon.seed_agents(ITerm2Backend(app), daemon.states.read_states(), {}))
     assert daemon.states.read_state("B")["agent_session"] == SID
     assert (tmp_path / "V.json").exists()

@@ -2,6 +2,7 @@ import json
 import sqlite3
 
 from agent_hover import bus, daemon
+from agent_hover.backends.iterm2_backend import ITerm2Backend
 
 
 def _make_bus_db(path, nodes=(), tasks=(), with_team_name=False):
@@ -255,7 +256,7 @@ def test_daemon_handles_bus_action_requests(tmp_path, monkeypatch):
     (tmp_path / "requests" / "2.json").write_text(json.dumps({"action": "bus_rename", "session": "S1", "node": "bad", "new_name": "n2"}))
     # Remote bus actions are ignored (remote hosts are read-only).
     (tmp_path / "requests" / "3.json").write_text(json.dumps({"action": "bus_rm", "session": "gpu:tmux-1-1", "node": "ok"}))
-    asyncio.run(daemon.handle_requests(EmptyApp(), {}, {}))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(EmptyApp()), {}, {}))
     assert len(ran) == 1 and ran[0]["new_name"] == "n2"
     assert notices == [("agent-bus action failed", "name taken")]
 
@@ -290,7 +291,7 @@ def test_daemon_runs_bus_actions_in_background_when_bus_tasks_given(tmp_path, mo
     async def go():
         tasks = set()
         (tmp_path / "requests" / "1.json").write_text(json.dumps({"action": "bus_move", "session": "S1", "node": "w1", "lead": "lead"}))
-        await daemon.handle_requests(EmptyApp(), {}, {}, bus_tasks=tasks)
+        await daemon.handle_requests(ITerm2Backend(EmptyApp()), {}, {}, bus_tasks=tasks)
         assert len(tasks) == 1 or started == ["w1"]
         if tasks:
             await asyncio.gather(*tasks)
@@ -443,7 +444,7 @@ def test_daemon_handles_bus_register_and_agy_fallback(tmp_path, monkeypatch):
     (tmp_path / "requests" / "3.json").write_text(json.dumps({"action": "bus_join", "session": "S3", "lead": "lead"}))
     (tmp_path / "requests" / "4.json").write_text(json.dumps({"action": "bus_join", "session": "S4", "lead": "lead"}))
     (tmp_path / "requests" / "5.json").write_text(json.dumps({"action": "bus_lead", "session": "gpu:tmux-1-1"}))
-    asyncio.run(daemon.handle_requests(app, {}, {}, recs=recs))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(app), {}, {}, recs=recs))
 
     assert called == [("bus_lead", "codex", "S1"), ("bus_join", "agy", "S2"), ("bus_join", "agy", "S3"), ("bus_join", "agy", "S4")]
     assert s_codex.sent == []
@@ -573,15 +574,19 @@ def test_send_agy_prompt_enters_insert_mode_for_vim(monkeypatch):
         async def async_send_text(self, text, suppress_broadcast=False):
             sent.append((text, suppress_broadcast))
 
+    class FakeApp:
+        def get_session_by_id(self, sid):
+            return FakeSession()
+
     async def no_sleep(_):
         pass
 
     monkeypatch.setattr(daemon.asyncio, "sleep", no_sleep)
-    asyncio.run(daemon._send_agy_prompt(FakeSession(), "Run cmd", vim_mode=True))
+    asyncio.run(daemon._send_agy_prompt(ITerm2Backend(FakeApp()), "S", "Run cmd", vim_mode=True))
     assert sent == [("\x1b", True), ("i", True), ("Run cmd", True), ("\r", True)]
 
     sent.clear()
-    asyncio.run(daemon._send_agy_prompt(FakeSession(), "Run cmd", vim_mode=False))
+    asyncio.run(daemon._send_agy_prompt(ITerm2Backend(FakeApp()), "S", "Run cmd", vim_mode=False))
     assert sent == [("Run cmd", True), ("\r", True)]
 
 

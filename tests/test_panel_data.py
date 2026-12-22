@@ -1,6 +1,7 @@
 import json
 
 from agent_hover import daemon
+from agent_hover.backends.iterm2_backend import ITerm2Backend
 
 
 def test_clean_name_drops_status_glyphs():
@@ -83,16 +84,16 @@ def test_panel_click_on_idle_tab_is_a_focus_not_a_pin(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon.states, "BURIED_FILE", tmp_path / "buried.json")
     unburied = []
 
-    async def fake_unbury(app, sid, info, keep_selection=True):
+    async def fake_unbury(term, sid, info, keep_selection=True):
         unburied.append((sid, keep_selection))
-        app.buried_sessions = []
+        term.app.buried_sessions = []
         return True
 
-    monkeypatch.setattr(daemon, "unbury", fake_unbury)
+    monkeypatch.setattr(ITerm2Backend, "unbury", fake_unbury)
     (tmp_path / "requests").mkdir()
     (tmp_path / "requests" / "r.json").write_text(json.dumps({"action": "raise", "session": "S", "ts": time.time()}))
     app, ours, last_focus = FakeApp("S"), {"S": {"window": "w1", "index": 0}}, {}
-    asyncio.run(daemon.handle_requests(app, ours, last_focus))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(app), ours, last_focus))
 
     assert unburied == [("S", False)] and app.session.activated and app.app_activated
     assert "S" not in ours and not list((tmp_path / "requests").glob("*.json"))
@@ -141,12 +142,12 @@ def test_restore_is_newest_first(tmp_path, monkeypatch):
                         "third": {"window": "w", "index": 0, "ts": 3.0}})
     order = []
 
-    async def fake_unbury(app, sid, info, keep_selection=True):
+    async def fake_unbury(term, sid, info, keep_selection=True):
         order.append(sid)
         return True
 
-    monkeypatch.setattr(daemon, "unbury", fake_unbury)
-    asyncio.run(daemon.restore_all(app=None))
+    monkeypatch.setattr(ITerm2Backend, "unbury", fake_unbury)
+    asyncio.run(daemon.restore_all(ITerm2Backend(None)))
     assert order == ["third", "second", "first"]
     assert daemon.load_buried() == {}
 
@@ -160,7 +161,7 @@ def test_pin_and_unpin_requests(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon, "PINS_FILE", tmp_path / "pins.json")
     (tmp_path / "requests").mkdir()
     (tmp_path / "requests" / "a.json").write_text(json.dumps({"action": "pin", "session": "S"}))
-    asyncio.run(daemon.handle_requests(FakeApp("S"), {}, {}))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(FakeApp("S")), {}, {}))
     assert set(daemon.load_pins()) == {"S"}
     # A pinned idle tab is never parked, also far past idle_park_s and over the cap.
     cfg = Config(n_active=1, idle_park_s=60, working_park_s=30, settle_s=3)
@@ -169,7 +170,7 @@ def test_pin_and_unpin_requests(tmp_path, monkeypatch):
     d = decide(tabs, 10_000, cfg, 0, {"w1": 9})
     assert "S" not in d.bury and {"T", "U"} <= set(d.bury)
     (tmp_path / "requests" / "b.json").write_text(json.dumps({"action": "unpin", "session": "S"}))
-    asyncio.run(daemon.handle_requests(FakeApp("S"), {}, {}))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(FakeApp("S")), {}, {}))
     assert set(daemon.load_pins()) == set()
 
 
@@ -181,7 +182,7 @@ def test_hide_request(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon.states, "read_state", lambda sid: {"state": "working"} if sid == "V" else None)
     buried = []
 
-    async def fake_bury(app, sid, focus, ours, reason, by_hand=False):
+    async def fake_bury(term, sid, focus, ours, reason, by_hand=False):
         buried.append((sid, reason, by_hand))
         return True
 
@@ -190,17 +191,17 @@ def test_hide_request(tmp_path, monkeypatch):
     daemon.load_pins().add("V")
     hidden = {}
     (tmp_path / "requests" / "a.json").write_text(json.dumps({"action": "hide", "session": "V"}))
-    asyncio.run(daemon.handle_requests(FakeApp("S"), {}, {}, hidden=hidden, focus=object(), apply=True))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(FakeApp("S")), {}, {}, hidden=hidden, focus=object(), apply=True))
     assert buried == [("V", "hide: by hand", True)] and hidden == {"V": "working"}
     assert set(daemon.load_pins()) == set()  # hiding ends the pin
     # A pin shows it again.
     (tmp_path / "requests" / "b.json").write_text(json.dumps({"action": "pin", "session": "V"}))
-    asyncio.run(daemon.handle_requests(FakeApp("S"), {}, {}, hidden=hidden, focus=object(), apply=True))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(FakeApp("S")), {}, {}, hidden=hidden, focus=object(), apply=True))
     assert hidden == {}
     # Dry run: nothing is hidden (nothing would raise it again). A buried tab: nothing to do.
     for name, sid, apply in (("c", "V", False), ("d", "S", True)):
         (tmp_path / "requests" / f"{name}.json").write_text(json.dumps({"action": "hide", "session": sid}))
-        asyncio.run(daemon.handle_requests(FakeApp("S"), {}, {}, hidden=hidden, focus=object(), apply=apply))
+        asyncio.run(daemon.handle_requests(ITerm2Backend(FakeApp("S")), {}, {}, hidden=hidden, focus=object(), apply=apply))
     assert len(buried) == 1 and hidden == {}
 
 
@@ -213,11 +214,11 @@ def test_close_request_only_for_an_unchanged_tab(tmp_path, monkeypatch):
     monkeypatch.setattr(daemon.states, "read_state", lambda sid: recs.get(sid))
     unburied = []
 
-    async def fake_unbury(app, sid, info, keep_selection=True):
+    async def fake_unbury(term, sid, info, keep_selection=True):
         unburied.append(sid)
         return True
 
-    monkeypatch.setattr(daemon, "unbury", fake_unbury)
+    monkeypatch.setattr(ITerm2Backend, "unbury", fake_unbury)
     (tmp_path / "requests").mkdir()
     ours = {"S": {"window": "w1", "index": 0}}
 
@@ -226,7 +227,7 @@ def test_close_request_only_for_an_unchanged_tab(tmp_path, monkeypatch):
             recs["S"] = rec
         app = FakeApp("S")
         (tmp_path / "requests" / "a.json").write_text(json.dumps({"action": "close", "session": sid, "last": last}))
-        asyncio.run(daemon.handle_requests(app, ours, {}))
+        asyncio.run(daemon.handle_requests(ITerm2Backend(app), ours, {}))
         return getattr(app.session, "closed", None)
 
     assert close("S", 100.0) is True and unburied == [] and ours == {}  # buried: closed where it is

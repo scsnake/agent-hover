@@ -186,6 +186,14 @@ Create a thin async protocol so `daemon.py` does not import `iterm2` directly:
 
 ### Stage 2 — Backend Refactor & Standalone Daemon Loop (Works Without iTerm2 Running)
 
+> **Status 2026-12-22:** Step 1 is done. `daemon.py` has no `iterm2` calls; it passes session IDs to a `TerminalBackend`.
+> The protocol in `base.py` differs from the sketch in Section 4.1: job details are read one by one with `get(sid, field)`,
+> because each iTerm2 variable costs a request.
+>
+> Phase 0 check on `wezterm 20261121-002403-ee6f3044`: `spawn` into `agent-hover-parked`, `move-pane-to-new-tab` in both
+> directions, `activate-pane` and `get-text` on a parked pane work. The pane keeps its ID, the active workspace and the
+> focused pane do not change, and `activate-pane` does not take the focus from iTerm2.
+
 1. Extract `agent_hover/backends/base.py` and `iterm2_backend.py` from `daemon.py` (verify zero regressions on existing `pytest` suite).
 2. Replace `iterm2.run_until_complete(..., retry=True)` outer block with an async daemon loop that runs `remote` host watchers + `panel.json` updates + `requests/` handling even when iTerm2 is quit, connecting/reconnecting to iTerm2 (or WezTerm) in the background when present.
 3. Update `run.sh supervise` (`pgrep -x iTerm2 || pgrep -x wezterm-gui`) and `run.sh doctor`.

@@ -12,7 +12,6 @@ import ctypes
 import fcntl
 import json
 import os
-import plistlib
 import re
 import shlex
 import signal
@@ -22,13 +21,13 @@ import threading
 import time
 from pathlib import Path
 
-import iterm2
-
 from agent_hover import activity, agents, bus, commands, marks, quota, remote, reopen, search, sleeps, states, subagents, wezterm_cli
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, agy_process_info, detect_agent, process_table, seed_record, title_state,
                                tree_usage, with_agy_session, with_claude_session, with_codex_session)
+from agent_hover.backends import iterm2_backend
+from agent_hover.backends.iterm2_backend import ITerm2Backend, connection_closed, iterm2_api_enabled, iterm2_connectable  # noqa: F401
 from agent_hover.rules import Config, Tab, decide
 
 TICK_S = 1.0
@@ -134,7 +133,7 @@ def row_quotas(listed, recs, statuses, models, codex_q):
     return out
 
 
-async def seed_agents(app, known, checked):
+async def seed_agents(term, known, checked):
     """Add agent tabs (job claude/codex), visible or buried, that have no state file yet, and keep seeded Claude tabs
     up to date from Claude's own session file (session ID, folder, busy / idle / waiting).
 
@@ -143,12 +142,9 @@ async def seed_agents(app, known, checked):
     now = time.time()
     # Also the buried (hidden) tabs: an agent hidden by hand, or by an older run, must be known
     # too, or it is missing from the panel and from the sessions saved for a reopen.
-    tabs = [s for w in windows(app) for t in w.tabs for s in t.all_sessions]
-    tabs += [] if ONLY_WINDOWS else list(getattr(app, "buried_sessions", []) or [])
-    for s in tabs:
-        sid = s.session_id
+    for sid in term.session_ids() + ([] if ONLY_WINDOWS else term.buried()):
         rec = known.get(sid)
-        pid = await s.async_get_variable("jobPid")
+        pid = await term.get(sid, "job_pid")
         reseed = False
         if rec is not None and rec.get("event") != "seed":
             # The hooks report this tab. Safety net: a record from another agent, or
@@ -159,8 +155,8 @@ async def seed_agents(app, known, checked):
             if checked.get(sid) == key:
                 continue
             checked[sid] = key
-            agent = detect_agent(await s.async_get_variable("processTitle"),
-                                 await s.async_get_variable("commandLine"))
+            agent = detect_agent(await term.get(sid, "process_title"),
+                                 await term.get(sid, "command_line"))
             ended_long = rec.get("state") == states.ENDED and now - rec.get("ts", now) > ENDED_GRACE_S
             if not agent and rec.get("state") != states.ENDED:
                 # No agent in the tab, but the record says one runs: it quit with no
@@ -186,8 +182,8 @@ async def seed_agents(app, known, checked):
             # after a logout or reboot, iTerm2 restores the tab with the same ID and a new shell,
             # and the old seeded record must not keep a gone agent in the list.
             if checked.get(sid) != pid:
-                if not detect_agent(await s.async_get_variable("processTitle"),
-                                    await s.async_get_variable("commandLine")):
+                if not detect_agent(await term.get(sid, "process_title"),
+                                    await term.get(sid, "command_line")):
                     latest = states.read_state(sid) or {}
                     if latest.get("event") == "seed":
                         states.write_state(sid, {**latest, "state": states.ENDED, "ts": now,
@@ -211,15 +207,14 @@ async def seed_agents(app, known, checked):
         if checked.get(sid) == ("no agent", pid):
             continue
         checked[sid] = pid
-        agent = detect_agent(await s.async_get_variable("processTitle"),
-                             await s.async_get_variable("commandLine"))
+        agent = detect_agent(await term.get(sid, "process_title"),
+                             await term.get(sid, "command_line"))
         if not agent:
             checked[sid] = ("no agent", pid)
         latest = states.read_state(sid) if reseed else None  # a hook may have just written it
         if agent and (not states.state_path(sid).exists()
                       or (reseed and (latest or {}).get("ts") == (known.get(sid) or {}).get("ts"))):
-            rec = seed_record(sid, agent, await s.async_get_variable("autoName"),
-                              await s.async_get_variable("path"), now)
+            rec = seed_record(sid, agent, await term.get(sid, "title"), await term.get(sid, "cwd"), now)
             if agent == "claude":
                 rec = with_claude_session(rec, claude_session(pid), now)
             elif agent == "codex":
@@ -414,19 +409,16 @@ def save_buried(data):
 
 
 class Focus:
-    """Polled from iTerm2 on each tick and before each bury; no event stream to miss."""
+    """Polled from the terminal on each tick and before each bury; no event stream to miss."""
 
     def __init__(self):
         self.session = None
         self.app_active = False
         self.changed_ts = 0.0
 
-    async def refresh(self, app):
-        await app.async_refresh_focus()
-        win = app.current_terminal_window
-        tab = win.current_tab if win else None
-        sid = tab.current_session.session_id if tab and tab.current_session else None
-        active = bool(app.app_active)
+    async def refresh(self, term):
+        now = await term.refresh_focus()
+        sid, active = now.sid, now.app_active
         if (sid, active) != (self.session, self.app_active):
             self.session, self.app_active, self.changed_ts = sid, active, time.time()
 
@@ -437,21 +429,9 @@ class Focus:
 ONLY_WINDOWS = set()  # --only-window: manage only these windows (tests); empty = all
 
 
-def windows(app):
-    return [w for w in app.terminal_windows if not ONLY_WINDOWS or w.window_id in ONLY_WINDOWS]
-
-
-def layout(app):
-    """session -> (window, tab, sessions in tab, index), and visible tab count per window.
-
-    Uses all_sessions, so a tab with a maximized or floating pane counts as split."""
-    where, counts = {}, {}
-    for w in windows(app):
-        counts[w.window_id] = len(w.tabs)
-        for i, t in enumerate(w.tabs):
-            for s in t.all_sessions:
-                where[s.session_id] = (w, t, len(t.all_sessions), i)
-    return where, counts
+def layout(term):
+    """session -> its PaneInfo, and visible tab count per window."""
+    return {p.sid: p for p in term.panes()}, term.tab_counts()
 
 
 try:
@@ -480,95 +460,40 @@ async def wait_keyboard_quiet(max_wait_s):
         await asyncio.sleep(0.25)
 
 
-def find_tab(app, sid):
-    for w in app.terminal_windows:
-        for t in w.tabs:
-            if any(s.session_id == sid for s in t.all_sessions):
-                return w, t
-    return None, None
-
-
-async def unbury(app, sid, info, keep_selection=True):
-    """Unbury, then move the tab back to its old window and place.
-
-    iTerm2 puts an unburied session in a new tab of the front window. Afterwards, every
-    window gets back the tab it had selected, and the window that had the keyboard gets it
-    back (the move to another window can take it)."""
-    session = next((s for s in app.buried_sessions if s.session_id == sid), None)
-    if session is None:
-        return False
-    selected = {w.window_id: w.current_tab.tab_id for w in app.terminal_windows if w.current_tab}
-    await app.async_refresh_focus()
-    key_window = app.current_terminal_window.window_id if app.current_terminal_window else None
-    was_active = app.app_active
-    await session.async_set_buried(False)
-    for _ in range(20):
-        await asyncio.sleep(0.05)
-        await app.async_refresh()
-        win, tab = find_tab(app, sid)
-        if tab:
-            break
-    else:
-        return True
-    home = app.get_window_by_id(info.get("window", "")) or win
-    tabs = [t for t in home.tabs if t.tab_id != tab.tab_id]
-    tabs.insert(min(info.get("index", len(tabs)), len(tabs)), tab)
-    if [t.tab_id for t in tabs] != [t.tab_id for t in home.tabs]:
-        await home.async_set_tabs(tabs)
-        await app.async_refresh()
-    for w in app.terminal_windows if keep_selection else []:
-        old = app.get_tab_by_id(selected.get(w.window_id, ""))
-        if (old and w.current_tab and w.current_tab.tab_id != old.tab_id
-                and old.tab_id in [t.tab_id for t in w.tabs]):
-            await old.async_activate(order_window_front=False)
-    if keep_selection and was_active and key_window:
-        await app.async_refresh_focus()
-        now_key = app.current_terminal_window
-        if now_key is None or now_key.window_id != key_window:
-            back = app.get_window_by_id(key_window)
-            if back:
-                await back.async_activate()
-    return True
-
-
-async def bury(app, sid, focus, ours, reason, by_hand=False, selected_ok=False):
+async def bury(term, sid, focus, ours, reason, by_hand=False, selected_ok=False):
     """Bury one session after a fresh check of layout and focus. Return True if buried. by_hand
     (the panel's hide): also the focused tab and the selected tab of its window. selected_ok (a
     hidden tab shown again by an iTerm2 restore): also the selected tab, not the focused one."""
-    await app.async_refresh()
-    await focus.refresh(app)
-    where, counts = layout(app)
+    await term.refresh()
+    await focus.refresh(term)
+    where, counts = layout(term)
     if sid not in where:
         return False
-    win, tab, n_sessions, index = where[sid]
-    selected = win.current_tab is not None and win.current_tab.tab_id == tab.tab_id
+    pane = where[sid]
     why_not = ("focused" if focus.has(sid) and not by_hand
-               else "selected tab of its window" if selected and not (by_hand or selected_ok)
-               else "split tab" if n_sessions > 1
-               else "last tab of its window" if counts.get(win.window_id, 0) <= 1 else None)
+               else "selected tab of its window" if pane.selected and not (by_hand or selected_ok)
+               else "split tab" if pane.pane_count > 1
+               else "last tab of its window" if counts.get(pane.window_id, 0) <= 1 else None)
     if why_not:
         log("skip_bury", session=sid, why=why_not)
         return False
-    session = app.get_session_by_id(sid)
-    if session is None:
+    if not term.exists(sid):
         return False
-    ours[sid] = {"window": win.window_id, "index": index, "ts": time.time(), "reason": reason}
+    ours[sid] = {"window": pane.window_id, "index": pane.tab_index, "ts": time.time(), "reason": reason}
     save_buried(ours)  # record first, so --restore works even after a crash
-    await session.async_set_buried(True)
+    await term.bury(sid)
     return True
 
 
 PEEK_LINES = 14
 
 
-async def write_peek(app, sid):
+async def write_peek(term, sid):
     """The last screen lines of a tab (shown or buried), for the panel's hover preview."""
     lines = []
-    session = app.get_session_by_id(sid)
-    if session is not None:
+    if term.exists(sid):
         try:
-            screen = await session.async_get_screen_contents()
-            lines = [screen.line(i).string.rstrip() for i in range(screen.number_of_lines)]
+            lines = await term.screen(sid)
         except Exception:  # noqa: BLE001 - a closed or odd session: show nothing
             lines = []
     write_peek_lines(sid, lines)
@@ -601,13 +526,13 @@ async def _exec_bus_action(req, notice_ref=None):
         notify("agent-bus action failed", err)
 
 
-async def _agy_session_matches(session, expected_conv):
-    """Verify the iTerm2 session's foreground job is still the expected agy conversation."""
+async def _agy_session_matches(term, sid, expected_conv):
+    """Verify the session's foreground job is still the expected agy conversation."""
     try:
-        proc_title = await session.async_get_variable("processTitle")
-        cmd_line = await session.async_get_variable("commandLine")
-        pid = as_pid(await session.async_get_variable("jobPid"))
-    except Exception:  # noqa: BLE001 - closed or unreachable iTerm2 session
+        proc_title = await term.get(sid, "process_title")
+        cmd_line = await term.get(sid, "command_line")
+        pid = as_pid(await term.get(sid, "job_pid"))
+    except Exception:  # noqa: BLE001 - closed or unreachable session
         return False
     if detect_agent(proc_title, cmd_line) != "agy":
         return False
@@ -617,19 +542,19 @@ async def _agy_session_matches(session, expected_conv):
     return conv == expected_conv if conv else True
 
 
-async def _send_agy_prompt(session, text, vim_mode=False):
+async def _send_agy_prompt(term, sid, text, vim_mode=False):
     """Send a chat prompt to an idle agy TUI safely, entering INSERT mode first when Vim mode is on."""
     if vim_mode:
-        await session.async_send_text("\x1b", suppress_broadcast=True)
+        await term.send_text(sid, "\x1b", broadcast=False)
         await asyncio.sleep(0.08)
-        await session.async_send_text("i", suppress_broadcast=True)
+        await term.send_text(sid, "i", broadcast=False)
         await asyncio.sleep(0.08)
-    await session.async_send_text(text, suppress_broadcast=True)
+    await term.send_text(sid, text, broadcast=False)
     await asyncio.sleep(0.15)
-    await session.async_send_text("\r", suppress_broadcast=True)
+    await term.send_text(sid, "\r", broadcast=False)
 
 
-async def _exec_bus_register(app, sid, req, rec, notice_ref=None):
+async def _exec_bus_register(term, sid, req, rec, notice_ref=None):
     ok, code, msg = await asyncio.to_thread(bus.register_session, req, rec)
     if ok:
         if code == "guide_undelivered":
@@ -647,18 +572,15 @@ async def _exec_bus_register(app, sid, req, rec, notice_ref=None):
         if (latest and payload and not err and latest.get("agent") == "agy"
                 and expected_conv and latest.get("agent_session") == expected_conv
                 and latest.get("state") in (states.IDLE, states.DONE)):
-            session = next((x for x in getattr(app, "buried_sessions", []) or [] if x.session_id == sid), None)
-            if session is None:
-                session = app.get_session_by_id(sid)
-            if session is not None and await _agy_session_matches(session, expected_conv):
+            if term.exists(sid) and await _agy_session_matches(term, sid, expected_conv):
                 try:
                     vim_mode = agents.agy_uses_vim(agents.agy_roots([latest]))
-                    await _send_agy_prompt(session, bus.agy_join_prompt(payload), vim_mode=vim_mode)
+                    await _send_agy_prompt(term, sid, bus.agy_join_prompt(payload), vim_mode=vim_mode)
                     verb = "lead" if payload["action"] == "bus_lead" else "join"
                     _set_notice(notice_ref, f"Sent agent-bus {verb} command to agy tab…", ok=True)
                     log("bus_register", action=req.get("action"), session=sid, ok=True, via="agy_prompt", vim=vim_mode)
                     return
-                except Exception as e:  # noqa: BLE001 - closed or unreachable iTerm2 session
+                except Exception as e:  # noqa: BLE001 - closed or unreachable session
                     msg = f"could not send join prompt to agy tab: {str(e)[:120]}"
             else:
                 msg = "agy session is no longer active in this tab; run /bus lead or /bus join in the agy tab."
@@ -670,7 +592,7 @@ async def _exec_bus_register(app, sid, req, rec, notice_ref=None):
         notify("agent-bus join failed", msg)
 
 
-async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
+async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
                           pins=None, offer=None, recs=None, bus_tasks=None, bus_notice=None):
     """Clicks from the hover panel: raise the tab (unbury if needed), select it and bring
     iTerm2 to the front. The click counts as a focus, not a pin: the normal rules apply
@@ -686,7 +608,7 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
     "reopen" / "reopen_discard" (the panel's reopen line): reopen or forget the sessions open
     before a restart ("sessions": their agent session IDs; none: all). See reopen_tabs.
     A remote row (session "host:tmux-..."): "peek" reads its tmux pane, "raise" see raise_remote."""
-    buried_now = {x.session_id for x in app.buried_sessions} if app is not None else set()
+    buried_now = set(term.buried()) if term is not None else set()
     hidden = {} if hidden is None else hidden
     pins = load_pins() if pins is None else pins
     for f in pending_requests():
@@ -705,7 +627,7 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
             elif req["action"] == "peek":
                 write_peek_lines(sid, (await asyncio.to_thread(host.peek, row["pane"]))[-PEEK_LINES:])
             else:
-                if await raise_remote(app, host, row, {} if remote_tabs is None else remote_tabs):
+                if await raise_remote(term, host, row, {} if remote_tabs is None else remote_tabs):
                     last_focus[sid] = time.time()
             continue
         if req.get("action") in ("pin", "unpin") and sid:
@@ -714,7 +636,7 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
                 hidden.pop(sid, None)  # a pinned tab shows again
             log(req["action"], session=sid)
             continue
-        if app is None:  # run_remote_only: every other action needs a local iTerm2 tab
+        if term is None:  # run_remote_only: every other action needs a local iTerm2 tab
             action = req.get("action")
             log("request_dropped", action=action, session=sid, why="iTerm2 not available")
             if action and action != "peek":  # a hover is not a click
@@ -723,25 +645,25 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
                 notify("agent-hover", text)
             continue
         if req.get("action") == "peek" and sid:
-            await write_peek(app, sid)
+            await write_peek(term, sid)
             continue
         if req.get("action") == "hide" and sid and not far:
             rec = states.read_state(sid) or {}
             ok = (apply and focus is not None and sid not in buried_now and bool(rec.get("state"))
-                  and await bury(app, sid, focus, ours, "hide: by hand", by_hand=True))
+                  and await bury(term, sid, focus, ours, "hide: by hand", by_hand=True))
             if ok:
                 hidden[sid] = rec["state"]
                 pins.discard(sid)  # hiding by hand ends a pin
             log("hide", session=sid, ok=ok, **({} if apply else {"why": "dry run"}))
             continue
         if req.get("action") == "resume":
-            await open_resume_tab(app, req)
+            await open_resume_tab(term, req)
             continue
         if req.get("action") in ("reopen", "reopen_discard") and offer is not None:
             ids = req.get("sessions")
             entries = offer.pick(set(ids) if isinstance(ids, list) else None)
             if req["action"] == "reopen":
-                handled = await reopen_tabs(app, entries, recs or {}, pins, hidden,
+                handled = await reopen_tabs(term, entries, recs or {}, pins, hidden,
                                             focus.session if focus is not None else None)
             else:
                 handled = {(e["agent"], e["agent_session"]) for e in entries}
@@ -749,7 +671,7 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
             offer.drop(handled)
             continue
         if req.get("action") == "close" and sid and not far:
-            why = await close_tab(app, sid, req.get("last"), ours)
+            why = await close_tab(term, sid, req.get("last"), ours)
             log("close", session=sid, ok=why is None, **({"why": why} if why else {}))
             continue
         if req.get("action") in bus.BUS_ACTIONS and not far:
@@ -763,32 +685,30 @@ async def handle_requests(app, ours, last_focus, hosts=(), remote_tabs=None, hid
         if req.get("action") in bus.BUS_REGISTER_ACTIONS and sid and not far:
             rec = (recs or {}).get(sid) or states.read_state(sid)
             if bus_tasks is not None:
-                task = asyncio.create_task(_exec_bus_register(app, sid, req, rec, notice_ref=bus_notice))
+                task = asyncio.create_task(_exec_bus_register(term, sid, req, rec, notice_ref=bus_notice))
                 bus_tasks.add(task)
                 task.add_done_callback(bus_tasks.discard)
             else:
-                await _exec_bus_register(app, sid, req, rec, notice_ref=bus_notice)
+                await _exec_bus_register(term, sid, req, rec, notice_ref=bus_notice)
             continue
         if req.get("action") != "raise" or not sid:
             continue
         hidden.pop(sid, None)
         was_buried = sid in buried_now
         if was_buried:
-            await unbury(app, sid, ours.pop(sid, {}), keep_selection=False)
+            await term.unbury(sid, ours.pop(sid, {}), keep_selection=False)
             save_buried(ours)
-        await app.async_refresh()
-        session = app.get_session_by_id(sid)
-        if session is None:
+        await term.refresh()
+        if not term.exists(sid):
             log("raise_request", session=sid, found=False)
             continue
-        await session.async_activate(select_tab=True, order_window_front=True)
-        await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
+        await term.activate(sid)
         last_focus[sid] = time.time()
         log("raise_request", session=sid, found=True, was_buried=was_buried,
             lag_s=round(time.time() - req.get("ts", time.time()), 2))
 
 
-async def close_tab(app, sid, last, ours):
+async def close_tab(term, sid, last, ours):
     """Close a local tab that the person chose to close in the panel. Only if no hook event came
     since the panel listed it (last = the time of its latest event then): an agent that started
     work again in the meantime stays. force: the panel has asked already. None, or why not."""
@@ -797,17 +717,21 @@ async def close_tab(app, sid, last, ours):
         return "unknown"
     if rec.get("state") == states.WORKING or abs(rec["ts"] - last) > 0.5:
         return "changed"
-    # A buried session closes where it is (tested on iTerm2 2026-11-03): no unbury, so it never shows.
-    session = next((x for x in app.buried_sessions if x.session_id == sid), None) or app.get_session_by_id(sid)
-    if session is None:
+    if not term.exists(sid):
         return "not found"
-    await session.async_close(force=True)
+    await term.close(sid)
     if ours.pop(sid, None) is not None:
         save_buried(ours)
     return None
 
 
-async def open_resume_tab(app, req):
+async def new_front_tab(term):
+    """A new shell tab in the front window, or in a new window when there is none: its session ID."""
+    window = term.front_window()
+    return await term.create_tab(window) if window is not None else (await term.create_window())[1]
+
+
+async def open_resume_tab(term, req):
     """A new tab in the front window: run `cd <folder>`, then type the agent's resume command
     without Enter, so the person checks it and starts it. The request names only the agent, the
     session ID and the folder; the command is built here, so a request file cannot type other text."""
@@ -815,42 +739,32 @@ async def open_resume_tab(app, req):
     if agent not in ("claude", "codex") or not states.UUID_RE.fullmatch(sid) or not Path(cwd).is_dir():
         log("resume_request", ok=False, agent=agent, agent_session=sid, cwd=cwd)
         return
-    window = app.current_terminal_window
-    if window is not None:
-        session = (await window.async_create_tab()).current_session
-    else:
-        window = await iterm2.Window.async_create(app.connection)
-        session = window.current_tab.current_session
+    new = await new_front_tab(term)
     await asyncio.sleep(0.5)  # let the new shell start, so it reads the typed text at its prompt
-    await session.async_send_text(f"cd {shlex.quote(cwd)}\n")
-    await session.async_send_text(search.resume_command(agent, sid, ""))
-    await session.async_activate(select_tab=True, order_window_front=True)
-    await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
-    log("resume_request", ok=True, agent=agent, agent_session=sid, new_session=session.session_id)
+    await term.send_text(new, f"cd {shlex.quote(cwd)}\n")
+    await term.send_text(new, search.resume_command(agent, sid, ""))
+    await term.activate(new)
+    log("resume_request", ok=True, agent=agent, agent_session=sid, new_session=new)
 
 
-async def plain_shells(app, recs, skip=None):
+async def plain_shells(term, recs, skip=None):
     """Tabs with one pane that runs only a shell and no agent: [(window, session, folder)], in
     window order. iTerm2 may restore its windows after a restart with such a shell in each tab."""
     out = []
-    for w in windows(app):
-        for t in w.tabs:
-            if len(t.all_sessions) != 1 or t.current_session is None:
-                continue
-            s = t.current_session
-            r = recs.get(s.session_id)
-            if s.session_id == skip or (r and r.get("state") != states.ENDED):
-                continue
-            try:
-                job, path = await s.async_get_variable("jobName"), await s.async_get_variable("path")
-            except Exception:  # noqa: BLE001 - a closed session
-                continue
-            if (job or "").lstrip("-") in reopen.SHELLS and path:
-                out.append((w, s, path))
+    for p in term.panes():
+        r = recs.get(p.sid)
+        if p.pane_count != 1 or p.sid == skip or (r and r.get("state") != states.ENDED):
+            continue
+        try:
+            job, path = await term.get(p.sid, "job_name"), await term.get(p.sid, "cwd")
+        except Exception:  # noqa: BLE001 - a closed session
+            continue
+        if (job or "").lstrip("-") in reopen.SHELLS and path:
+            out.append((p.window_id, p.sid, path))
     return out
 
 
-async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
+async def reopen_tabs(term, entries, recs, pins, hidden, focused=None):
     """Reopen saved agent sessions after a restart (the panel's reopen line). The tabs of one old
     window go to one window: the front window for the first, a new window for each other. A plain
     shell tab in the session's folder is used first (not the focused tab). Each tab runs cd and the
@@ -858,7 +772,7 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
     A session's own old tab (same iTerm2 ID, kept after a logout) is used first, when it is a plain
     shell; another session's old tab is never taken by the folder match.
     Returns the (agent, agent session) keys handled, also the ones skipped (folder gone)."""
-    shells = await plain_shells(app, recs, skip=focused)
+    shells = await plain_shells(term, recs, skip=focused)
     own = {e.get("tab") for e in entries if e.get("tab")}  # old tabs: each kept for its own session
     used, todo, fresh, handled = set(), [], False, set()
     for group in reopen.groups(entries):
@@ -870,38 +784,37 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
             if key[0] not in reopen.AGENTS or not states.UUID_RE.fullmatch(str(key[1])) or not Path(cwd).is_dir():
                 log("reopen_skip", agent=key[0], agent_session=key[1], cwd=cwd)
                 continue
-            match = next((x for x in shells if e.get("tab") and x[1].session_id == e["tab"]), None)
-            match = match or next((x for x in shells if x[2] == cwd and x[1].session_id not in own
-                                   and (window is None or x[0].window_id == window.window_id)), None)
+            match = next((x for x in shells if e.get("tab") and x[1] == e["tab"]), None)
+            match = match or next((x for x in shells if x[2] == cwd and x[1] not in own
+                                   and (window is None or x[0] == window)), None)
             if match is not None:
                 shells.remove(match)
                 window, session = window or match[0], match[1]
             elif window is None:
-                front = app.current_terminal_window
-                if front is not None and front.window_id not in used:
+                front = term.front_window()
+                if front is not None and front not in used:
                     window = front
-                    session = (await window.async_create_tab()).current_session
+                    session = await term.create_tab(window)
                 else:
-                    window = await iterm2.Window.async_create(app.connection)
-                    session = window.current_tab.current_session
+                    window, session = await term.create_window()
                 fresh = True
             else:
-                session = (await window.async_create_tab()).current_session
+                session = await term.create_tab(window)
                 fresh = True
-            used.add(window.window_id)
+            used.add(window)
             todo.append((session, e, match is not None))
     if any(reused for _, _, reused in todo):
         # A reused shell can hold text typed but not run: Ctrl-C drops it (zsh, bash, fish, also
         # in vi mode) and gives a new prompt, so the resume command never joins that text.
         for session, _, reused in todo:
             if reused:
-                await session.async_send_text(reopen.CANCEL_LINE)
+                await term.send_text(session, reopen.CANCEL_LINE)
     if todo and (fresh or any(reused for _, _, reused in todo)):
         await asyncio.sleep(0.8)  # new shells start, reused ones print their new prompt
     first = None
     for session, e, reused in todo:
-        await session.async_send_text(reopen.line(e))
-        sid, mark = session.session_id, {"agent": e["agent"], "agent_session": e["agent_session"]}
+        await term.send_text(session, reopen.line(e))
+        sid, mark = session, {"agent": e["agent"], "agent_session": e["agent_session"]}
         if e.get("hidden") is not None:
             hidden.put(sid, value=states.IDLE, **mark)  # a resumed agent starts idle: stays hidden until it changes
         else:
@@ -911,47 +824,24 @@ async def reopen_tabs(app, entries, recs, pins, hidden, focused=None):
         log("reopen", agent=e["agent"], agent_session=e["agent_session"], new_session=sid, reused=reused,
             pinned=bool(e.get("pinned")), hidden=e.get("hidden") is not None)
     if first is not None:
-        await first.async_activate(select_tab=True, order_window_front=True)
-        await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
+        await term.activate(first)
     if todo and reopen.trigger_bus_recover():
         log("reopen_bus_recover", n=len(todo))
     return handled
 
 
-REMOTE_VAR = "user.remoteTmux"  # on a local tab that the daemon opened for a remote tmux session
 WZ_PROBE_S = 15.0  # a focus tag is valid this long; an untagged ssh pane is probed this often
 WZ_REVALIDATE_S = 10.0  # check a valid tag again from this age, so it does not end while the check runs
 
 
-async def remote_tag(session, remote_tabs):
+async def remote_tag(term, sid, remote_tabs):
     """'host:tmux session' of a local tab opened by raise_remote, or ''. Read once per tab."""
-    if session.session_id not in remote_tabs:
+    if sid not in remote_tabs:
         try:
-            remote_tabs[session.session_id] = await session.async_get_variable(REMOTE_VAR) or ""
+            remote_tabs[sid] = await term.get_tag(sid)
         except Exception:  # noqa: BLE001 - a closed session
             return ""
-    return remote_tabs[session.session_id]
-
-
-async def attached_tab(app, host, tmux_session):
-    """The local iTerm2 tab whose ssh is the connection of a tmux client of this session on the host
-    (any tab, also one the person opened), or None. See remote.match_tab."""
-    if app is None:
-        return None
-    clients = await asyncio.to_thread(host.clients)
-    if not any(c[0] == tmux_session for c in clients):
-        return None
-    ttys = {}
-    for w in app.terminal_windows:
-        for t in w.tabs:
-            for s in t.sessions:
-                try:
-                    ttys[s] = await s.async_get_variable("tty")
-                except Exception:  # noqa: BLE001 - a closed session
-                    pass
-    local = await asyncio.to_thread(remote.local_ssh_ends, set(ttys.values()))
-    tty = remote.match_tab(clients, local, tmux_session)
-    return next((s for s, t in ttys.items() if tty and t == tty), None)
+    return remote_tabs[sid]
 
 
 def _host_transports(host):
@@ -972,8 +862,8 @@ def _host_transports(host):
     return names
 
 
-async def _attached_remote_target(app, host, tmux_session, wz_panes):
-    """Find `('wezterm', WezPane)` or `('iterm2', Session)` attached to `host` `tmux_session`,
+async def _attached_remote_target(term, host, tmux_session, wz_panes):
+    """Find `('wezterm', WezPane)` or `('iterm2', session ID)` attached to `host` `tmux_session`,
     plus `(host_in_wezterm, all_attached_sessions_or_None, other_matched_ttys)`."""
     snap_fn = getattr(host, "client_snapshot", None)
     if callable(snap_fn):
@@ -982,16 +872,13 @@ async def _attached_remote_target(app, host, tmux_session, wz_panes):
         clients, unidentified = await asyncio.to_thread(host.clients), set()
     all_attached = None if unidentified is None else ({c[0] for c in clients} | set(unidentified))
     iterm_ttys = {}
-    if app is not None:
-        for w in app.terminal_windows:
-            for t in w.tabs:
-                for s in t.sessions:
-                    try:
-                        tty_val = await s.async_get_variable("tty")
-                        if tty_val:
-                            iterm_ttys[s] = tty_val
-                    except Exception:  # noqa: BLE001 - a closed session
-                        pass
+    for s in term.session_ids(managed=False, minimized=False) if term is not None else ():
+        try:
+            tty_val = await term.get(s, "tty")
+            if tty_val:
+                iterm_ttys[s] = tty_val
+        except Exception:  # noqa: BLE001 - a closed session
+            pass
     wz_ttys = {p: p.tty for p in wz_panes if p.tty}
     if not iterm_ttys and not wz_ttys:
         return None, False, all_attached, set()
@@ -1161,7 +1048,7 @@ async def wezterm_focus_tag(hosts, remote_tabs, wz_state, now, background=True):
     return tag if valid else ""
 
 
-async def raise_remote(app, host, row, remote_tabs):
+async def raise_remote(term, host, row, remote_tabs):
     """A click on a remote row. A local tab (WezTerm or iTerm2) already attached to that host and
     tmux session (found by its ssh connection, or opened here before): select the row's window and
     pane there (tmux), or attach again if the connection ended. Else open a new tab in the target
@@ -1178,7 +1065,7 @@ async def raise_remote(app, host, row, remote_tabs):
     wezterm_cli.prune_remote_tabs(remote_tabs, live_wz_sids)
 
     target, host_in_wezterm, all_attached, other_matched = await _attached_remote_target(
-        app, host, row["tmux_session"], wz_panes,
+        term, host, row["tmux_session"], wz_panes,
     )
     target_mode = "select" if target is not None else None
     if target is not None:
@@ -1187,9 +1074,9 @@ async def raise_remote(app, host, row, remote_tabs):
             if remote_tabs.get(obj.sid) != tag:
                 remote_tabs[obj.sid] = tag
                 wezterm_cli.save_remote_tabs(remote_tabs)
-        elif await remote_tag(obj, remote_tabs) != tag:
-            await obj.async_set_variable(REMOTE_VAR, tag)
-            remote_tabs[obj.session_id] = tag
+        elif await remote_tag(term, obj, remote_tabs) != tag:
+            await term.set_tag(obj, tag)
+            remote_tabs[obj] = tag
 
     if target is None:
         wz_tagged = None
@@ -1204,24 +1091,21 @@ async def raise_remote(app, host, row, remote_tabs):
             remote_tabs.pop(p.sid, None)
             wezterm_cli.save_remote_tabs(remote_tabs)
         it_tagged = None
-        if app is not None:
-            for w in app.terminal_windows:
-                for t in w.tabs:
-                    for s in t.sessions:
-                        if it_tagged is None and await remote_tag(s, remote_tabs) == tag:
-                            s_job = await s.async_get_variable("jobName")
-                            try:
-                                s_tty = await s.async_get_variable("tty")
-                            except Exception:  # noqa: BLE001
-                                s_tty = ""
-                            disp = _tagged_pane_disposition(
-                                s_job, s_tty, host, row["tmux_session"], all_attached, other_matched,
-                            )
-                            if disp != "stale":
-                                it_tagged = ("iterm2", s, disp)
-                            else:
-                                await s.async_set_variable(REMOTE_VAR, "")
-                                remote_tabs[s.session_id] = ""
+        for s in term.session_ids(managed=False, minimized=False) if term is not None else ():
+            if it_tagged is None and await remote_tag(term, s, remote_tabs) == tag:
+                s_job = await term.get(s, "job_name")
+                try:
+                    s_tty = await term.get(s, "tty")
+                except Exception:  # noqa: BLE001
+                    s_tty = ""
+                disp = _tagged_pane_disposition(
+                    s_job, s_tty, host, row["tmux_session"], all_attached, other_matched,
+                )
+                if disp != "stale":
+                    it_tagged = ("iterm2", s, disp)
+                else:
+                    await term.set_tag(s, "")
+                    remote_tabs[s] = ""
         chosen = (it_tagged or wz_tagged) if pref == "iterm2" else (wz_tagged or it_tagged)
         if chosen is not None:
             target = (chosen[0], chosen[1])
@@ -1260,24 +1144,23 @@ async def raise_remote(app, host, row, remote_tabs):
         if target_mode == "reconnect":
             if not command:
                 log("remote_raise", host=host.name, pane=row["pane"], ok=False,
-                    why="no attach command", tab=obj.session_id, terminal="iterm2")
+                    why="no attach command", tab=obj, terminal="iterm2")
                 return False
-            await obj.async_send_text(command + "\n")
+            await term.send_text(obj, command + "\n")
         else:
             if await asyncio.to_thread(host.select, row["pane"]) is False:
                 log("remote_raise", host=host.name, pane=row["pane"], ok=False,
-                    why="remote select failed", tab=obj.session_id, terminal="iterm2")
+                    why="remote select failed", tab=obj, terminal="iterm2")
                 return False
-        await obj.async_activate(select_tab=True, order_window_front=True)
-        await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
-        log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=obj.session_id, terminal="iterm2")
+        await term.activate(obj)
+        log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=obj, terminal="iterm2")
         return True
 
     if not command:
         log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="no attach command")
         return False
 
-    if pref == "wezterm" or app is None:
+    if pref == "wezterm" or term is None:
         use_wezterm = True
     elif pref == "iterm2":
         use_wezterm = False
@@ -1317,23 +1200,17 @@ async def raise_remote(app, host, row, remote_tabs):
                 return False
             log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=new_sid, terminal="wezterm")
             return True
-        if app is None or pref == "wezterm":
+        if term is None or pref == "wezterm":
             log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="wezterm spawn failed")
             return False
 
-    window = app.current_terminal_window
-    if window is not None:
-        it_target = (await window.async_create_tab()).current_session
-    else:
-        window = await iterm2.Window.async_create(app.connection)
-        it_target = window.current_tab.current_session
-    await it_target.async_set_variable(REMOTE_VAR, tag)
-    remote_tabs[it_target.session_id] = tag
+    it_target = await new_front_tab(term)
+    await term.set_tag(it_target, tag)
+    remote_tabs[it_target] = tag
     await asyncio.sleep(0.5)  # let the new shell start, so it reads the typed text at its prompt
-    await it_target.async_send_text(command + "\n")
-    await it_target.async_activate(select_tab=True, order_window_front=True)
-    await app.async_activate(raise_all_windows=False, ignoring_other_apps=True)
-    log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=it_target.session_id, terminal="iterm2")
+    await term.send_text(it_target, command + "\n")
+    await term.activate(it_target)
+    log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=it_target, terminal="iterm2")
     return True
 
 
@@ -1375,12 +1252,12 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
     return out
 
 
-async def restore_all(app):
+async def restore_all(term):
     """Newest bury first: each saved index is exact for the window as it was at that bury."""
     buried = load_buried()
     for sid, info in sorted(buried.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True):
         await wait_keyboard_quiet(5)  # run.sh stop waits up to 120 s
-        ok = await unbury(app, sid, info)
+        ok = await term.unbury(sid, info)
         log("restore", session=sid, found=ok)
         buried.pop(sid)
         save_buried(buried)
@@ -1415,14 +1292,14 @@ def stop_remote_runtime(rt):
 
 
 async def run(conn, args, remote_rt=None):
-    app = await iterm2.async_get_app(conn)
+    term = await ITerm2Backend.connect(conn, ONLY_WINDOWS)
     if args.restore:
-        await restore_all(app)
+        await restore_all(term)
         return
     cfg = Config(n_active=args.n, idle_park_s=args.idle_min * 60, working_park_s=args.working_park_s,
                  cap_grace_s=args.cap_grace_min * 60)
     focus = Focus()
-    await focus.refresh(app)
+    await focus.refresh(term)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1490,14 +1367,13 @@ async def run(conn, args, remote_rt=None):
             found = slept.observe(now)
             if found:
                 log("slept", start=round(found[0], 1), end=round(found[1], 1), s=round(found[1] - found[0]))
-            await app.async_refresh()
-            await focus.refresh(app)
+            await term.refresh()
+            await focus.refresh(term)
             parts["refresh"] = time.monotonic() - t0
             if now - seed_ts > SEED_SCAN_S:
                 t = time.monotonic()
-                await seed_agents(app, states.read_states(), seed_checked)
-                live = {s.session_id for w in app.terminal_windows for t in w.tabs for s in t.all_sessions}
-                live |= {s.session_id for s in app.buried_sessions}
+                await seed_agents(term, states.read_states(), seed_checked)
+                live = {*term.session_ids(managed=False), *term.buried()}
                 if live:  # an empty list may be an iTerm2 hiccup: delete nothing then
                     for sid in states.prune_states(live):
                         log("state_pruned", session=sid)
@@ -1512,8 +1388,8 @@ async def run(conn, args, remote_rt=None):
             for sid in now_held ^ held:
                 log("subagents_hold" if sid in now_held else "subagents_release", session=sid)
             held = now_held
-            where, counts = layout(app)
-            buried_now = {s.session_id for s in app.buried_sessions}
+            where, counts = layout(term)
+            buried_now = set(term.buried())
             ours = load_buried()
 
             # The person unburied one of ours by hand: pin it until its state changes.
@@ -1546,13 +1422,13 @@ async def run(conn, args, remote_rt=None):
 
             if pending_requests():
                 t = time.monotonic()
-                await handle_requests(app, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
+                await handle_requests(term, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
                                       offer, real, bus_tasks=bus_tasks, bus_notice=bus_notice)
                 parts["requests"] = time.monotonic() - t
-                await app.async_refresh()
-                await focus.refresh(app)
-                where, counts = layout(app)
-                buried_now = {x.session_id for x in app.buried_sessions}
+                await term.refresh()
+                await focus.refresh(term)
+                where, counts = layout(term)
+                buried_now = set(term.buried())
 
             if focus.session and focus.app_active:
                 last_focus[focus.session] = now
@@ -1565,11 +1441,10 @@ async def run(conn, args, remote_rt=None):
                     continue
                 selected = False
                 if sid in where:
-                    win, tab, n_sessions, _ = where[sid]
-                    if n_sessions > 1:
+                    pane = where[sid]
+                    if pane.pane_count > 1:
                         continue  # split panes: not managed in POC 1
-                    window, is_buried = win.window_id, False
-                    selected = win.current_tab is not None and win.current_tab.tab_id == tab.tab_id
+                    window, is_buried, selected = pane.window_id, False, pane.selected
                 elif sid in ours:
                     window, is_buried = ours[sid]["window"], True
                 else:
@@ -1595,9 +1470,8 @@ async def run(conn, args, remote_rt=None):
                               if recs[sid].get("agent") == "claude" and recs[sid].get("agent_session")}
                 claude_names = agents.claude_titles(claude_ids.values()) if claude_ids else {}
                 for sid in listed:
-                    session = app.get_session_by_id(sid)
-                    if session is not None:
-                        names[sid] = clean_name(await session.async_get_variable("autoName"))
+                    if term.exists(sid):
+                        names[sid] = clean_name(await term.get(sid, "title"))
                     if sid in claude_ids and claude_ids[sid] in claude_names:
                         cname, csrc = claude_names[claude_ids[sid]]
                         if csrc == "user" or names.get(sid) in agents.PLACEHOLDER_NAMES:
@@ -1627,10 +1501,10 @@ async def run(conn, args, remote_rt=None):
                 names_ts = now
                 parts["names"] = time.monotonic() - t
             # The open sessions, saved for a reopen after a restart; and the offer of the last restart.
-            order = {w.window_id: i for i, w in enumerate(windows(app))}
+            order = {w: i for i, w in enumerate(term.window_ids())}
             saved = []
             for sid in listed:
-                window, index = (where[sid][0].window_id, where[sid][3]) if sid in where else (
+                window, index = (where[sid].window_id, where[sid].tab_index) if sid in where else (
                     ours.get(sid, {}).get("window", ""), ours.get(sid, {}).get("index", 0))
                 e = reopen.entry(real.get(sid, recs[sid]), names.get(sid), window, index,
                                  pinned=sid in pins, hidden=hidden[sid] if sid in hidden else None, tab=sid)
@@ -1738,8 +1612,7 @@ async def run(conn, args, remote_rt=None):
                         continue
                     pid = job_pids.get(sid)
                     if not pid:
-                        session = app.get_session_by_id(sid)
-                        pid = as_pid(await session.async_get_variable("jobPid")) if session is not None else None
+                        pid = as_pid(await term.get(sid, "job_pid")) if term.exists(sid) else None
                     new = agents.claude_status_update(rec, claude_session(pid), now) if pid else None
                     if new and (states.read_state(sid) or {}).get("ts") == rec.get("ts"):  # no hook event meanwhile
                         states.write_state(sid, new)
@@ -1752,8 +1625,7 @@ async def run(conn, args, remote_rt=None):
                 table = await asyncio.to_thread(process_table)
                 children = child_map(table)
                 for sid in listed:
-                    session = app.get_session_by_id(sid)
-                    pid = job_pids[sid] = as_pid(await session.async_get_variable("jobPid")) if session is not None else None
+                    pid = job_pids[sid] = as_pid(await term.get(sid, "job_pid")) if term.exists(sid) else None
                     if pid:
                         usage[sid] = tree_usage(table, pid, children)
                         hot[sid] = hot_update(hot_since, sid, recs[sid]["state"], usage[sid][0], now,
@@ -1798,17 +1670,15 @@ async def run(conn, args, remote_rt=None):
                 states.prune_codex_subagents(now)
                 quotas = row_quotas(listed, recs, statuses, models, codex_q)
             if hosts:
-                if focus.session and focus.app_active and app.get_session_by_id(focus.session):
-                    focus_tag = await remote_tag(app.get_session_by_id(focus.session), remote_tabs)
+                if focus.session and focus.app_active and term.exists(focus.session):
+                    focus_tag = await remote_tag(term, focus.session, remote_tabs)
                 elif not focus.app_active:
                     focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
                 else:
                     focus_tag = ""
             else:
                 focus_tag = ""
-            orders = tab_order([w.window_id for w in windows(app)],
-                               {sid: (w.window_id, i, [x.session_id for x in t.all_sessions].index(sid))
-                                for sid, (w, t, _, i) in where.items()}, ours)
+            orders = tab_order(term.window_ids(), {sid: (p.window_id, p.tab_index, p.pane_index) for sid, p in where.items()}, ours)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
             bus_nodes, bus_remote_raw = bus.load_snapshot(now=now)
@@ -1862,11 +1732,11 @@ async def run(conn, args, remote_rt=None):
             if args.apply and (unbury_now or bury_now):
                 t = time.monotonic()
                 for sid in unbury_now:
-                    await unbury(app, sid, ours.get(sid, {}))
+                    await term.unbury(sid, ours.get(sid, {}))
                     ours.pop(sid, None)
                     save_buried(ours)
                 for sid in bury_now:
-                    await bury(app, sid, focus, ours, d.reasons.get(sid, ""), selected_ok=sid in hidden)
+                    await bury(term, sid, focus, ours, d.reasons.get(sid, ""), selected_ok=sid in hidden)
                 parts["act"] = time.monotonic() - t
             tick_s = time.monotonic() - t0
             if tick_s > SLOW_TICK_S:
@@ -1890,17 +1760,12 @@ async def run(conn, args, remote_rt=None):
         except OSError:
             pass
     if args.apply:
-        await restore_all(app)
+        await restore_all(term)
     log("stop")
 
 
 LOST = "iterm2-lost"  # run_watched's result when the iTerm2 connection closed
 WATCH_S = 2.0
-
-
-def connection_closed(conn):
-    ws = conn.websocket
-    return ws is None or ws.closed
 
 
 async def run_watched(conn, args, remote_rt=None):
@@ -1985,36 +1850,6 @@ def start_login_watch():
 ITERM_RETRY_COOLDOWN_S = 5.0  # while remote_only runs, pause this long after a failed iTerm2 API connect
 
 
-def iterm2_running():
-    """True when the local iTerm2 application process is currently running.
-
-    macOS `pgrep` hides ancestor processes unless `-a` is passed (matters when `./run.sh start`
-    is launched from inside an iTerm2 tab).
-    """
-    try:
-        return subprocess.run(["pgrep", "-a", "-x", "iTerm2"], capture_output=True, timeout=2).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def iterm2_api_enabled(home=None):
-    """True when iTerm2's Python API (`EnableAPIServer`) is enabled and its Unix socket exists."""
-    base = Path(home) if home is not None else wezterm_cli.real_home()
-    pref = base / "Library" / "Preferences" / "com.googlecode.iterm2.plist"
-    try:
-        data = plistlib.loads(pref.read_bytes())
-    except (OSError, plistlib.InvalidFileException, ValueError):
-        return True  # unreadable prefs: let a single connect attempt check
-    if not isinstance(data, dict) or not data.get("EnableAPIServer"):
-        return False
-    sock = base / "Library" / "Application Support" / "iTerm2" / "private" / "socket"
-    return sock.exists()
-
-
-def iterm2_connectable():
-    return iterm2_running() and iterm2_api_enabled()
-
-
 def try_run_iterm2_once(args, runner=None, remote_rt=None):
     """Run one non-retrying iTerm2 connection attempt.
 
@@ -2022,20 +1857,11 @@ def try_run_iterm2_once(args, runner=None, remote_rt=None):
     else normal stop), or `(False, None)` immediately if iTerm2 refused/failed to connect so
     `run_remote_only` can keep remote monitoring alive without blocking.
     """
-    conn = iterm2.Connection()
     try:
-        fn = runner or (lambda c: conn.run_until_complete(c, retry=False))
-        res = fn(lambda c: run_watched(c, args, remote_rt=remote_rt))
-        return True, res
-    except (ConnectionRefusedError, OSError, Exception) as e:  # noqa: BLE001 - fall back to remote_only
+        return True, iterm2_backend.run_once(lambda c: run_watched(c, args, remote_rt=remote_rt), runner)
+    except Exception as e:  # noqa: BLE001 - fall back to remote_only
         log("iterm2_connect_deferred", error=repr(e)[:160])
         return False, None
-    finally:
-        if getattr(conn, "loop", None) is not None and not conn.loop.is_closed():
-            try:
-                conn.loop.close()
-            except Exception:  # noqa: BLE001
-                pass
 
 
 async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0, remote_rt=None):
@@ -2131,7 +1957,7 @@ def run_reconnecting(args):
     try:
         while True:
             if not _acquire_remote_hosts(remote_rt)[0]:
-                if iterm2.run_until_complete(lambda conn: run_watched(conn, args, remote_rt=remote_rt), retry=True) != LOST:
+                if iterm2_backend.run_until_complete(lambda conn: run_watched(conn, args, remote_rt=remote_rt), retry=True) != LOST:
                     return
                 log("iterm2_lost")
                 time.sleep(WATCH_S)
@@ -2203,7 +2029,7 @@ def main():
     except BlockingIOError:
         sys.exit("agent-hover daemon already running (lock held). Use ./run.sh stop first.")
     if args.restore:
-        iterm2.run_until_complete(lambda conn: run(conn, args))
+        iterm2_backend.run_until_complete(lambda conn: run(conn, args))
     else:
         start_login_watch()
         run_reconnecting(args)

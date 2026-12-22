@@ -2,6 +2,8 @@ import asyncio
 import json
 
 from agent_hover import daemon, marks, reopen, states
+from agent_hover.backends import iterm2_backend
+from agent_hover.backends.iterm2_backend import ITerm2Backend
 
 A = "11111111-1111-4111-8111-111111111111"
 B = "22222222-2222-4222-8222-222222222222"
@@ -133,6 +135,7 @@ class FakeTab:
     def __init__(self, session=None):
         self.current_session = session or FakeSession()
         self.all_sessions = [self.current_session]
+        self.tab_id = self.current_session.session_id
 
 
 class FakeWindow:
@@ -172,9 +175,9 @@ def reopen_in(app, entries, monkeypatch, tmp_path, recs=None, focused=None):
         w = FakeWindow()
         app.terminal_windows.append(w)
         return w
-    monkeypatch.setattr(daemon.iterm2.Window, "async_create", new_window)
+    monkeypatch.setattr(iterm2_backend.iterm2.Window, "async_create", new_window)
     pins, hidden = marks.Marks(tmp_path / "pins.json"), marks.Marks(tmp_path / "hidden.json")
-    done = asyncio.run(daemon.reopen_tabs(app, entries, recs or {}, pins, hidden, focused))
+    done = asyncio.run(daemon.reopen_tabs(ITerm2Backend(app), entries, recs or {}, pins, hidden, focused))
     return done, pins, hidden
 
 
@@ -232,12 +235,12 @@ def test_reopen_request_uses_only_the_offer(monkeypatch, tmp_path):
     monkeypatch.setattr(reopen.commands, "load", lambda: {})
     pins, hidden = marks.Marks(tmp_path / "pins.json"), marks.Marks(tmp_path / "hidden.json")
     app.buried_sessions = []
-    asyncio.run(daemon.handle_requests(app, {}, {}, hidden=hidden, pins=pins, offer=offer, recs={}))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(app), {}, {}, hidden=hidden, pins=pins, offer=offer, recs={}))
     typed = [t.current_session.typed for t in app.terminal_windows[0].tabs]
     assert typed == [[], [f"cd {folder} && claude --resume {A}\n"]]
     assert [x["agent_session"] for x in offer.sessions] == [B]
     (req_dir / "2.json").write_text(json.dumps({"action": "reopen_discard"}))
-    asyncio.run(daemon.handle_requests(app, {}, {}, hidden=hidden, pins=pins, offer=offer, recs={}))
+    asyncio.run(daemon.handle_requests(ITerm2Backend(app), {}, {}, hidden=hidden, pins=pins, offer=offer, recs={}))
     assert offer.sessions == [] and not (tmp_path / "reopen.json").exists()
 
 

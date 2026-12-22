@@ -1,6 +1,7 @@
 import json
 
 from agent_hover import daemon, marks
+from agent_hover.backends.iterm2_backend import ITerm2Backend
 
 
 def rec(agent_session, state="idle", agent="claude"):
@@ -113,7 +114,7 @@ def test_bury_a_selected_hidden_tab_but_not_the_focused_one(tmp_path, monkeypatc
     monkeypatch.setattr(daemon.states, "BURIED_FILE", tmp_path / "buried.json")
     # A restored hidden tab that is the selected tab of a background window.
     app = _App(_Window("SEL", "OTHER"))
-    assert asyncio.run(daemon.bury(app, "SEL", _Focus(), {}, "park")) is False  # normal parking: never
-    assert asyncio.run(daemon.bury(app, "SEL", _Focus(), {}, "park", selected_ok=True)) is True
+    assert asyncio.run(daemon.bury(ITerm2Backend(app), "SEL", _Focus(), {}, "park")) is False  # normal parking: never
+    assert asyncio.run(daemon.bury(ITerm2Backend(app), "SEL", _Focus(), {}, "park", selected_ok=True)) is True
     app = _App(_Window("SEL", "OTHER"))
-    assert asyncio.run(daemon.bury(app, "SEL", _Focus("SEL"), {}, "park", selected_ok=True)) is False
+    assert asyncio.run(daemon.bury(ITerm2Backend(app), "SEL", _Focus("SEL"), {}, "park", selected_ok=True)) is False
