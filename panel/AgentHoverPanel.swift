@@ -529,7 +529,7 @@ final class ReopenLineView: NSView {
             NSColor.labelColor.withAlphaComponent(0.12).setFill()
             NSBezierPath(roundedRect: dismissRect.insetBy(dx: 1, dy: 2), xRadius: 4, yRadius: 4).fill()
         }
-        if let img = rowIcon("xmark", onX ? .labelColor : .secondaryLabelColor) {
+        if let img = rowIcon("xmark", onX ? .labelColor : infoColor) {
             img.draw(in: NSRect(x: dismissRect.midX - img.size.width / 2, y: (bounds.height - img.size.height) / 2,
                                 width: img.size.width, height: img.size.height))
         }
