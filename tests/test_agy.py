@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from agent_hover import agents, config_edit as ce, states
 
 PROJ = Path(__file__).resolve().parent.parent
@@ -349,6 +351,40 @@ def test_agy_tab_routing_for_shared_server(tmp_path, monkeypatch):
     # Once u2 is linked to c2, a detached third conversation in the same folder does NOT clobber u1 or u2.
     states.write_state(u2, {"iterm": u2, "agent": "agy", "state": "idle", "agent_session": c2, "cwd": str(proj)})
     assert states.agy_tab("cccccccc-cccc-cccc-cccc-cccccccccccc", str(proj)) is None
+
+
+def run_hook_under(tmp_path, *agy_argvs):
+    """Run the real hook below processes named agy, outermost first, in an iTerm2 tab. Returns
+    the state of that tab, or None."""
+    import shlex
+    tab = "11111111-1111-1111-1111-111111111111"
+    cmd = shlex.join([sys.executable, "-I", str(PROJ / "agent_hover" / "hook.py"), "agy", "PreInvocation"])
+    for args in reversed(agy_argvs):  # bash with argv[0] "agy"; "; exit" keeps it alive as the parent
+        cmd = f"exec -a agy /bin/bash -c {shlex.quote(cmd + '; exit $?')} {shlex.join(args)}"
+        cmd = f"/bin/bash -c {shlex.quote(cmd)}"
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "AGENT_HOVER_HOME": str(tmp_path / "hover"),
+           "ITERM_SESSION_ID": f"w0t0p0:{tab}"}
+    r = subprocess.run(["/bin/bash", "-c", cmd], input=json.dumps({"conversationId": CONV, "workspacePaths": [str(tmp_path)]}),
+                       capture_output=True, text=True, env=env, timeout=20)
+    assert r.returncode == 0, r.stderr
+    path = tmp_path / "hover" / "state" / f"{tab}.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+@pytest.mark.parametrize("args", [["--hub"], ["--model", "x", "--hub", "--hub-port=4400"]])
+def test_hub_web_chats_never_show_in_the_tab_that_started_it(tmp_path, args):
+    assert run_hook_under(tmp_path, args) is None
+    assert not list((tmp_path / "hover").rglob("*.json*"))  # no command line, no event
+
+
+@pytest.mark.parametrize("chain", [
+    [["--model", "x"]],
+    [["-i", "--hub"]],  # the text of a prompt, not the option
+    [["--hub"], ["--model", "x"]],  # an agy tab started from a hub
+])
+def test_agy_tab_that_is_no_hub_still_reports(tmp_path, chain):
+    rec = run_hook_under(tmp_path, *chain)
+    assert rec and rec["agent"] == "agy" and rec["agent_session"] == CONV
 
 
 def test_agy_waiting_update_status_fallback_upgrade_and_clear():

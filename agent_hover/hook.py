@@ -96,6 +96,18 @@ def from_agy_server():
     return False
 
 
+def from_agy_hub():
+    """True when this hook runs under `agy --hub`: its chats are in the browser, but its
+    ITERM_SESSION_ID is the one of the tab that started it. The nearest agy process decides: an
+    agy tab or a shared `agy server` that a hub started is not a hub."""
+    from agent_hover import commands
+    for pid in commands.parent_pids(os.getppid(), depth=4):
+        argv = commands.process_argv(pid) or []
+        if argv and Path(argv[0]).name == "agy":
+            return any(name == "--hub" for name, _ in commands.option_groups("agy", argv[1:]))
+    return False
+
+
 def main():
     agent = sys.argv[1] if len(sys.argv) > 1 else "unknown"
     try:
@@ -124,6 +136,8 @@ def main():
                                                                    else "transcript_path")})
             return
     if agent == "agy":
+        if from_agy_hub():
+            return  # a web chat: no tab shows it
         payload = states.agy_payload(sys.argv[2] if len(sys.argv) > 2 else "", payload)
         if payload.get("hook_event_name") in ("SessionStart", "PreInvocation") and payload.get("session_id"):
             try:
