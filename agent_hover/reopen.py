@@ -203,12 +203,23 @@ class Offer:
         """The entries to reopen: these agent session IDs (None: all), in the saved order."""
         return [e for e in self.sessions if ids is None or e["agent_session"] in ids]
 
+    def dismiss(self, ids=None):
+        """Hide these sessions (None: all) from the panel's line. They stay in the offer, for
+        `./run.sh reopen`: the search cannot resume an agy session. Returns how many."""
+        found = [e for e in self.pick(ids) if not e.get("dismissed")]
+        for e in found:
+            e["dismissed"] = True
+        if found:
+            self.save()
+        return len(found)
+
     def panel(self):
         """For panel.json: what the panel lists, or None."""
-        if not self.sessions:
+        shown = [e for e in self.sessions if not e.get("dismissed")]
+        if not shown:
             return None
         return {"ended": self.ended, "sessions": [{k: e.get(k) for k in ("agent", "agent_session", "name", "cwd")}
-                                                   for e in self.sessions]}
+                                                   for e in shown]}
 
 
 def groups(entries):

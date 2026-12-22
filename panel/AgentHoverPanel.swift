@@ -478,20 +478,34 @@ final class ClosedRowView: NSView {
 }
 
 /// The line at the top of the list when agents were open before a restart. A click opens the
-/// confirm dialog (Controller.confirmReopen).
+/// confirm dialog (Controller.confirmReopen). The x at its end hides the line (Controller.dismissReopen).
 final class ReopenLineView: NSView {
     let count: Int
     let ended: Double?
     let onClick: () -> Void
+    let onDismiss: () -> Void
     private var hover = false
 
-    init(count: Int, ended: Double?, frame: NSRect, onClick: @escaping () -> Void) {
+    init(count: Int, ended: Double?, frame: NSRect, onDismiss: @escaping () -> Void, onClick: @escaping () -> Void) {
         self.count = count
         self.ended = ended
+        self.onDismiss = onDismiss
         self.onClick = onClick
         super.init(frame: frame)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                       owner: self, userInfo: nil))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways,
+                                                              .inVisibleRect], owner: self, userInfo: nil))
+        toolTip = "Click: choose the agents to reopen\n×: hide this line (./run.sh reopen still lists them)"
+    }
+
+    private var dismissRect: NSRect {
+        NSRect(x: bounds.width - pad - fs(26), y: 0, width: fs(24), height: bounds.height)
+    }
+
+    /// As in RowView: read at draw time, since the views are rebuilt each second.
+    private var cursor: NSPoint? {
+        guard let w = window else { return nil }
+        let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        return bounds.contains(p) ? p : nil
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -499,19 +513,36 @@ final class ReopenLineView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
-    override func mouseDown(with event: NSEvent) { onClick() }
+    override func mouseMoved(with event: NSEvent) { needsDisplay = true }
+    override func mouseDown(with event: NSEvent) {
+        if dismissRect.contains(convert(event.locationInWindow, from: nil)) { onDismiss() } else { onClick() }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        if hover {
+        let c = cursor
+        if hover || c != nil {
             NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 5, yRadius: 5).fill()
+        }
+        let onX = c.map { dismissRect.contains($0) } ?? false
+        if onX {
+            NSColor.labelColor.withAlphaComponent(0.12).setFill()
+            NSBezierPath(roundedRect: dismissRect.insetBy(dx: 1, dy: 2), xRadius: 4, yRadius: 4).fill()
+        }
+        if let img = rowIcon("xmark", onX ? .labelColor : .secondaryLabelColor) {
+            img.draw(in: NSRect(x: dismissRect.midX - img.size.width / 2, y: (bounds.height - img.size.height) / 2,
+                                width: img.size.width, height: img.size.height))
         }
         let y = (bounds.height - fs(15)) / 2
         drawCentered(text("↻", .systemBlue, bold: true), centerX: pad + fs(20), y: y)
         let s = NSMutableAttributedString(attributedString: text(
             "Reopen \(count) agent\(count > 1 ? "s" : "") open before the restart", .labelColor))
         if let t = ended, t > 0 { s.append(text("  \(age(t).trimmingCharacters(in: .whitespaces)) ago · click to choose", infoColor, size: 11)) }
-        s.draw(at: NSPoint(x: pad + fs(32), y: y))
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        s.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: s.length))
+        let x = pad + fs(32)
+        s.draw(in: NSRect(x: x, y: y, width: max(0, dismissRect.minX - fs(4) - x), height: fs(16)))
     }
 }
 
@@ -1497,6 +1528,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     var pillRow: Row?  // the tab the pill shows; a click on the pill raises it
     // A pin or unpin shows at once: kept here until panel.json agrees (or 5 s pass).
     var pendingPins: [String: (on: Bool, since: Date)] = [:]
+    var reopenDismissed: Date?  // the reopen line's x was clicked
     var pendingHides: [String: Date] = [:]  // a hide shows at once (row buried) until panel.json agrees
     // Question preview: a second small panel beside the list, for the waiting row under the mouse.
     let preview = Panel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless],
@@ -2449,7 +2481,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
         if !snap.apply { out.append(text("  dry run", dimColor, size: 10)) }
         if snap.update == true { out.append(text("  ↑ update", .systemBlue, size: 10)) }
-        if let n = snap.reopen?.sessions.count, n > 0 { out.append(text("  ↻ \(n)", .systemBlue, bold: true)) }
+        if let n = reopenOffer?.sessions.count, n > 0 { out.append(text("  ↻ \(n)", .systemBlue, bold: true)) }
         return out
     }
 
@@ -2572,9 +2604,9 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
         if let o = offer {
             let v = ReopenLineView(count: o.sessions.count, ended: o.ended,
-                                   frame: NSRect(x: 0, y: y, width: width, height: rowHeight)) {
-                [weak self] in self?.confirmReopen(o)
-            }
+                                   frame: NSRect(x: 0, y: y, width: width, height: rowHeight),
+                                   onDismiss: { [weak self] in self?.dismissReopen(o) },
+                                   onClick: { [weak self] in self?.confirmReopen(o) })
             listView.addSubview(v)
             closedViews.append(v)
             y += rowHeight
@@ -2750,7 +2782,16 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     /// The sessions open before a restart, if the daemon offers any.
     var reopenOffer: ReopenOffer? {
         guard fresh, let o = snapshot?.reopen, !o.sessions.isEmpty else { return nil }
+        // Dismissed just now: do not wait for the daemon's next panel.json.
+        if let t = reopenDismissed, Date().timeIntervalSince(t) < 5 { return nil }
         return o
+    }
+
+    /// The reopen line's x: hide the line. The daemon keeps the sessions for `./run.sh reopen`.
+    func dismissReopen(_ offer: ReopenOffer) {
+        sendRequest("reopen_dismiss", "", extra: ["sessions": offer.sessions.map { $0.agent_session }])
+        reopenDismissed = Date()
+        layout()
     }
 
     /// Show a modal alert cleanly above the floating panel and hide any hover preview/info frames.

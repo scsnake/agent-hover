@@ -219,6 +219,24 @@ def test_reopen_second_window_is_new_and_bad_folder_is_skipped(monkeypatch, tmp_
     assert app.terminal_windows[1].tabs[0].current_session.typed == [f"cd {tmp_path} && claude --resume {B}\n"]
 
 
+def test_dismiss_hides_the_line_and_keeps_the_sessions(monkeypatch, tmp_path):
+    req_dir = tmp_path / "requests"
+    req_dir.mkdir()
+    monkeypatch.setattr(daemon, "REQUEST_DIR", req_dir)
+    offer = reopen.Offer(tmp_path / "reopen.json")
+    offer.merge([e(A), e(B)], 1.0, 2.0)
+    (req_dir / "1.json").write_text(json.dumps({"action": "reopen_dismiss", "session": "", "sessions": [A, B]}))
+    term = ITerm2Backend(FakeApp([]))
+    asyncio.run(daemon.handle_requests(term, {}, {}, offer=offer))
+    assert offer.panel() is None
+    again = reopen.Offer(tmp_path / "reopen.json")  # also after a daemon restart
+    assert again.panel() is None
+    assert [x["agent_session"] for x in again.pick()] == [A, B]  # ./run.sh reopen --all
+    # The next restart shows the line again, with only its new sessions.
+    again.merge([e(A), e(C)], 3.0, 4.0)
+    assert [x["agent_session"] for x in again.panel()["sessions"]] == [C]
+
+
 def test_reopen_never_types_into_a_tab_with_no_current_session(monkeypatch, tmp_path):
     shell = FakeSession(path=str(tmp_path))
     front = FakeWindow([FakeTab(shell)])

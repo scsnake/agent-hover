@@ -607,6 +607,7 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
     "close" (the stale line's close icon, after the panel's confirm dialog): see close_tab.
     "reopen" / "reopen_discard" (the panel's reopen line): reopen or forget the sessions open
     before a restart ("sessions": their agent session IDs; none: all). See reopen_tabs.
+    "reopen_dismiss" (the reopen line's x): hide the line, but keep the sessions.
     A remote row (session "host:tmux-..."): "peek" reads its tmux pane, "raise" see raise_remote."""
     buried_now = set(term.buried()) if term is not None else set()
     hidden = {} if hidden is None else hidden
@@ -669,6 +670,10 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
                 handled = {(e["agent"], e["agent_session"]) for e in entries}
                 log("reopen_discard", n=len(handled))
             offer.drop(handled)
+            continue
+        if req.get("action") == "reopen_dismiss" and offer is not None:
+            ids = req.get("sessions")
+            log("reopen_dismiss", n=offer.dismiss(set(ids) if isinstance(ids, list) else None))
             continue
         if req.get("action") == "close" and sid and not far:
             why = await close_tab(term, sid, req.get("last"), ours)
