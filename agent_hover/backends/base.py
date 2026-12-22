@@ -1,4 +1,5 @@
-"""What the daemon needs from a terminal app. One backend per terminal (iterm2_backend.py).
+"""What the daemon needs from a terminal app. One backend per terminal (iterm2_backend.py,
+wezterm_backend.py).
 
 A tab or pane is named by its session ID, a plain string ("sid"): the daemon never holds an object
 of the terminal's library. The daemon decides what to bury and when; a backend only does it.
@@ -53,7 +54,7 @@ class TerminalBackend(Protocol):
     def buried(self) -> list[str]:
         """The hidden (buried) sessions, also the ones the person buried."""
 
-    def alone(self, sid: str) -> bool:
+    async def alone(self, sid: str) -> bool:
         """Now, not as of the last refresh(): the session is the current and only pane of a visible
         tab. Ask right before typing into a tab: the person can split it at any time."""
 

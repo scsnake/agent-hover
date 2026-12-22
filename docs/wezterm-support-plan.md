@@ -200,6 +200,18 @@ Create a thin async protocol so `daemon.py` does not import `iterm2` directly:
 
 ### Stage 3 — Full Local Agent Tabs in WezTerm (`wezterm_backend.py`, Hooks, Parking, `agent-bus`)
 
+> **Status 2026-12-22:** Steps 1 and 2 are done. The daemon does not use `wezterm_backend.py` yet: there is no `"terminal"`
+> setting for local tabs, and the hooks (step 3) do not know `wz-*` IDs. iTerm2 stays the local terminal.
+>
+> Differences from Sections 3 and 4.1:
+> - A window whose selected tab is not known counts all its tabs as selected, so none of them parks. Section 3.4 used the
+>   first tab, which could hide the tab on the screen.
+> - A pane that moves gets a new tab ID, so the selected tab is remembered by pane.
+> - An agent counts as the tab's job only in the foreground, or as a parent of the foreground job.
+> - Unbury uses the old window, then the front window. The old workspace is not saved.
+>
+> Not tested: two WezTerm windows on the screen, and `activate-pane` on a tab in another workspace.
+
 1. **Live CLI smoke test (30 min):** Verify `move-pane-to-new-tab --new-window --workspace agent-hover-parked`, `is_active` across multi-tab windows, `activate-pane` focus behavior when another app is frontmost, and CLI latency.
 2. **Implement `wezterm_backend.py`:** `snapshot` (`REAL_HOME` socket, `file://` `cwd` decode, `last_selected_tab[window_id]`, TTY `ps` tree lookup), `bury`, `unbury`, `activate`, `get_screen`, `send_text` (`--no-paste`), `create_tab`, `close`.
 3. **Hooks, Reopen, and `agent-bus`:**

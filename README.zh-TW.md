@@ -281,7 +281,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<分頁>.json
 | `agent_hover/reopen.py` | 保存開著的工作階段，供重新啟動後還原（`sessions.json`、`reopen.json`） |
 | `agent_hover/sleeps.py` | Mac 睡眠（闔上螢幕）的時間，不計入閒置時間（`sleeps.json`） |
 | `agent_hover/daemon.py` | iTerm2 背景程式 |
-| `agent_hover/backends/` | 背景程式需要的終端機介面（`base.py`）與 iTerm2 實作（`iterm2_backend.py`） |
+| `agent_hover/backends/` | 背景程式需要的終端機介面（`base.py`），以及 iTerm2（`iterm2_backend.py`）與 WezTerm（`wezterm_backend.py`，尚未啟用）的實作 |
 | `agent_hover/bus.py` | 選用的 `agent-bus` 讀取、團隊分組與右鍵操作（未安裝 `agent-bus` 時自動略過） |
 | `agent_hover/search.py` | 依名稱、資料夾、對話搜尋；從對話紀錄讀出模型 |
 | `agent_hover/config_edit.py` | 安裝、移除、還原 hook 項目 |

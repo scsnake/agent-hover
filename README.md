@@ -281,7 +281,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<tab>.json
 | `agent_hover/reopen.py` | Open sessions saved for a reopen after a restart (`sessions.json`, `reopen.json`) |
 | `agent_hover/sleeps.py` | Time the Mac slept (lid closed), left out of idle times (`sleeps.json`) |
 | `agent_hover/daemon.py` | The iTerm2 daemon |
-| `agent_hover/backends/` | What the daemon needs from a terminal (`base.py`), and the iTerm2 version of it (`iterm2_backend.py`) |
+| `agent_hover/backends/` | What the daemon needs from a terminal (`base.py`), and its versions for iTerm2 (`iterm2_backend.py`) and WezTerm (`wezterm_backend.py`, not in use yet) |
 | `agent_hover/bus.py` | Optional `agent-bus` reader, team grouping and right-click bus actions (no-op when `agent-bus` is absent) |
 | `agent_hover/search.py` | Search by name, folder, chat text; model from the transcript |
 | `agent_hover/config_edit.py` | Install, uninstall and restore of the hook entries |
