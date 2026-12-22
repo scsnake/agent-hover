@@ -46,7 +46,7 @@ def test_select_nodes_by_cwd_matches_panel_rows():
     ]
     panel_rows = [
         {"host": None, "cwd": "/Users/x/ai-skills", "name": "tab1", "bus": {"name": "a1"}},
-        {"host": "cthgpu", "cwd": "/data/ai-skills", "name": "far", "bus": {"name": "b1"}},  # remote ignored
+        {"host": "gpubox", "cwd": "/data/ai-skills", "name": "far", "bus": {"name": "b1"}},  # remote ignored
     ]
     selected, missing = reset_bus.select_nodes(nodes, cwds=["ai-skills"], panel_rows=panel_rows)
     assert [n["name"] for n in selected] == ["a1"] and missing == []

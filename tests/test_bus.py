@@ -473,11 +473,11 @@ def test_cross_device_task_counts_and_remote_sessions(tmp_path):
             # Device-qualified local addresses must count as local.
             {"creator": "macbook/@lead", "assignee": "macbook/@api", "owner": "@api", "state": "running"},
             # Cross-device task created by local lead for remote worker: counts for local lead, NOT local api.
-            {"creator": "macbook/@lead", "assignee": "cthgpu/@api", "owner": "cthgpu/@api", "state": "claimed"},
+            {"creator": "macbook/@lead", "assignee": "gpubox/@api", "owner": "gpubox/@api", "state": "claimed"},
             # Task created by remote lead for local worker: counts for local api, NOT local lead.
-            {"creator": "cthgpu/@lead", "assignee": "macbook/@api", "owner": None, "state": "queued"},
+            {"creator": "gpubox/@lead", "assignee": "macbook/@api", "owner": None, "state": "queued"},
             # Purely remote task: counts for neither local node.
-            {"creator": "cthgpu/@lead", "assignee": "cthgpu/@api", "owner": "cthgpu/@api", "state": "running"},
+            {"creator": "gpubox/@lead", "assignee": "gpubox/@api", "owner": "gpubox/@api", "state": "running"},
             # Final task: ignored.
             {"creator": "macbook/@lead", "assignee": "macbook/@api", "owner": "macbook/@api", "state": "done"},
         ],
@@ -496,9 +496,9 @@ def test_cross_device_task_counts_and_remote_sessions(tmp_path):
             expires_at REAL NOT NULL,
             PRIMARY KEY (device, address)
         );
-        INSERT INTO remote_sessions VALUES ('cthgpu', '@w1', 'claude', 'worker', '/data/p', 'busy', 100.0, 500.0);
-        INSERT INTO remote_sessions VALUES ('cthgpu', '@lead', 'agy', 'orchestrator', '/data/p', 'idle', 100.0, 500.0);
-        INSERT INTO remote_sessions VALUES ('cthgpu', '@expired', 'codex', 'worker', NULL, '?', 50.0, 150.0);
+        INSERT INTO remote_sessions VALUES ('gpubox', '@w1', 'claude', 'worker', '/data/p', 'busy', 100.0, 500.0);
+        INSERT INTO remote_sessions VALUES ('gpubox', '@lead', 'agy', 'orchestrator', '/data/p', 'idle', 100.0, 500.0);
+        INSERT INTO remote_sessions VALUES ('gpubox', '@expired', 'codex', 'worker', NULL, '?', 50.0, 150.0);
         INSERT INTO remote_sessions VALUES ('office', '@win-1', 'codex', 'worker', 'C:/src', '?', 110.0, 600.0);
         INSERT INTO remote_sessions VALUES ('macbook', '@lead', 'claude', 'orchestrator', '/tmp', 'idle', 100.0, 600.0);
         """
@@ -512,8 +512,8 @@ def test_cross_device_task_counts_and_remote_sessions(tmp_path):
     assert (by["api"]["tasks"], by["api"]["worker_tasks"], by["api"]["created_tasks"]) == (2, 2, 0)
     # Ordered by device, orchestrator before worker, excluding expired and local device.
     assert [(r["device"], r["address"]) for r in remote_at_200] == [
-        ("cthgpu", "@lead"),
-        ("cthgpu", "@w1"),
+        ("gpubox", "@lead"),
+        ("gpubox", "@w1"),
         ("office", "@win-1"),
     ]
     # Cache filters expires_at in memory even without bus.db-wal changing.
@@ -521,9 +521,9 @@ def test_cross_device_task_counts_and_remote_sessions(tmp_path):
     assert [(r["device"], r["address"]) for r in remote_at_550] == [("office", "@win-1")]
 
     # Deduplication against SSH far_rows uses bus.device when present (even if host label differs).
-    far_rows = [{"host": "gpu-box", "bus": {"name": "lead", "device": "cthgpu"}}]
+    far_rows = [{"host": "gpu-box", "bus": {"name": "lead", "device": "gpubox"}}]
     shown = bus.panel_remote_sessions(remote_at_200, far_rows)
-    assert [(r["device"], r["address"]) for r in shown] == [("cthgpu", "@w1"), ("office", "@win-1")]
+    assert [(r["device"], r["address"]) for r in shown] == [("gpubox", "@w1"), ("office", "@win-1")]
 
     # Turning cross_device off stops returning remote_sessions immediately (config.json stat invalidates cache).
     (tmp_path / "config.json").write_text(
