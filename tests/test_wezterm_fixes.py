@@ -7,6 +7,7 @@ import types
 import pytest
 
 from agent_hover import daemon, remote, wezterm_cli
+from agent_hover.backends import iterm2_backend
 
 TTY = "/dev/ttys018"
 SID = "wz-65289-0"
@@ -32,6 +33,19 @@ def wez(tmp_path, monkeypatch):
     (host,) = remote.load_hosts({"remote": {"hosts": [{"name": "gpubox", "connect": ["ssh", "gpubox"]}]}})
     host.online, host.ts = True, 1.0
     return host
+
+
+def ssh_ends(monkeypatch, *ends):
+    """The local ends of this Mac's ssh connections, as lsof prints them."""
+    real = remote.subprocess.run
+
+    def run(cmd, **kw):
+        if cmd[0] != "lsof":
+            return real(cmd, **kw)
+        port = next(a for a in cmd if a.startswith("-iTCP:")).split(":")[1]
+        return types.SimpleNamespace(stdout="".join(f"p1\nf3\nn{e}->10.0.0.1:22\n" for e in ends if e.endswith(f":{port}")))
+
+    monkeypatch.setattr(remote.subprocess, "run", run)
 
 
 def answer(clients, seen_ip):
@@ -68,8 +82,9 @@ def focus(host, tabs):
 
 def test_pane_that_went_to_another_host_is_not_the_session(wez, monkeypatch):
     # The pane had session "a"; now it runs `ssh other`. "a" still has a client: a phone.
-    monkeypatch.setattr(wez, "run", lambda script, timeout=10: answer([("a", "10.0.0.99", 40000, 9000)], "127.0.0.1"))
-    monkeypatch.setattr(remote, "local_ssh_ends", lambda ttys=None: {TTY: {("127.0.0.1", 61000): 5.0}})
+    monkeypatch.setattr(wez, "run", lambda script, timeout=10: answer([("a", "10.0.0.99", 40000, 9000)], "10.0.0.2"))
+    ssh_ends(monkeypatch, "10.0.0.2:50000")  # the host sees our own query unchanged
+    monkeypatch.setattr(remote, "local_ssh_ends", lambda ttys=None: {TTY: {("10.0.0.2", 61000): 5.0}})
     tabs = {SID: "gpubox:a"}
     assert focus(wez, tabs) == "" and tabs == {}
     tabs = {SID: "gpubox:a"}
@@ -77,6 +92,7 @@ def test_pane_that_went_to_another_host_is_not_the_session(wez, monkeypatch):
 
 
 def test_unmatched_pane_stays_tagged_when_nothing_is_proven(wez, monkeypatch):
+    ssh_ends(monkeypatch, "192.168.1.45:50000")
     monkeypatch.setattr(remote, "local_ssh_ends", lambda ttys=None: {TTY: {("192.168.1.45", 51234): 120.0}})
     # Behind NAT the host sees a public address, for its own query too.
     monkeypatch.setattr(wez, "run", lambda script, timeout=10: answer([("a", "203.0.113.8", 61992, 120)], "203.0.113.8"))
@@ -84,7 +100,8 @@ def test_unmatched_pane_stays_tagged_when_nothing_is_proven(wez, monkeypatch):
     assert focus(wez, tabs) == "gpubox:a"
     assert click(wez, tabs, monkeypatch) == ([0], 0)
     # A custom "attach" can take another route than the query: no proof either.
-    monkeypatch.setattr(wez, "run", lambda script, timeout=10: answer([("a", "10.0.0.99", 40000, 120)], "127.0.0.1"))
+    monkeypatch.setattr(wez, "run", lambda script, timeout=10: answer([("a", "10.0.0.99", 40000, 120)], "10.0.0.2"))
+    ssh_ends(monkeypatch, "10.0.0.2:50000")
     monkeypatch.setattr(wez, "attach", "ssh -J jump -t gpubox tmux attach")
     assert click(wez, tabs, monkeypatch) == ([0], 0)
 
@@ -97,11 +114,47 @@ def test_session_whose_clients_all_run_in_other_tabs(wez):
     assert remote.runs_elsewhere(wez, TTY, clients, {"a"}, local, "a") is False  # also a client we cannot identify
 
 
-def test_seen_ip_and_local_address():
-    assert remote.parse_seen_ip(answer([], "10.0.0.7")[1]) == "10.0.0.7"
-    assert remote.parse_seen_ip(f"{remote.MARK} self\n\n") == "" and remote.parse_seen_ip("") == ""
-    assert remote.is_local_ip("127.0.0.1") is True
-    assert not any(remote.is_local_ip(ip) for ip in ("203.0.113.8", "", "not an ip"))
+def test_tab_behind_a_port_forward_is_raised_not_duplicated(wez, monkeypatch):
+    # `ssh -p 2222 localhost` forwards to the host's own sshd: the host sees 127.0.0.1, an address
+    # of this Mac too, but with the port of the forwarder.
+    monkeypatch.setattr(wez, "run", lambda script, timeout=10: answer([("a", "127.0.0.1", 40001, 100)], "127.0.0.1"))
+    ssh_ends(monkeypatch, "127.0.0.1:61000", "127.0.0.1:61001")
+    monkeypatch.setattr(remote, "local_ssh_ends", lambda ttys=None: {"/dev/ttys003": {("127.0.0.1", 61000): 100.0}})
+    monkeypatch.setattr(wez, "select", lambda pane: True)
+    wez.terminal = "iterm2"
+    done, tab_vars = [], {"tty": "/dev/ttys003", "jobName": "ssh", iterm2_backend.TAG_VAR: "gpubox:a"}
+
+    class Session:
+        session_id = "IT-1"
+
+        async def async_get_variable(self, name):
+            return tab_vars.get(name)
+
+        async def async_set_variable(self, name, value):
+            done.append(("tag", value))
+
+        async def async_activate(self, **kw):
+            done.append("raised")
+
+    class App:
+        window = types.SimpleNamespace(window_id="W", tabs=[types.SimpleNamespace(sessions=[Session()])])
+        terminal_windows, current_terminal_window = [window], window
+
+        async def async_activate(self, **kw):
+            pass
+
+    term = iterm2_backend.ITerm2Backend(App())
+    row = {"pane": "%4", "window": "1", "tmux_session": "a"}
+    assert asyncio.run(daemon.raise_remote(term, wez, row, {})) is True
+    assert done == ["raised"]  # the tag stays, and no new tab
+
+
+def test_seen_end_must_be_an_end_of_a_local_ssh(monkeypatch):
+    assert remote.parse_seen_end(answer([], "10.0.0.7")[1]) == ("10.0.0.7", 50000)
+    assert remote.parse_seen_end(f"{remote.MARK} self\n\n") is None and remote.parse_seen_end("") is None
+    ssh_ends(monkeypatch, "10.0.0.2:50000", "[fd00::2]:50001")
+    assert remote.ssh_owns_end(("10.0.0.2", 50000)) and remote.ssh_owns_end(("fd00::2", 50001))
+    assert not any(remote.ssh_owns_end(e) for e in (("10.0.0.3", 50000), ("10.0.0.2", 50002), None))
 
 
 def ticks(host, n, on_tick=lambda i: None):

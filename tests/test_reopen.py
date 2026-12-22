@@ -219,6 +219,47 @@ def test_reopen_second_window_is_new_and_bad_folder_is_skipped(monkeypatch, tmp_
     assert app.terminal_windows[1].tabs[0].current_session.typed == [f"cd {tmp_path} && claude --resume {B}\n"]
 
 
+def test_reopen_never_types_into_a_tab_with_no_current_session(monkeypatch, tmp_path):
+    shell = FakeSession(path=str(tmp_path))
+    front = FakeWindow([FakeTab(shell)])
+    front.tabs[0].current_session = None  # iTerm2 could not tell
+    reopen_in(FakeApp([front]), [e(A, "old1", cwd=str(tmp_path))], monkeypatch, tmp_path)
+    assert shell.typed == [] and len(front.tabs) == 2  # a new tab instead
+
+
+def test_reopen_never_types_into_a_tab_split_meanwhile(monkeypatch, tmp_path):
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+
+    def split(tab):
+        if len(tab.all_sessions) == 1:
+            tab.all_sessions.append(FakeSession())
+
+    # While the daemon reads the first tab, the person splits the second one.
+    first, second = FakeSession(path=str(one)), FakeSession(path=str(two))
+    front = FakeWindow([FakeTab(first), FakeTab(second)])
+    read = first.async_get_variable
+
+    async def read_slowly(name):
+        split(front.tabs[1])
+        return await read(name)
+    first.async_get_variable = read_slowly
+    reopen_in(FakeApp([front]), [e(A, "old1", cwd=str(two))], monkeypatch, tmp_path)
+    assert second.typed == [] and len(front.tabs) == 3
+    # The same while the daemon opens a new tab for another session.
+    shell = FakeSession(path=str(two))
+    front = FakeWindow([FakeTab(shell)])
+    create = front.async_create_tab
+
+    async def create_slowly():
+        split(front.tabs[0])
+        return await create()
+    front.async_create_tab = create_slowly
+    reopen_in(FakeApp([front]), [e(A, "old1", 0, cwd=str(one)), e(B, "old1", 1, cwd=str(two))], monkeypatch, tmp_path)
+    assert shell.typed == [] and len(front.tabs) == 3
+
+
 def test_reopen_request_uses_only_the_offer(monkeypatch, tmp_path):
     folder = tmp_path / "f"
     folder.mkdir()

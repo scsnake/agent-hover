@@ -753,7 +753,7 @@ async def plain_shells(term, recs, skip=None):
     out = []
     for p in term.panes():
         r = recs.get(p.sid)
-        if p.pane_count != 1 or p.sid == skip or (r and r.get("state") != states.ENDED):
+        if not term.alone(p.sid) or p.sid == skip or (r and r.get("state") != states.ENDED):
             continue
         try:
             job, path = await term.get(p.sid, "job_name"), await term.get(p.sid, "cwd")
@@ -784,6 +784,7 @@ async def reopen_tabs(term, entries, recs, pins, hidden, focused=None):
             if key[0] not in reopen.AGENTS or not states.UUID_RE.fullmatch(str(key[1])) or not Path(cwd).is_dir():
                 log("reopen_skip", agent=key[0], agent_session=key[1], cwd=cwd)
                 continue
+            shells = [x for x in shells if term.alone(x[1])]  # a new tab took time: the person may have split one
             match = next((x for x in shells if e.get("tab") and x[1] == e["tab"]), None)
             match = match or next((x for x in shells if x[2] == cwd and x[1] not in own
                                    and (window is None or x[0] == window)), None)

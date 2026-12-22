@@ -91,6 +91,11 @@ class ITerm2Backend:
     def buried(self):
         return [self._hold(s) for s in getattr(self.app, "buried_sessions", None) or []]
 
+    def alone(self, sid):
+        """iTerm2 updates its tabs in place on a layout change, also while the daemon waits."""
+        _, t = self._find_tab(sid)
+        return t is not None and len(t.all_sessions) == 1 and t.current_session is not None
+
     def exists(self, sid):
         return self.app.get_session_by_id(sid) is not None
 

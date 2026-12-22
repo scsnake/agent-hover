@@ -33,7 +33,6 @@ import argparse
 import json
 import re
 import shlex
-import socket
 import subprocess
 import sys
 import threading
@@ -290,21 +289,29 @@ def parse_clients_detail(text):
     return identified, unidentified
 
 
-def parse_seen_ip(text):
-    """The address that the host sees this Mac's own query come from (CLIENTS_SCRIPT), or ""."""
+def parse_seen_end(text):
+    """(ip, port) that the host sees this Mac's own query come from (CLIENTS_SCRIPT), or None."""
     _, found, rest = text.partition(f"{MARK} self\n")
-    return rest.split()[0] if found and rest.split() else ""
+    m = re.match(r"(\S+) (\d+) \S+ \d+\s", rest) if found else None
+    return (m[1], int(m[2])) if m else None
 
 
-def is_local_ip(ip):
-    """True when `ip` is an address of this Mac (no NAT or proxy between it and who saw it)."""
-    try:
-        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-        with socket.socket(family, socket.SOCK_DGRAM) as s:
-            s.bind((ip, 0))  # only a local address can be bound; sends nothing
-        return bool(ip)
-    except (OSError, UnicodeError):
+def ssh_owns_end(end):
+    """True when a local ssh process has this (ip, port) as its own end of a TCP connection: then
+    nothing between here and who saw it (NAT, proxy, port forward) changes the address. The
+    address alone is no proof: through a port forward the host sees 127.0.0.1."""
+    if not end:
         return False
+    try:
+        out = subprocess.run(["lsof", "-nP", "-a", "-c", "ssh", f"-iTCP:{end[1]}", "-Fn"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in out.splitlines():
+        ip, _, port = line[1:].partition("->")[0].rpartition(":")
+        if line[:1] == "n" and "->" in line and (ip.strip("[]"), port) == (end[0], str(end[1])):
+            return True
+    return False
 
 
 def parse_clients(text):
@@ -422,10 +429,9 @@ def runs_elsewhere(host, tty, clients, unidentified, local, tmux_session):
         return False
     if len(matched) == len(ours):
         return True  # each client of the session runs in another local tab
-    # The host sees this Mac's own address, and the pane uses the same route: the pane's
+    # The host sees our connections unchanged, and the pane uses the same route: the pane's
     # connection would be in the list. A custom "attach" can take another route.
-    direct = host.attach == host.default_attach() and is_local_ip(host.seen_ip)
-    return direct and not any((ip, port) in ends for _, ip, port, _ in ours)
+    return host.direct and host.attach == host.default_attach() and not any((ip, port) in ends for _, ip, port, _ in ours)
 
 
 def match_tab(clients, local, tmux_session):
@@ -796,7 +802,7 @@ class Host:
         self.interval = float(interval) if isinstance(interval, (int, float)) and interval >= 1 else 5.0
         self.log = log or (lambda kind, **kw: None)
         self.rows, self.ts, self.online = {}, 0.0, False
-        self.seen_ip = ""  # this Mac's address as the host sees it (client_snapshot)
+        self.direct = False  # the host sees our ssh connections with their local address and port
         self.models, self.models_ts = {}, 0.0  # agent session -> model
         self.lock = threading.Lock()
         self.stopped = threading.Event()
@@ -914,7 +920,7 @@ class Host:
         code, out = self.run(CLIENTS_SCRIPT, timeout=10)
         if code != 0:
             return [], None
-        self.seen_ip = parse_seen_ip(out)
+        self.direct = ssh_owns_end(parse_seen_end(out))
         return parse_clients_detail(out)
 
     def attach_command(self, row):

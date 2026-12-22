@@ -53,6 +53,10 @@ class TerminalBackend(Protocol):
     def buried(self) -> list[str]:
         """The hidden (buried) sessions, also the ones the person buried."""
 
+    def alone(self, sid: str) -> bool:
+        """Now, not as of the last refresh(): the session is the current and only pane of a visible
+        tab. Ask right before typing into a tab: the person can split it at any time."""
+
     def exists(self, sid: str) -> bool:
         """The session is open, visible or buried."""
 
