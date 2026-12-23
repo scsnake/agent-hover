@@ -819,7 +819,8 @@ async def reopen_tabs(term, entries, recs, pins, hidden, focused=None):
         await asyncio.sleep(0.8)  # new shells start, reused ones print their new prompt
     first = None
     for session, e, reused in todo:
-        await term.send_text(session, reopen.line(e))
+        cmd = await asyncio.to_thread(reopen.line, e)
+        await term.send_text(session, cmd)
         sid, mark = session, {"agent": e["agent"], "agent_session": e["agent_session"]}
         if e.get("hidden") is not None:
             hidden.put(sid, value=states.IDLE, **mark)  # a resumed agent starts idle: stays hidden until it changes

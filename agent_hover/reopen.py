@@ -262,16 +262,61 @@ def agy_home_prefix(agy_dir):
     return ""
 
 
-def line(e):
+_bus_discovery_cache = {}  # (resolved path, mtime_ns) -> bool
+
+
+def bus_supports_daemon_discovery(exe=None):
+    """True when the installed agent-bus CLI supports zero-capture agy daemon discovery
+    (agent-bus >= 0.3.1: daemon/cli_*.json + presence/<id>.lock)."""
+    exe = bus_executable() if exe is None else exe
+    if not exe:
+        return False
+    try:
+        p = Path(exe).resolve()
+        key = (str(p), p.stat().st_mtime_ns)
+    except OSError:
+        return False
+    if key in _bus_discovery_cache:
+        return _bus_discovery_cache[key]
+    supported = False
+    try:
+        with open(p, "rb") as f:
+            first = f.readline(512).decode("utf-8", "replace").strip()
+        if first.startswith("#!"):
+            argv = shlex.split(first[2:].strip())
+            if argv and any("python" in Path(a).name.lower() for a in argv):
+                r = subprocess.run(
+                    [*argv, "-c",
+                     "import agent_bus.adapters.agy as a; raise SystemExit(0 if hasattr(a, 'discover_daemon') else 1)"],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=2,
+                )
+                supported = r.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        supported = False
+    _bus_discovery_cache[key] = supported
+    return supported
+
+
+def _reopen_agy_bus_capture():
+    """True when config.json explicitly opts in to -i bus agy-capture on reopened agy tabs."""
+    dcfg = states.load_config().get("daemon")
+    return isinstance(dcfg, dict) and dcfg.get("reopen_agy_bus_capture") is True
+
+
+def line(e, bus_capture=None):
     """The text typed into the tab: cd to the folder, then the resume command (it runs).
-    Alternate-account agy sessions restore their HOME prefix; bus-joined agy nodes with the
-    bus CLI installed receive -i so they capture their new wake token on start."""
+    Alternate-account agy sessions restore their HOME prefix. Bus-joined agy nodes skip the -i
+    capture prompt when agent-bus supports zero-capture daemon discovery (agent-bus >= 0.3.1),
+    unless opted in via config daemon.reopen_agy_bus_capture or bus_capture=True."""
     cwd = e.get("cwd", "")
     run = search.resume_command(e["agent"], e["agent_session"], "")
     if e["agent"] == "agy":
         run = f"{agy_home_prefix(e.get('agy_dir'))}{run}"
-        if bus_executable() and bus_agy_node(e["agent_session"]):
-            run = f"{run} -i {shlex.quote(AGY_BUS_CAPTURE_PROMPT)}"
+        exe = bus_executable()
+        if exe and bus_agy_node(e["agent_session"]):
+            want_capture = _reopen_agy_bus_capture() if bus_capture is None else bool(bus_capture)
+            if want_capture or not bus_supports_daemon_discovery(exe):
+                run = f"{run} -i {shlex.quote(AGY_BUS_CAPTURE_PROMPT)}"
     cmd = f"cd {shlex.quote(cwd)} && {run}" if cwd else run
     return f"{cmd}\n"
 

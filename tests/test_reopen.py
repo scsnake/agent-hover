@@ -347,7 +347,8 @@ def test_agy_reopen_resumable_and_bus_capture_prompt(monkeypatch, tmp_path):
     alt_entry = e(A, agent="agy", cwd="/x", agy_dir="/tmp/alt acct/.gemini/antigravity-cli")
     assert reopen.line(alt_entry) == f"cd /x && HOME='/tmp/alt acct' agy --resume {A}\n"
 
-    # Bus-joined agy node: appends -i capture prompt only when `bus` CLI is present.
+    # Bus-joined agy node: skips -i when agent-bus supports daemon discovery (agent-bus >= 0.3.1),
+    # injects -i for older agent-bus or when opted in via daemon.reopen_agy_bus_capture / bus_capture=True.
     bus_db = tmp_path / "bus.db"
     con = sqlite3.connect(bus_db)
     con.execute("CREATE TABLE nodes (name TEXT PRIMARY KEY, kind TEXT, native_id TEXT)")
@@ -357,6 +358,22 @@ def test_agy_reopen_resumable_and_bus_capture_prompt(monkeypatch, tmp_path):
     monkeypatch.setattr(reopen, "BUS_DB", bus_db)
     assert reopen.bus_agy_node(A) == "@boss"
     assert reopen.bus_agy_node(B) is None
+
+    # Zero-capture agent-bus: plain resume command (no -i turn spent).
+    monkeypatch.setattr(reopen, "bus_supports_daemon_discovery", lambda _exe=None: True)
+    assert reopen.line(e(A, agent="agy", cwd="/x")) == f"cd /x && agy --resume {A}\n"
+
+    # Explicit opt-in via config.json or bus_capture=True restores -i.
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"daemon": {"reopen_agy_bus_capture": True}}))
+    monkeypatch.setattr(reopen.states, "CONFIG_FILE", cfg)
+    opted_line = reopen.line(e(A, agent="agy", cwd="/x"))
+    assert opted_line.startswith(f"cd /x && agy --resume {A} -i ") and "bus agy-capture" in opted_line
+    cfg.write_text(json.dumps({"daemon": {}}))
+    assert "bus agy-capture" in reopen.line(e(A, agent="agy", cwd="/x"), bus_capture=True)
+
+    # Older agent-bus without daemon discovery still receives -i.
+    monkeypatch.setattr(reopen, "bus_supports_daemon_discovery", lambda _exe=None: False)
     bus_line = reopen.line(e(A, agent="agy", cwd="/x"))
     assert bus_line.startswith(f"cd /x && agy --resume {A} -i ")
     assert "bus agy-capture" in bus_line
@@ -365,6 +382,29 @@ def test_agy_reopen_resumable_and_bus_capture_prompt(monkeypatch, tmp_path):
     # Without the bus CLI installed, do not inject -i even if bus.db still exists.
     monkeypatch.setattr(reopen, "bus_executable", lambda: None)
     assert reopen.line(e(A, agent="agy", cwd="/x")) == f"cd /x && agy --resume {A}\n"
+
+
+def test_bus_supports_daemon_discovery_checks_python_shebang(monkeypatch, tmp_path):
+    import subprocess
+    reopen._bus_discovery_cache.clear()
+    # Missing file -> False
+    assert reopen.bus_supports_daemon_discovery(str(tmp_path / "missing")) is False
+
+    # Shell script (non-Python shebang) -> False without spawning subprocess.
+    sh_bus = tmp_path / "sh_bus"
+    sh_bus.write_text("#!/bin/sh\necho hi\n")
+    calls = []
+    monkeypatch.setattr(reopen.subprocess, "run", lambda cmd, **_kw: (calls.append(cmd), subprocess.CompletedProcess(cmd, 0))[1])
+    assert reopen.bus_supports_daemon_discovery(str(sh_bus)) is False
+    assert calls == []
+
+    # Python shebang script -> probes once and caches by (resolved path, mtime_ns).
+    py_bus = tmp_path / "py_bus"
+    py_bus.write_text("#!/usr/bin/env python3\nfrom agent_bus.cli import main\n")
+    assert reopen.bus_supports_daemon_discovery(str(py_bus)) is True
+    assert reopen.bus_supports_daemon_discovery(str(py_bus)) is True
+    assert len(calls) == 1
+    assert calls[0][:2] == ["/usr/bin/env", "python3"] and "discover_daemon" in calls[0][-1]
 
 
 def test_trigger_bus_recover_runs_only_when_bus_present(monkeypatch, tmp_path):
