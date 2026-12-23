@@ -646,9 +646,7 @@ def build_rows(parsed, now):
             continue  # a stale file, or `claude -p`
         if agents.detect_agent(table[pid][3].rsplit("/", 1)[-1], table[pid][4]) != "claude":
             continue
-        tm = str(info.get("tmux") or "")
-        pane = tm.rsplit(".", 1)[-1] if "." in tm else ""
-        pane = pane if pane in panes else pane_of(pid)
+        pane = pane_of(pid)
         if not pane:
             continue
         changed = info.get("statusUpdatedAt")

@@ -448,4 +448,44 @@ def test_remote_claude_user_rename_overrides_stale_pane_title():
     assert rows["tmux-2538-4"]["name"] == "Renamed Claude"
 
 
+def test_remote_claude_in_other_tmux_server_does_not_hijack_pane():
+    m = remote.MARK
+    other_sid = "f6d61798-ad4e-42aa-a7d2-bbedd1bb481f"
+    other_sid2 = "5280bdf9-43d9-4148-9fca-f11b09d3bb86"
+    out_text = "\n".join([
+        f"{m} host gpu-box.lan",
+        f"{m} panes",
+        pane("2538", "%5", "a", "2", "210", "/data/other", "Join bus as phd-astra", active="0"),
+        pane("2538", "%6", "b", "1", "220", "/home/me", "gpu-box", active="0"),
+        f"{m} ps",
+        "210 1 0.0 4000 zsh -zsh",
+        "400 210 1.0 90000 codex codex --resume",
+        "220 1 0.0 4000 zsh -zsh",
+        # Processes running under a second tmux server (PID 9000), not under scanned server 2538:
+        "9000 1 0.0 4000 tmux tmux -S /tmp/other/default",
+        "9010 9000 0.0 4000 zsh -zsh",
+        "9011 9010 1.0 90000 claude claude --resume",
+        "9020 9000 0.0 4000 zsh -zsh",
+        "9021 9020 1.0 90000 claude claude --resume",
+        f"{m} claude", json.dumps({"pid": 9011, "sessionId": other_sid, "cwd": "/data/bot", "status": "idle",
+                                   "statusUpdatedAt": NOW * 1000 - 5000, "tmux": "13:@5.%5", "name": "other-server-5"}),
+        f"{m} claude", json.dumps({"pid": 9021, "sessionId": other_sid2, "cwd": "/data/bot", "status": "idle",
+                                   "statusUpdatedAt": NOW * 1000 - 5000, "tmux": "bot:@1.%6", "name": "other-server-6"}),
+        f"{m} codex 400 {int(NOW) - 30} /home/me/.codex/sessions/2026/10/23/rollout-2026-10-23T13-06-46-{CODEX_SID}.jsonl",
+        codex_working_tail(),
+        f"{m} bus", json.dumps([
+            {"name": "phd-astra", "kind": "codex", "native_id": CODEX_SID, "role": "worker", "lead": "phd-lead", "tasks": 0},
+        ]),
+        f"{m} end", "",
+    ])
+    rows = remote.build_rows(remote.parse_output(out_text), NOW)
+    # Pane %5 keeps its real Codex process and bus binding; idle shell pane %6 is not hijacked.
+    assert set(rows) == {"tmux-2538-5"}
+    assert rows["tmux-2538-5"]["agent"] == "codex"
+    assert rows["tmux-2538-5"]["agent_session"] == CODEX_SID
+    assert rows["tmux-2538-5"]["bus"]["name"] == "phd-astra"
+    assert rows["tmux-2538-5"]["bus"]["team"] == "phd-lead"
+
+
+
 
