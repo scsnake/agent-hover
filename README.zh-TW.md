@@ -177,6 +177,7 @@
 | `interval_s` | 每次掃描間隔秒數。預設 5 |
 | `share_connection` | `false`：不共用 ssh 連線（見下文）。預設 `true` |
 | `enabled` | `false`：略過這台主機 |
+| `os`、`wsl` | 只用於 Windows 電腦：見 [Windows 電腦](#windows-電腦) |
 
 **在主機上執行什麼：** 每 `interval_s` 秒，背景程式透過 `connect` 執行一段唯讀的 shell 腳本。`./run.sh remote script` 會印出它。它只讀取：
 
@@ -196,8 +197,25 @@
 - 狀態變化最多晚 `interval_s` 秒才顯示。
 - Claude：busy、idle、waiting 來自 Claude 的狀態檔。Claude 不會寫「完成」：背景程式看到代理從工作中變成閒置時，會顯示為**完成**，直到你看過它。比一次掃描還短的回合可能漏掉。因用量上限或登入問題而停止時，會顯示為閒置，列上也沒有問題文字（預覽會顯示畫面）。
 - Codex：工作中、完成、錯誤、中斷與用量上限（含重設時間）來自 session 檔的結尾。Codex 等待核准時可能顯示為工作中（未驗證）。
-- 只顯示 tmux 窗格裡的代理。Codex 的 session 檔透過 `/proc`（Linux）或 `lsof` 找到。
+- 只顯示 tmux 窗格裡的代理（Windows 電腦也會顯示 tmux 外的 Claude）。Codex 的 session 檔透過 `/proc`（Linux）或 `lsof` 找到。
 - 遠端列不會被隱藏或移動：本機沒有可以隱藏的分頁。
+
+### Windows 電腦
+
+Windows 電腦上的 Claude Code 工作階段也能顯示，不論是否在 WSL 的 tmux 裡。電腦上不安裝任何東西。Codex 與 agy 只有在 WSL 本身的 tmux 裡執行時才會顯示。
+
+1. 確認 `ssh <電腦>` 用金鑰即可登入（Windows OpenSSH 伺服器）。
+2. 加入這台電腦，並設定 `"os": "windows"`。沒有在 WSL 使用 tmux 時，省略 `wsl`：
+
+   ```json
+   {"name": "office", "os": "windows", "connect": ["ssh", "office"], "wsl": "Ubuntu-24.04"}
+   ```
+
+3. 測試：`./run.sh remote check office`，然後重新啟動背景程式。
+
+背景程式每隔 `interval_s` 秒（這裡預設 10）在電腦上執行一段唯讀的 PowerShell 腳本，可用 `./run.sh remote script office` 印出。它讀取 Claude 的狀態檔與程序清單，只傳回 Claude 的資料。WSL 系統已在執行時，才會接著在裡面執行 Linux 主機用的腳本。掃描絕不會啟動 WSL，因為透過 ssh 啟動的 WSL，其中的 Windows 程式沒有桌面。
+
+**預覽與點擊需要 tmux。** WSL 看不到 tmux 窗格裡是哪個 Windows 程式，所以要由窗格裡的 shell 標明。`win-pwsh` 腳本、tmux 按鍵設定與讓 WSL 持續執行的設定，見英文版 [A Windows PC](README.md#a-windows-pc)。
 
 ## 指令
 

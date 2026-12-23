@@ -1060,6 +1060,9 @@ async def raise_remote(term, host, row, remote_tabs):
     pane there (tmux), or attach again if the connection ended. Else open a new tab in the target
     terminal (`host.terminal`: 'wezterm', 'iterm2', or 'auto') and run the host's attach command.
     Returns True when the tab was raised/activated, False on failure."""
+    if not row["pane"]:  # a Windows session outside tmux (windows_host.py)
+        log("remote_raise", host=host.name, pane="", ok=False, why="not in tmux")
+        return False
     tag = f"{host.name}:{row['tmux_session']}"
     pref = getattr(host, "terminal", "auto")
     sock, gui_pid = wezterm_cli.gui_socket_and_pid()
@@ -1254,7 +1257,7 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                         "mem_mb": r.get("mem_mb"), "hot": False, "quota": r.get("quota"), "status": r.get("status"),
                         "bus": r.get("bus"),
                         "unseen": state == states.DONE and not focused and lf < r["since"],
-                        "host": h.name, "place": f"{r['tmux_session']}:{r['window']}", "order": order[key]})
+                        "host": h.name, "place": f"{r['tmux_session']}:{r['window']}" if r["pane"] else None, "order": order[key]})
     return out
 
 

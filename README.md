@@ -177,6 +177,7 @@ Agents that run in tmux on another machine (for example a GPU server) can show i
 | `interval_s` | Seconds between scans. Default 5 |
 | `share_connection` | `false`: do not share one ssh connection (see below). Default `true` |
 | `enabled` | `false`: skip this host |
+| `os`, `wsl` | Only for a Windows PC: see [A Windows PC](#a-windows-pc) |
 
 **What runs on the host:** every `interval_s` seconds, the daemon runs one read-only shell script through `connect`. `./run.sh remote script` prints it. It only reads:
 
@@ -196,8 +197,34 @@ Hover Peek runs `tmux capture-pane -p`. Only a click changes something. If a loc
 - A state change shows after up to `interval_s` seconds, not at once.
 - Claude: busy, idle and waiting come from Claude's status file. Claude does not write "done": an agent that goes from working to idle while the daemon watches shows as **done** until you look at it. A turn shorter than one scan can be missed. A usage-limit or sign-in stop shows as idle, and the row has no question text (Peek shows the screen).
 - Codex: working, done, error, interrupted and the usage limit (with its reset time) come from the end of its session file. A Codex approval wait may show as working (not verified).
-- Only agents in tmux panes show. A Codex session file is found through `/proc` (Linux) or `lsof`.
+- Only agents in tmux panes show (on a Windows PC, also Claude outside tmux). A Codex session file is found through `/proc` (Linux) or `lsof`.
 - Remote rows are not hidden or moved: there is no local tab to bury.
+
+### A Windows PC
+
+The Claude Code sessions of a Windows PC can show too, in tmux inside WSL or not. Nothing is installed on the PC. Codex and agy show only when they run in WSL itself, in tmux.
+
+1. Make sure that `ssh <PC>` works with a key (Windows OpenSSH server).
+2. Add the PC with `"os": "windows"`. Leave out `wsl` if you do not use tmux in WSL:
+
+   ```json
+   {"name": "office", "os": "windows", "connect": ["ssh", "office"], "wsl": "Ubuntu-24.04"}
+   ```
+
+3. Test it: `./run.sh remote check office`. Then restart the daemon.
+
+Every `interval_s` seconds (default 10 here), the daemon runs one read-only PowerShell script on the PC. `./run.sh remote script office` prints it. It reads Claude's status files and the process list, and sends only the Claude rows. If the WSL system runs, the script for Linux hosts then runs in it. The scan never starts WSL, because Windows programs in a WSL that was started over ssh have no desktop.
+
+**Preview and click need tmux.** WSL cannot see which Windows program runs in a tmux pane, so the shell in the pane must name it. Save this in WSL as `~/.local/bin/win-pwsh`, and make it executable:
+
+```sh
+#!/bin/sh
+server=${TMUX%,*}; server=${server##*,}
+export WSL_INTEROP=/run/WSL/1_interop
+exec "/mnt/c/Program Files/PowerShell/7/pwsh.exe" -NoLogo -NoExit -Command "\$env:AGENT_HOVER_PANE='tmux-$server-${TMUX_PANE#%}'"
+```
+
+Then add `bind W new-window '~/.local/bin/win-pwsh'` to `~/.tmux.conf`, and start `claude` in that window. The `WSL_INTEROP` line keeps Windows programs alive when the terminal window closes. To keep WSL itself running, set `instanceIdleTimeout=-1` under `[general]` in `%USERPROFILE%\.wslconfig`.
 
 ## Commands
 

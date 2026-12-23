@@ -25,8 +25,9 @@ ConnectTimeout, Compression and a shared connection (ControlMaster), each only w
 does not set it ("share_connection": false: no shared connection). "attach" is typed into the
 new local tab; {pane} {session} {window} {host} are filled in. Without an "attach", it comes
 from an ssh "connect" (ssh ... -t HOST 'tmux attach ...').
+A Windows PC ("os": "windows"): see windows_host.py.
 
-  python -m agent_hover.remote script            the script the daemon runs on each host
+  python -m agent_hover.remote script [NAME]     the script the daemon runs on each host (NAME: on that one)
   python -m agent_hover.remote check NAME        run it once on a host and print the rows
 """
 import argparse
@@ -43,7 +44,7 @@ from agent_hover import agents, bus, quota, states
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 PANE_RE = re.compile(r"%\d+")
-KEY_RE = re.compile(r"tmux-(\d+)-(\d+)")
+KEY_RE = re.compile(r"tmux-(\d+)-(\d+)|win-(\d+)")  # win: a Windows session outside tmux
 REMOTE_TERMINALS = ("auto", "wezterm", "iterm2")
 MARK = "@@section"
 # The pane title is last: it is split off last, so it can hold any text (also the separator).
@@ -475,9 +476,10 @@ def collect_script(models=(), screens=()):
 
 
 def parse_output(text):
-    """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "complete"}."""
+    """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "win", "wsl", "complete"}.
+    "win" and "wsl" come only from a Windows PC (windows_host.py)."""
     out = {"host": "", "panes": [], "ps": {}, "claude": [], "codex": [], "codex_titles": {}, "agy": [],
-           "models": {}, "screens": {}, "bus": [], "complete": False}
+           "models": {}, "screens": {}, "bus": [], "win": {}, "wsl": "", "complete": False}
     section, body = None, []
 
     def close():
@@ -550,6 +552,11 @@ def parse_output(text):
                 return
             if isinstance(data, list):
                 out["bus"] = [n for n in data if isinstance(n, dict)]
+        elif kind == "win":
+            for line in body:
+                parts = line.split()
+                if len(parts) == 4 and all(parts[i].isdigit() for i in (0, 2, 3)):
+                    out["win"][int(parts[0])] = {"pane": parts[1], "ms": int(parts[2]), "kb": int(parts[3])}
 
     for line in text.splitlines():
         if line.startswith(MARK + " "):
@@ -557,6 +564,8 @@ def parse_output(text):
             kind, _, args = line[len(MARK) + 1:].partition(" ")
             if kind == "host":
                 out["host"], section = args.strip(), None
+            elif kind == "wsl":
+                out["wsl"], section = args.strip(), None
             elif kind == "end":
                 out["complete"], section = True, None
             else:
@@ -825,6 +834,14 @@ class Host:
         return r.returncode, r.stdout.decode("utf-8", "replace") + (
             "" if r.returncode == 0 else "\n" + r.stderr.decode("utf-8", "replace")[-300:])
 
+    def collect(self, models, screens, now):
+        """Read the host once: (rows, or None without a full answer; models; exit code; output)."""
+        code, out = self.run(collect_script(models, screens))
+        parsed = parse_output(out) if code == 0 else None
+        if not parsed or not parsed["complete"]:
+            return None, {}, code, out
+        return build_rows(parsed, now), parsed["models"], code, out
+
     def scan(self, now=None):
         """One scan: True if the host answered."""
         now = time.time() if now is None else now
@@ -834,16 +851,14 @@ class Host:
         due = now - self.models_ts > MODEL_EVERY_S or any(r["agent_session"] not in self.models
                                                          for r in rows if r.get("agent_session"))
         screens = [r["pane"] for r in rows if r["agent"] in ("codex", "agy")]
-        code, out = self.run(collect_script(want if due else (), screens))
-        parsed = parse_output(out) if code == 0 else None
-        if not parsed or not parsed["complete"]:
+        rows, models, code, out = self.collect(want if due else (), screens, now)
+        if rows is None:
             with self.lock:
                 was, self.online = self.online, False
             if was or not self.ts:
                 self.log("remote_down", host=self.name, code=code, out=out.strip()[-300:])
                 self.ts = self.ts or -1.0
             return False
-        rows = build_rows(parsed, now)
         with self.lock:
             for key, r in rows.items():  # a state seen on the screen lasts since the first scan that saw it
                 old = self.rows.get(key)
@@ -853,7 +868,7 @@ class Host:
                     r["since"] = old["since"] if same else now
             if due:  # a session with no model line is asked again only at the next minute
                 for _, sid, _ in want:
-                    self.models[sid] = parsed["models"].get(sid, self.models.get(sid))
+                    self.models[sid] = models.get(sid, self.models.get(sid))
                 self.models_ts = now
             for r in rows.values():
                 r["model"] = self.models.get(r.get("agent_session"))
@@ -862,8 +877,11 @@ class Host:
             self.log("remote_up", host=self.name, rows=len(rows))
         return True
 
+    def script(self):
+        return collect_script()
+
     def start(self):
-        self.log("remote_start", host=self.name, connect=self.connect, script=collect_script())
+        self.log("remote_start", host=self.name, connect=self.connect, script=self.script())
         threading.Thread(target=self._loop, name=f"remote-{self.name}", daemon=True).start()
 
     def _loop(self):
@@ -938,6 +956,7 @@ class Host:
 def load_hosts(config, log=None):
     """Hosts from config.json "remote": {"hosts": [...]}. A host needs a "name" and a "connect"
     command; without them it is skipped, and nothing connects. None by default."""
+    from agent_hover import windows_host  # it imports this module
     remote = config.get("remote") if isinstance(config.get("remote"), dict) else {}
     default_terminal = _norm_terminal(remote.get("terminal"), default="auto")
     hosts, names = [], set()
@@ -952,8 +971,13 @@ def load_hosts(config, log=None):
         if not (isinstance(connect, list) and connect and all(isinstance(x, str) and x for x in connect)):
             say("remote_skip", why="no connect command", name=name)
             continue  # no connect command, no connection
+        windows = cfg.get("os") == "windows"
+        if windows and not windows_host.valid_wsl(cfg.get("wsl")):
+            say("remote_skip", why="bad wsl name", name=name)
+            continue
         names.add(name)
-        hosts.append(Host(cfg, log=log, default_terminal=default_terminal))
+        kind = windows_host.WindowsHost if windows else Host
+        hosts.append(kind(cfg, log=log, default_terminal=default_terminal))
     return hosts
 
 
@@ -962,19 +986,20 @@ def main():
     p.add_argument("action", choices=["script", "check"])
     p.add_argument("name", nargs="?")
     args = p.parse_args()
-    if args.action == "script":
-        print(collect_script())
+    host = next((h for h in load_hosts(states.load_config()) if h.name == args.name), None) if args.name else None
+    if args.action == "script" and (host or not args.name):
+        print(host.script() if host else collect_script())
         return
-    host = next((h for h in load_hosts(states.load_config()) if h.name == args.name), None)
     if host is None:
         sys.exit(f'No host "{args.name}" in {states.HOME / "config.json"} "remote": {{"hosts": [...]}}')
     if not host.scan() or not host.scan(time.time()):  # the second scan reads the models
         sys.exit(f"{host.name}: no answer (see the command above, or run it by hand)")
     print(f"{host.name}: {len(host.rows)} agent pane(s); connect: {shlex.join(host.connect)}")
     for r in host.rows.values():
-        print(f"  {r['tmux_session']}:{r['window']} {r['pane']:<5} {r['agent']:<7} {r['state']:<8} "
+        print(f"  {r['tmux_session']}:{r['window']} {r['pane'] or '-':<5} {r['agent']:<7} {r['state']:<8} "
               f"{r['name'][:40]:<40} {r.get('model') or ''}")
-    print(f"attach: {host.attach_command(next(iter(host.rows.values()))) if host.rows else host.attach}")
+    first = next((r for r in host.rows.values() if r["pane"]), None)
+    print(f"attach: {host.attach_command(first) if first else host.attach}")
 
 
 if __name__ == "__main__":
