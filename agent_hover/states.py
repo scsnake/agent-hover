@@ -44,6 +44,14 @@ CLAUDE_TOOL_EVENTS = ("PreToolUse", "PostToolUse")
 # "continue" lets the turn end.
 AGY_EVENTS = ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "PostInvocation", "Stop"]
 AGY_REPLY = {"PreToolUse": {"decision": "allow"}, "Stop": {"decision": "stop"}}
+# Non-session agy subcommands (agy 1.6.3 --help plus hidden/legacy commands): shared by
+# agents.detect_agent() and commands.agent_index() so both stay aligned.
+AGY_NON_SESSION_SUBCMDS = frozenset({
+    "acp", "agent", "agents", "agentapi", "agentview", "auth", "changelog",
+    "conversations", "doctor", "help", "install", "login", "logout", "mcp",
+    "mic-serve", "models", "plugin", "plugins", "remote-control", "server",
+    "update", "usage", "version",
+})
 
 
 def agy_payload(event, raw):

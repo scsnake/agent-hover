@@ -290,6 +290,13 @@ def test_detect_agent_excludes_agy_1_6_non_session_modes():
     ):
         assert agents.detect_agent("agy", cmd) is None, cmd
 
+    # agents.py and commands.py share the exact same non-session agy subcommand source.
+    from agent_hover import commands
+    assert agents.AGY_NON_SESSION_SUBCMDS is states.AGY_NON_SESSION_SUBCMDS
+    assert states.AGY_NON_SESSION_SUBCMDS <= commands.AGY_NOT_A_SESSION
+    for sub in states.AGY_NON_SESSION_SUBCMDS:
+        assert commands.agent_index("agy", ["agy", sub]) is None, sub
+
 
 def test_agy_process_info_rejects_ambiguous_multi_lock_server(monkeypatch):
     monkeypatch.setattr(agents, "AGY_PIDS", {})

@@ -84,9 +84,7 @@ def process_argv(pid):
 
 NOT_A_SESSION = {"app-server", "exec", "e", "mcp", "mcp-server", "login", "logout", "cloud", "apply", "sandbox",
                  "completion", "features", "doctor", "update", "plugin", "config", "setup-token", "install"}
-AGY_NOT_A_SESSION = NOT_A_SESSION | {"plugins", "acp", "agent", "agents", "agentview", "changelog",
-                                     "conversations", "help", "mic-serve", "models", "remote-control",
-                                     "server", "usage", "agentapi"}
+AGY_NOT_A_SESSION = NOT_A_SESSION | states.AGY_NON_SESSION_SUBCMDS
 
 
 def option_groups(agent, words):

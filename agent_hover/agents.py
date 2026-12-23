@@ -35,12 +35,7 @@ CLAUDE_OWN_DIALOGS = {"dialog open"}
 CLAUDE_LIMIT_DETAILS = {"usage limit", "sign-in or account"}
 
 
-AGY_NON_SESSION_SUBCMDS = {
-    "acp", "agent", "agents", "agentapi", "agentview", "auth", "changelog",
-    "conversations", "doctor", "help", "install", "login", "logout", "mcp",
-    "mic-serve", "models", "plugin", "plugins", "remote-control", "server",
-    "update", "usage", "version",
-}
+AGY_NON_SESSION_SUBCMDS = states.AGY_NON_SESSION_SUBCMDS
 AGY_NON_SESSION_FLAGS = {"-p", "--print", "--prompt", "--hub", "--help", "-h", "--version", "-v"}
 
 
