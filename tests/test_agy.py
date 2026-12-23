@@ -276,6 +276,17 @@ def test_detect_agent_excludes_agy_1_6_non_session_modes():
         "agy --input-format=stream-json",
         "agy agentapi send-message",
         "agy changelog",
+        "agy remote-control start",
+        "agy mic-serve",
+        "agy acp",
+        "agy plugin list",
+        "agy plugins list",
+        "agy conversations list",
+        "agy models",
+        "agy usage",
+        "agy install",
+        "agy agent",
+        "agy agents",
     ):
         assert agents.detect_agent("agy", cmd) is None, cmd
 
