@@ -125,7 +125,8 @@ def agy_subagents(data):
 
 def session_status(data, now, agent="", acct=None):
     """(session ID, {model, effort, ctx (percent), tok_in, tok_out, ts, account}) or None. For
-    agy also "subagents" (agy_subagents)."""
+    agy also "subagents" (agy_subagents), "tool_confirmation_pending", "transcript_path",
+    "task_count" (> 0), and "agent_state"."""
     sid = data.get("session_id") or data.get("conversation_id")
     if not isinstance(sid, str) or not SESSION_RE.fullmatch(sid):
         return None
@@ -141,6 +142,15 @@ def session_status(data, now, agent="", acct=None):
         status["subagents"] = agy_subagents(data)
         if data.get("tool_confirmation_pending") is True:
             status["tool_confirmation_pending"] = True
+        tp = data.get("transcript_path")
+        if isinstance(tp, str) and tp.strip():
+            status["transcript_path"] = tp.strip()[:512]
+        tc = data.get("task_count")
+        if isinstance(tc, int) and not isinstance(tc, bool) and tc > 0:
+            status["task_count"] = tc
+        astate = data.get("agent_state")
+        if isinstance(astate, str) and astate.strip():
+            status["agent_state"] = astate.strip()[:32]
     return sid, status
 
 

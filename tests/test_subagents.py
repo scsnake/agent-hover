@@ -297,3 +297,31 @@ def test_agy_waiting_subagent_is_active_and_flagged(tmp_path, monkeypatch):
     stale = subagents.agy(AGY_ID, now)
     assert stale["running"] == [] and stale["done"] == 1 and "waiting" not in stale["recent"][0]
 
+
+def test_agy_task_count_holds_done_and_idle_tabs_working(tmp_path, monkeypatch):
+    now = time.time()
+    folder = tmp_path / "status"
+    folder.mkdir()
+    monkeypatch.setattr(subagents.quota, "STATUS_DIR", folder)
+    (folder / f"agy-{AGY_ID}.json").write_text(json.dumps({"model": "m", "ts": now, "task_count": 2}))
+    stale_id = "11111111-2222-3333-4444-555555555555"
+    (folder / f"agy-{stale_id}.json").write_text(json.dumps({
+        "model": "m", "ts": now - subagents.STALE_S - 1, "task_count": 1,
+    }))
+    recs = {
+        "done_tab": {"agent": "agy", "agent_session": AGY_ID, "state": states.DONE, "ts": now - 30},
+        "idle_tab": {"agent": "agy", "agent_session": AGY_ID, "state": states.IDLE, "ts": now - 30},
+        "wait_tab": {"agent": "agy", "agent_session": AGY_ID, "state": states.WAITING, "ts": now - 30},
+        "stale_tab": {"agent": "agy", "agent_session": stale_id, "state": states.DONE, "ts": now - 30},
+        "claude_tab": {"agent": "claude", "agent_session": AGY_ID, "state": states.DONE, "ts": now - 30},
+    }
+    tasks = subagents.scan_agy_tasks(recs, now)
+    assert tasks == {"done_tab": 2, "idle_tab": 2, "wait_tab": 2}
+    out = subagents.overlay(recs, {}, tasks)
+    assert out["done_tab"]["state"] == states.WORKING
+    assert out["idle_tab"]["state"] == states.WORKING
+    assert out["wait_tab"]["state"] == states.WAITING  # never overrides WAITING
+    assert out["stale_tab"]["state"] == states.DONE    # stale task_count ignored
+    assert out["claude_tab"]["state"] == states.DONE   # agy only
+    assert recs["done_tab"]["state"] == states.DONE    # real record unchanged
+

@@ -278,13 +278,38 @@ def scan(recs, now):
     return out
 
 
-def overlay(recs, subs):
-    """The records with a done or idle tab as working while its subagents run: the main agent
-    ended its turn, but the work goes on and it will come back. The state files keep the real
-    state, so this never outlives the subagents."""
+def agy_has_tasks(status, now):
+    """True when an agy status-line record reports running background tasks and is not stale."""
+    if not isinstance(status, dict):
+        return False
+    tc, ts = status.get("task_count"), status.get("ts")
+    return (isinstance(tc, int) and not isinstance(tc, bool) and tc > 0
+            and isinstance(ts, (int, float)) and now - ts <= STALE_S)
+
+
+def scan_agy_tasks(recs, now):
+    """iTerm session -> running background task count for agy records with fresh task_count > 0."""
+    out = {}
+    for sid, rec in recs.items():
+        aid = rec.get("agent_session")
+        if rec.get("agent") == "agy" and aid:
+            st = quota.session_status("agy", aid)
+            if agy_has_tasks(st, now):
+                out[sid] = st["task_count"]
+    return out
+
+
+def overlay(recs, subs, tasks=None):
+    """The records with a done or idle tab as working while its subagents or background tasks
+    run: the main agent ended its turn, but the work goes on and it will come back. The state
+    files keep the real state, so this never outlives them."""
     out = dict(recs)
-    for sid, info in subs.items():
-        rec = recs.get(sid)
-        if info["running"] and rec and rec.get("state") in (states.DONE, states.IDLE):
+    tasks = tasks or {}
+    for sid, rec in recs.items():
+        if not rec or rec.get("state") not in (states.DONE, states.IDLE):
+            continue
+        has_subs = bool((subs.get(sid) or {}).get("running"))
+        has_tasks = rec.get("agent") == "agy" and bool(tasks.get(sid))
+        if has_subs or has_tasks:
             out[sid] = {**rec, "state": states.WORKING}
     return out

@@ -264,3 +264,59 @@ def test_codex_titles_and_session_title(tmp_path, monkeypatch):
         f.write(json.dumps({"id": sid1, "thread_name": "Latest Codex Name"}) + "\n")
     assert agents.codex_titles([sid1]) == {sid1: "Latest Codex Name"}
 
+
+def test_agy_transcript_lookup_and_chat_search(tmp_path, monkeypatch):
+    from agent_hover import agents, quota
+
+    cid1 = "aaaaaaaa-1111-4111-8111-111111111111"
+    cid2 = "bbbbbbbb-2222-4222-8222-222222222222"
+    status_dir = tmp_path / "status"
+    status_dir.mkdir()
+    monkeypatch.setattr(quota, "STATUS_DIR", status_dir)
+    monkeypatch.setattr(agents, "AGY_BRAIN", tmp_path / "brain")
+
+    # Direct lookup via quota_tee transcript_path (for example an alternate profile).
+    alt_t = tmp_path / "alt-profile" / "brain" / cid1 / ".system_generated" / "logs" / "transcript.jsonl"
+    write_jsonl(alt_t, [
+        {"type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck the invoice report\n</USER_REQUEST>\n"
+                                          "<ADDITIONAL_METADATA>\ninvoice metadata noise\n</ADDITIONAL_METADATA>"},
+        {"type": "PLANNER_RESPONSE", "thinking": "invoice thinking secret",
+         "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/invoice"}}],
+         "content": "The invoice report is ready."},
+        {"type": "GENERIC", "content": "invoice tool output ignored"},
+    ])
+    (status_dir / f"agy-{cid1}.json").write_text(json.dumps({"transcript_path": str(alt_t), "ts": 1.0}))
+    assert search.transcript("agy", cid1) == alt_t
+
+    # Fallback lookup in AGY_BRAIN when no status file exists.
+    brain_t = tmp_path / "brain" / cid2 / ".system_generated" / "logs" / "transcript.jsonl"
+    write_jsonl(brain_t, [{"type": "USER_INPUT", "content": "other topic"}])
+    assert search.transcript("agy", cid2) == brain_t
+    assert search.transcript("agy", "../etc/passwd") is None
+
+    # A subagent transcript hint (wrong conversation ID under brain/) is rejected in favor of the
+    # main conversation's own transcript (from status file or the same alternate profile root).
+    sub_id = "cccccccc-3333-4333-8333-333333333333"
+    sub_t = tmp_path / "alt-profile" / "brain" / sub_id / ".system_generated" / "logs" / "transcript.jsonl"
+    write_jsonl(sub_t, [{"type": "USER_INPUT", "content": "subagent only"}])
+    assert search.transcript("agy", cid1, hint=str(sub_t)) == alt_t
+    # Seeded alternate-account session with agy_dir (no status file or hook transcript yet).
+    (status_dir / f"agy-{cid1}.json").unlink()
+    assert search.transcript("agy", cid1, hint=str(sub_t)) == alt_t
+    assert search.transcript("agy", cid1, agy_dir=str(tmp_path / "alt-profile")) == alt_t
+    # Restore status file for search() below.
+    (status_dir / f"agy-{cid1}.json").write_text(json.dumps({"transcript_path": str(alt_t), "ts": 1.0}))
+
+    # last_settings skips agy transcripts so reopen never scans large agy transcripts synchronously.
+    with monkeypatch.context() as mp:
+        mp.setattr(search, "transcript", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not read")))
+        assert search.last_settings("agy", cid1) == (None, None)
+
+    tabs = [
+        {"session": "T1", "name": "Agy Work", "agent": "agy", "cwd": "/w/proj", "agent_session": cid1},
+        {"session": "T2", "name": "Other", "agent": "agy", "cwd": "/w/other", "agent_session": cid2},
+    ]
+    res = search.search("invoice", chat=True, tabs=tabs)
+    assert len(res) == 1 and res[0]["session"] == "T1" and res[0]["where"] == ["chat"]
+    assert res[0]["chat_hits"] == 2 and res[0]["snippet"] == "The invoice report is ready."
+

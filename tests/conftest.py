@@ -33,9 +33,10 @@ def no_real_agent_config(monkeypatch, tmp_path_factory):
 def no_real_transcripts(monkeypatch, tmp_path_factory):
     """Transcript lookups (resume model, titles) must never read the real ~/.claude, ~/.codex,
     ~/.gemini or ~/.agent-bus: a test session ID can match a real file there."""
-    from agent_hover import reopen, search
+    from agent_hover import agents, reopen, search
     away = tmp_path_factory.mktemp("no-real-transcripts")
     monkeypatch.setattr(search, "CLAUDE_PROJECTS", away / "claude-projects")
     monkeypatch.setattr(search, "CODEX_SESSIONS", away / "codex-sessions")
+    monkeypatch.setattr(agents, "AGY_BRAIN", away / "agy-brain")
     monkeypatch.setattr(reopen, "AGY_CONVERSATIONS", away / "agy-conversations")
     monkeypatch.setattr(reopen, "BUS_DB", away / "agent-bus" / "bus.db")

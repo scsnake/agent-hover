@@ -1353,7 +1353,7 @@ async def run(conn, args, remote_rt=None):
     codex_paths, codex_ts = {}, 0.0  # Codex session ID -> its session file
     agy_ts, claude_ts = 0.0, 0.0
     quotas, quota_ts = {}, 0.0  # session -> usage limits of its agent (quota.py)
-    subs, subs_ts, held, listed = {}, 0.0, set(), []  # session -> its subagents (subagents.py)
+    subs, agy_tasks, subs_ts, held, listed = {}, {}, 0.0, set(), []  # session -> its subagents / agy tasks (subagents.py)
     statuses = {}  # session -> model, effort and context use of its agent session (quota.py)
     daemon_cfg = states.load_config().get("daemon")
     notify_reset = not (isinstance(daemon_cfg, dict) and daemon_cfg.get("notify_limit_reset") is False)
@@ -1392,8 +1392,10 @@ async def run(conn, args, remote_rt=None):
             real = states.read_states()
             if now - subs_ts > SUBAGENT_SCAN_S:
                 subs_ts = now
-                subs = await asyncio.to_thread(subagents.scan, {s: real[s] for s in listed if s in real}, now)
-            recs = subagents.overlay(real, subs)  # write state files only from real, not from recs
+                active = {s: real[s] for s in listed if s in real}
+                subs = await asyncio.to_thread(subagents.scan, active, now)
+                agy_tasks = await asyncio.to_thread(subagents.scan_agy_tasks, active, now)
+            recs = subagents.overlay(real, subs, agy_tasks)  # write state files only from real, not from recs
             now_held = {sid for sid, r in recs.items() if r is not real[sid]}
             for sid in now_held ^ held:
                 log("subagents_hold" if sid in now_held else "subagents_release", session=sid)
@@ -1493,7 +1495,10 @@ async def run(conn, args, remote_rt=None):
                         names[sid] = tab_titles[sid][1]  # "": the panel shows the folder name
                 agy = {sid: recs[sid].get("agent_session") for sid in listed if recs[sid].get("agent") == "agy"}
                 if agy:  # agy's terminal title is fixed: use its conversation title, else the first prompt
-                    roots = agents.agy_roots(recs[sid] for sid in agy)
+                    roots = agents.agy_roots(
+                        {**recs[sid], "transcript": recs[sid].get("transcript") or (statuses.get(sid) or {}).get("transcript_path")}
+                        for sid in agy
+                    )
                     titles = agents.agy_titles(agy.values(), roots=roots)
                     for sid, conversation in agy.items():
                         name = titles.get(conversation) or agents.agy_first_prompt(conversation, roots=roots)
@@ -1573,29 +1578,42 @@ async def run(conn, args, remote_rt=None):
             if now - agy_ts > AGY_SCAN_S:
                 agy_ts = now
                 agy_rows = [sid for sid in listed if recs[sid].get("agent") == "agy" and recs[sid].get("agent_session")]
-                agy_roots = agents.agy_roots(recs[sid] for sid in agy_rows)
+                agy_roots = agents.agy_roots(
+                    {**recs[sid], "transcript": recs[sid].get("transcript") or (statuses.get(sid) or {}).get("transcript_path")}
+                    for sid in agy_rows
+                )
                 tree = await asyncio.to_thread(agents.agy_tree, agy_roots) if agy_rows else {}
                 for sid in agy_rows:
-                    rec = recs[sid]
+                    rec = real.get(sid, recs[sid])
                     root, sub = agents.agy_root(rec["agent_session"], tree)
                     if sub and (states.read_state(sid) or {}).get("ts") == rec.get("ts"):
-                        rec = recs[sid] = {**rec, "agent_session": root}  # linked to a sub-agent before: fix
+                        rec = {**rec, "agent_session": root}  # linked to a sub-agent before: fix
                         states.write_state(sid, rec)
+                        real[sid] = rec
+                        recs[sid] = subagents.overlay({sid: rec}, subs, agy_tasks)[sid]
                         log("agy_main", session=sid, agent_session=root)
                     by_us = rec.get("event") in ("agy_waiting", "agy_waiting_status")
                     st = quota.session_status("agy", root)
+                    if subagents.agy_has_tasks(st, now):
+                        agy_tasks[sid] = st["task_count"]
+                    else:
+                        agy_tasks.pop(sid, None)
                     st_ts = st.get("ts") if isinstance(st, dict) and isinstance(st.get("ts"), (int, float)) else None
                     rec_ts = rec.get("ts", 0) if isinstance(rec.get("ts"), (int, float)) else 0
                     fresh_pending = (isinstance(st, dict) and st.get("tool_confirmation_pending") is True
                                      and st_ts is not None and st_ts >= rec_ts and now - st_ts <= subagents.AGY_FRESH_S)
-                    if not (rec.get("state") == states.WORKING or by_us or fresh_pending):
+                    real_working = rec.get("state") == states.WORKING
+                    shown_working = recs[sid].get("state") == states.WORKING
+                    if not (shown_working or by_us or fresh_pending):
                         continue
                     idle = agents.agy_idle(root, tree)
-                    if (not by_us and not fresh_pending and now - rec.get("ts", now) > AGY_IDLE_S and idle
-                            and (states.read_state(sid) or {}).get("ts") == rec.get("ts")):
+                    if (real_working and not by_us and not fresh_pending and now - rec.get("ts", now) > AGY_IDLE_S
+                            and idle and (states.read_state(sid) or {}).get("ts") == rec.get("ts")):
                         # No Stop seen (or a late PostToolUse after it), and agy says the turn is over.
-                        rec = recs[sid] = {**rec, "state": states.DONE, "detail": "", "event": "agy_idle", "ts": now}
+                        rec = {**rec, "state": states.DONE, "detail": "", "event": "agy_idle", "ts": now}
                         states.write_state(sid, rec)
+                        real[sid] = rec
+                        recs[sid] = subagents.overlay({sid: rec}, subs, agy_tasks)[sid]
                         log("agy_idle", session=sid)
                         continue
                     step, asker = None, root
@@ -1611,7 +1629,7 @@ async def run(conn, args, remote_rt=None):
                         continue
                     states.write_state(sid, new)
                     real[sid] = new
-                    recs[sid] = subagents.overlay({sid: new}, subs)[sid]
+                    recs[sid] = subagents.overlay({sid: new}, subs, agy_tasks)[sid]
                     subs_ts = 0.0  # refresh subagent waiting badges on next tick
                     log("agy_prompt", session=sid, state=new["state"], detail=new["detail"])
             if now - claude_ts > CLAUDE_SCAN_S:
@@ -1627,7 +1645,7 @@ async def run(conn, args, remote_rt=None):
                     if new and (states.read_state(sid) or {}).get("ts") == rec.get("ts"):  # no hook event meanwhile
                         states.write_state(sid, new)
                         real[sid] = new
-                        recs[sid] = subagents.overlay({sid: new}, subs)[sid]  # running subagents: idle shows working
+                        recs[sid] = subagents.overlay({sid: new}, subs, agy_tasks)[sid]  # running subagents: idle shows working
                         log("claude_status", session=sid, state=new["state"], detail=new["detail"],
                             was=rec.get("state"))
             if now - usage_ts > USAGE_SCAN_S:
@@ -1652,9 +1670,13 @@ async def run(conn, args, remote_rt=None):
                 await asyncio.to_thread(commands.remember, {**found, **agents.running_claude()})
             for sid in listed:
                 if now - models.get(sid, (0, None))[0] > MODEL_REFRESH_S:
-                    path = search.transcript(recs[sid].get("agent", ""), recs[sid].get("agent_session"))
-                    # agy names its model in each hook event (no transcript lookup here)
-                    models[sid] = (now, search.transcript_model(path) if path else recs[sid].get("model"))
+                    agent = recs[sid].get("agent", "")
+                    if agent == "agy" and recs[sid].get("model"):
+                        models[sid] = (now, recs[sid].get("model"))
+                    else:
+                        path = search.transcript(agent, recs[sid].get("agent_session"),
+                                                 hint=recs[sid].get("transcript"), agy_dir=recs[sid].get("agy_dir"))
+                        models[sid] = (now, search.transcript_model(path) if path else recs[sid].get("model"))
             if now - quota_ts > QUOTA_SCAN_S:
                 quota_ts = now
                 # Limits are per account: Claude and Codex rows show the newest data any of their tabs

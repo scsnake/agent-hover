@@ -227,3 +227,36 @@ def test_tee_saves_agy_tool_confirmation_pending(tmp_path, monkeypatch):
     assert run_tee(tmp_path, "claude", {"session_id": csid, "tool_confirmation_pending": True}).returncode == 0
     assert "tool_confirmation_pending" not in quota.session_status("claude", csid)
 
+
+def test_tee_saves_agy_transcript_task_count_and_agent_state(tmp_path, monkeypatch):
+    sid = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6"
+    tpath = f"/Users/u/.gemini/antigravity-cli/brain/{sid}/.system_generated/logs/transcript.jsonl"
+    base = {"session_id": sid, "conversation_id": sid, "model": {"id": "Gemini 4 Neon (High)"}}
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+
+    assert run_tee(tmp_path, "agy", {
+        **base, "transcript_path": tpath, "task_count": 2, "agent_state": "tool_use",
+    }).returncode == 0
+    st = quota.session_status("agy", sid)
+    assert st["transcript_path"] == tpath
+    assert st["task_count"] == 2
+    assert st["agent_state"] == "tool_use"
+
+    # Zero, negative, bool, or non-int task_count and blank strings are omitted.
+    for bad_tc in (0, -1, True, False, "2", None):
+        assert run_tee(tmp_path, "agy", {
+            **base, "transcript_path": "   ", "task_count": bad_tc, "agent_state": "",
+        }).returncode == 0
+        st = quota.session_status("agy", sid)
+        assert "task_count" not in st
+        assert "transcript_path" not in st
+        assert "agent_state" not in st
+
+    # Claude payloads never write agy-specific fields.
+    csid = "d80d1af4-96fd-42bc-9aca-bf1de4130e11"
+    assert run_tee(tmp_path, "claude", {
+        "session_id": csid, "transcript_path": tpath, "task_count": 3, "agent_state": "working",
+    }).returncode == 0
+    cst = quota.session_status("claude", csid)
+    assert "transcript_path" not in cst and "task_count" not in cst and "agent_state" not in cst
+

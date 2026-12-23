@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from agent_hover import agents, commands, states
+from agent_hover import agents, commands, quota, states
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
@@ -61,17 +61,52 @@ def live_tabs():
         rec = recs.get(r["session"], {})
         out.append({"session": r["session"], "name": r.get("name") or "", "agent": r.get("agent", ""),
                     "cwd": rec.get("cwd") or r.get("cwd") or "", "agent_session": rec.get("agent_session"),
-                    "host": r.get("host")})
+                    "transcript": rec.get("transcript"), "agy_dir": rec.get("agy_dir"), "host": r.get("host")})
     return out
 
 
-def transcript(agent, agent_session):
+def _agy_transcript_matches(path, conversation_id):
+    parts = Path(path).parts
+    return any(parts[i] == "brain" and i + 1 < len(parts) and parts[i + 1] == conversation_id
+               for i in range(len(parts)))
+
+
+def transcript(agent, agent_session, hint=None, agy_dir=None):
     if not agent_session:
         return None  # a tab found by the daemon before any hook event: chat file unknown
     if agent == "claude":
         found = sorted(CLAUDE_PROJECTS.glob(f"*/{agent_session}.jsonl"))
     elif agent == "codex":
         found = sorted(CODEX_SESSIONS.glob(f"**/rollout-*{agent_session}.jsonl"))
+    elif agent == "agy":
+        if not states.UUID_RE.fullmatch(str(agent_session)):
+            return None
+        st = quota.session_status("agy", agent_session)
+        status_tp = st.get("transcript_path") if isinstance(st, dict) else None
+        extra_roots = []
+        for cand in (status_tp, hint):
+            if not (isinstance(cand, str) and cand.strip()):
+                continue
+            raw = cand.strip()
+            root = agents.agy_dir_from_transcript(raw)
+            if root is not None:
+                if _agy_transcript_matches(raw, agent_session):
+                    p = Path(raw)
+                    if p.is_file():
+                        return p
+                else:
+                    extra_roots.append(root)
+            else:
+                p = Path(raw)
+                if p.is_file():
+                    return p
+        if isinstance(agy_dir, str) and agy_dir.strip():
+            extra_roots.append(Path(agy_dir.strip()))
+        for root in (*extra_roots, agents.AGY_BRAIN.parent):
+            p = root / "brain" / agent_session / ".system_generated" / "logs" / "transcript.jsonl"
+            if p.is_file():
+                return p
+        return None
     else:
         return None
     return found[-1] if found else None
@@ -139,14 +174,24 @@ def transcript_model(path, chunk=256 * 1024, head=32 * 1024):
     return model + (f" ({provider})" if provider else "")
 
 
+AGY_META_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
+AGY_TAG_RE = re.compile(r"</?USER_REQUEST>")
+
+
 def message_texts(record):
-    """User and agent message text in one transcript line (Claude or Codex format)."""
+    """User and agent message text in one transcript line (Claude, Codex, or agy format)."""
     if record.get("type") in ("user", "assistant"):  # Claude
         content = (record.get("message") or {}).get("content")
         if isinstance(content, str):
             return [content]
         if isinstance(content, list):
             return [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+    if record.get("type") == "USER_INPUT" and isinstance(record.get("content"), str):  # agy user
+        text = AGY_TAG_RE.sub("", AGY_META_RE.sub("", record["content"])).strip()
+        return [text] if text else []
+    if record.get("type") == "PLANNER_RESPONSE" and isinstance(record.get("content"), str):  # agy assistant
+        text = record["content"].strip()
+        return [text] if text else []
     payload = record.get("payload")
     if (record.get("type") == "response_item" and isinstance(payload, dict)  # Codex
             and payload.get("type") == "message" and payload.get("role") in ("user", "assistant")):
@@ -180,9 +225,9 @@ def _unescape(raw):
 
 
 def user_texts(record):
-    """The person's message text in one transcript line (Claude or Codex format)."""
+    """The person's message text in one transcript line (Claude, Codex, or agy format)."""
     payload = record.get("payload")
-    if record.get("type") == "user" or (isinstance(payload, dict) and payload.get("role") == "user"):
+    if record.get("type") in ("user", "USER_INPUT") or (isinstance(payload, dict) and payload.get("role") == "user"):
         return message_texts(record)
     return []
 
@@ -336,6 +381,8 @@ def last_settings(agent, agent_session, chunk=1024 * 1024):
     Claude: the model of the last answer of the main agent (not a subagent line, not
     "<synthetic>"); its effort is not in the transcript. Codex: model and effort of the last
     turn_context. Reads back from the end of the file, chunk by chunk."""
+    if agent not in ("claude", "codex"):
+        return None, None
     path = transcript(agent, agent_session)
     if not path:
         return None, None
@@ -468,7 +515,7 @@ def search(keyword, chat=False, tabs=None):
         if k in t["cwd"].lower():
             where.append("folder")
         if chat:
-            path = transcript(t["agent"], t["agent_session"])
+            path = transcript(t["agent"], t["agent_session"], hint=t.get("transcript"), agy_dir=t.get("agy_dir"))
             if path:
                 hits, snip = search_chat(path, keyword)
                 if hits:
