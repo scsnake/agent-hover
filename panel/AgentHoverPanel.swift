@@ -20,8 +20,9 @@
 // "Closed"; a click opens a new tab in its folder with the resume command typed (not run). Esc, a click outside or a click on a row ends it;
 // Enter raises the first row.
 // Click a row: ask the daemon to raise that tab (unbury, select, bring iTerm2 front).
-// Hover a row: a pin icon (pin / unpin) and an eye-slash icon (hide now: buried until its state
-// changes) at the end of the row; right-click shows the same as a menu.
+// Hover a row: a pin icon (pin / unpin), an eye-slash icon (hide now: buried until its state
+// changes), and a close icon (×) on local done/idle/ended rows (with confirm dialog) at the end of
+// the row; right-click shows the same as a menu, and the header has a bulk close-idle icon.
 // Hotkey (panel.hotkey, default ctrl+opt+space): open the list in search mode from anywhere.
 // Stale tabs (done or idle for more than panel.fold_idle_h hours) fold into one line at the end.
 //
@@ -359,6 +360,9 @@ final class PillView: NSView {
     var onDragMove: ((NSPoint) -> NSPoint)?
     var onDragEnd: (() -> Void)?
     var onClick: (() -> Void)?
+    var onCloseIdle: (() -> Void)?
+    var closableIdleCount = 0
+    weak var menuDelegate: NSMenuDelegate?
 
     override func draw(_ dirtyRect: NSRect) {
         let size = content.size()
@@ -372,6 +376,19 @@ final class PillView: NSView {
             dragLoop(win, onBegin: onDragBegin, onMove: onDragMove, onEnd: onDragEnd, onClick: onClick)
         }
     }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard closableIdleCount > 0, onCloseIdle != nil else { return nil }
+        let m = NSMenu()
+        m.delegate = menuDelegate
+        let item = NSMenuItem(title: "Close idle tabs… (\(closableIdleCount))", action: #selector(closeIdle), keyEquivalent: "")
+        item.target = self
+        item.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+        m.addItem(item)
+        return m
+    }
+
+    @objc func closeIdle() { onCloseIdle?() }
 }
 
 /// Own drag loop (not performDrag), so a click and a drag can be told apart. The 1 s refresh
@@ -886,13 +903,15 @@ enum TeamRole {
 }
 
 /// One agent tab in the expanded list. Click raises it. On hover, icons at the end of the row:
-/// pin / unpin, and hide (a visible local tab, apply mode). Right-click: the same as a menu.
+/// pin / unpin, hide (a visible local tab, apply mode), and close (local done/idle/ended tab).
+/// Right-click: the same as a menu.
 final class RowView: NSView {
     let row: Row
     let note: String?  // search mode: what matched (folder or chat line), after the name
     let onClick: (Row) -> Void
     var onPin: ((Row, Bool) -> Void)?
     var onHide: ((Row) -> Void)?
+    var onClose: ((Row) -> Void)?
     var onHoverChange: (() -> Void)?
     var onBusRename: ((Row) -> Void)?
     var onBusTeamName: ((Row) -> Void)?
@@ -907,6 +926,8 @@ final class RowView: NSView {
     var busTeamNames: [String: String] = [:]
     var busAvailable = false
     var canHide = false
+    var canClose = false
+    var hoverIconCount: Int { 1 + (canHide ? 1 : 0) + (canClose ? 1 : 0) }
     var blinkOff = false  // the limit-over blink, off phase: the agent mark is not drawn
     var teamRole: TeamRole = .none
     private var inTeam: Bool { if case .none = teamRole { return false }; return true }
@@ -942,6 +963,8 @@ final class RowView: NSView {
             togglePin()
         } else if let hide = icons.hide, hide.contains(p) {
             onHide?(row)
+        } else if let close = icons.close, close.contains(p) {
+            onClose?(row)
         } else {
             onClick(row)
         }
@@ -995,6 +1018,12 @@ final class RowView: NSView {
             hide.target = self
             hide.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)
             m.addItem(hide)
+        }
+        if canClose {
+            let close = NSMenuItem(title: "Close tab…", action: #selector(closeNow), keyEquivalent: "")
+            close.target = self
+            close.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+            m.addItem(close)
         }
         if row.host == nil, let b = row.bus {
             m.addItem(.separator())
@@ -1081,6 +1110,7 @@ final class RowView: NSView {
 
     @objc func togglePin() { onPin?(row, row.pinned != true) }
     @objc func hideNow() { onHide?(row) }
+    @objc func closeNow() { onClose?(row) }
     @objc func busRename() { onBusRename?(row) }
     @objc func busNameTeam() { onBusTeamName?(row) }
     @objc func busMoveTo(_ sender: NSMenuItem) { if let lead = sender.representedObject as? String { onBusMove?(row, lead) } }
@@ -1099,12 +1129,16 @@ final class RowView: NSView {
         return w
     }
 
-    /// The hover icons, left of the right-end marks: pin, then hide.
-    private func iconRects() -> (pin: NSRect, hide: NSRect?) {
+    /// The hover icons, left of the right-end marks: pin, then hide, then close.
+    private func iconRects() -> (pin: NSRect, hide: NSRect?, close: NSRect?) {
         let w = fs(20)
-        let right = bounds.width - pad - rightWidth() - 2
-        let hide = canHide ? NSRect(x: right - w, y: 0, width: w, height: bounds.height) : nil
-        return (NSRect(x: right - w * (canHide ? 2 : 1), y: 0, width: w, height: bounds.height), hide)
+        var x = bounds.width - pad - rightWidth() - 2
+        var close: NSRect? = nil
+        if canClose { x -= w; close = NSRect(x: x, y: 0, width: w, height: bounds.height) }
+        var hide: NSRect? = nil
+        if canHide { x -= w; hide = NSRect(x: x, y: 0, width: w, height: bounds.height) }
+        x -= w
+        return (NSRect(x: x, y: 0, width: w, height: bounds.height), hide, close)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1200,6 +1234,7 @@ final class RowView: NSView {
             nameW = min(nameW, icons.pin.minX - nameX - 2)
             let items: [(NSRect, String)] = [(icons.pin, row.pinned == true ? "pin.slash" : "pin")]
                 + (icons.hide.map { [($0, "eye.slash")] } ?? [])
+                + (icons.close.map { [($0, "xmark.circle")] } ?? [])
             for (r, symbol) in items {
                 let on = r.contains(c)
                 if on {
@@ -1413,7 +1448,7 @@ struct TeamBox {
     let rect: NSRect
     let topRowRect: NSRect
     let topRightInset: CGFloat
-    let topCanHide: Bool
+    let topHoverIconCount: Int
     let teamName: String?
 }
 
@@ -1457,7 +1492,7 @@ final class TeamOverlayView: FlippedView {
         guard let p = cursorPoint else { return }
         for box in teamBoxes {
             guard let name = box.teamName, !name.isEmpty, box.rect.contains(p) else { continue }
-            let hoverIconsW: CGFloat = box.topRowRect.contains(p) ? fs(20) * (box.topCanHide ? 2 : 1) + 4 : 0
+            let hoverIconsW: CGFloat = box.topRowRect.contains(p) ? fs(20) * CGFloat(box.topHoverIconCount) + 4 : 0
             let rightEdge = box.topRowRect.maxX - pad - box.topRightInset - hoverIconsW - 6
             let maxPillW = min(fs(160), rightEdge - pad - fs(40))
             guard maxPillW > fs(36) else { continue }
@@ -1488,6 +1523,25 @@ final class TeamOverlayView: FlippedView {
             )
             attr.draw(in: textRect)
         }
+    }
+}
+
+/// Updates a destructive NSAlert confirm button as checkboxes toggle.
+final class CloseBoxesTarget: NSObject {
+    let boxes: [NSButton]
+    let button: NSButton
+
+    init(boxes: [NSButton], button: NSButton) {
+        self.boxes = boxes
+        self.button = button
+    }
+
+    @objc func changed(_ sender: Any?) { update() }
+
+    func update() {
+        let n = boxes.filter { $0.state == .on }.count
+        button.title = n > 0 ? "Close \(n) Tab\(n > 1 ? "s" : "")" : "Close Tabs"
+        button.isEnabled = n > 0
     }
 }
 
@@ -1530,6 +1584,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     var pendingPins: [String: (on: Bool, since: Date)] = [:]
     var reopenDismissed: Date?  // the reopen line's x was clicked
     var pendingHides: [String: Date] = [:]  // a hide shows at once (row buried) until panel.json agrees
+    var pendingCloses: [String: (last: Double, since: Date)] = [:]  // hides a closed row until panel.json drops or updates it
     // Question preview: a second small panel beside the list, for the waiting row under the mouse.
     let preview = Panel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless],
                         backing: .buffered, defer: true)
@@ -1544,8 +1599,9 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     let subFrame = Panel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless],
                          backing: .buffered, defer: true)
     let subText = NSTextField(wrappingLabelWithString: "")
-    // Search mode
+    // Search mode and header actions
     let searchIcon = NSButton()
+    let closeIdleIcon = NSButton()
     let searchField = NSSearchField()
     let chatToggle = NSButton(checkboxWithTitle: "chat", target: nil, action: nil)
     let searchStatus = NSTextField(labelWithString: "")
@@ -1596,6 +1652,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             guard let self = self else { return }
             if let r = self.pillRow { self.raise(r) } else if let o = self.reopenOffer { self.confirmReopen(o) }
         }
+        pill.onCloseIdle = { [weak self] in self?.closeIdleIconClicked() }
+        pill.menuDelegate = self
         // performDrag can return before the move ends, so also save on each window move.
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) {
             [weak self] _ in
@@ -2209,6 +2267,12 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         searchIcon.toolTip = "Search agent tabs (name, folder, chat)"
         searchIcon.target = self
         searchIcon.action = #selector(searchIconClicked)
+        closeIdleIcon.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: "close idle tabs")
+        closeIdleIcon.isBordered = false
+        closeIdleIcon.contentTintColor = infoColor
+        closeIdleIcon.toolTip = "Close idle tabs…"
+        closeIdleIcon.target = self
+        closeIdleIcon.action = #selector(closeIdleIconClicked)
         searchField.placeholderString = "name or folder"
         searchField.delegate = self
         searchField.font = NSFont.systemFont(ofSize: fs(12))
@@ -2221,7 +2285,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         searchStatus.font = NSFont.monospacedDigitSystemFont(ofSize: fs(11), weight: .regular)
         searchStatus.textColor = infoColor
         searchStatus.alignment = .right
-        for v in [searchIcon, searchField, chatToggle, searchStatus] as [NSView] {
+        for v in [searchIcon, closeIdleIcon, searchField, chatToggle, searchStatus] as [NSView] {
             v.isHidden = true
             root.addSubview(v)
         }
@@ -2245,6 +2309,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     var searchPython: URL { projectRoot.appendingPathComponent(".venv/bin/python") }
 
     @objc func searchIconClicked() { searchMode ? endSearch() : startSearch() }
+    @objc func closeIdleIconClicked() {
+        let rows = closableIdleRows()
+        guard !rows.isEmpty else { return }
+        confirmCloseIdle(rows)
+    }
 
     func startSearch(query: String = "") {
         searchMode = true
@@ -2502,7 +2571,10 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         closedViews.forEach { $0.removeFromSuperview() }
         closedViews = []
         let offer = expanded && fresh && !searchMode ? reopenOffer : nil
-        let all = expanded && fresh ? sorted(rowsWithPendingPins(snapshot?.rows ?? [])) : []  // no stale list when the daemon is off
+        let pendingRows = fresh ? rowsWithPendingPins(snapshot?.rows ?? []) : []
+        let closableIdle = pendingRows.filter { isClosableIdle($0) }
+        pill.closableIdleCount = closableIdle.count
+        let all = expanded && fresh ? sorted(pendingRows) : []  // no stale list when the daemon is off
         var rows = filtered(all)
         func teamKey(_ r: Row) -> String? {
             guard let t = r.bus?.team, !t.isEmpty else { return nil }
@@ -2558,7 +2630,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }()
         let open = !all.isEmpty || !remoteBusGroups.isEmpty || searchMode || offer != nil || busNotice != nil
         let barH: CGFloat = searchMode ? fs(30) : 0
-        let width = open ? max(pillW, listWidth) : pillW
+        let leftIconsW: CGFloat = open ? fs(22) + (closableIdle.isEmpty ? 0 : fs(22)) : 0
+        let width = open ? max(pillW + leftIconsW, listWidth) : pillW
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
         let closed = searchMode && chatQuery == query && query.count >= 2 ? closedResults : []
         let lines = rows.count + (stale.isEmpty ? 0 : 1) + remoteBusLines
@@ -2582,6 +2655,9 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         searchIcon.isHidden = !open
         searchIcon.frame = NSRect(x: pad, y: height - pillHeight + fs(4), width: fs(18), height: fs(18))
         searchIcon.contentTintColor = searchMode ? .controlAccentColor : infoColor
+        closeIdleIcon.isHidden = !open || closableIdle.isEmpty
+        closeIdleIcon.frame = NSRect(x: pad + fs(22), y: height - pillHeight + fs(4), width: fs(18), height: fs(18))
+        closeIdleIcon.toolTip = "Close idle tabs… (\(closableIdle.count) local done/idle)"
         for v in [searchField, chatToggle, searchStatus] as [NSView] { v.isHidden = !searchMode }
         if searchMode {
             let barY = height - pillHeight - barH + 3
@@ -2640,7 +2716,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         var currentTeamTop: CGFloat = 0
         var currentTeamTopRow: NSRect = .zero
         var currentTeamRightInset: CGFloat = 0
-        var currentTeamCanHide = false
+        var currentTeamHoverIconCount = 1
         var currentTeamName: String?
         teamOverlay.removeFromSuperview()
         for (i, (r, note)) in rows.enumerated() {
@@ -2656,6 +2732,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             }
             v.onPin = { [weak self] row, on in self?.setPin(row, on) }
             v.onHide = { [weak self] row in self?.hide(row) }
+            v.onClose = { [weak self] row in self?.confirmCloseRow(row) }
             v.onHoverChange = { [weak self] in
                 self?.listView.needsDisplay = true
                 self?.teamOverlay.needsDisplay = true
@@ -2677,6 +2754,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             v.onBusJoin = { [weak self] row, lead in self?.sendRequest("bus_join", row.session, extra: ["lead": lead]) }
             v.menuDelegate = self
             v.canHide = r.host == nil && !r.buried && snapshot?.apply == true
+            v.canClose = isClosableIdle(r)
             v.blinkOff = blinking.contains(r.session) && !blinkPhase  // rows are rebuilt each second
             if let range = teamOfIndex[i] {
                 if r.bus?.role == "orchestrator" {
@@ -2687,7 +2765,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                 if i == range.lowerBound {
                     currentTeamTopRow = v.frame
                     currentTeamRightInset = v.rightWidth()
-                    currentTeamCanHide = v.canHide
+                    currentTeamHoverIconCount = v.hoverIconCount
                 }
                 if currentTeamName == nil, let tn = r.bus?.team_name, !tn.isEmpty {
                     currentTeamName = tn
@@ -2702,7 +2780,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                 y += teamInnerPad
                 let boxRect = NSRect(x: 4.5, y: currentTeamTop + 0.5, width: width - 9, height: y - currentTeamTop - 1)
                 teamBoxes.append(TeamBox(rect: boxRect, topRowRect: currentTeamTopRow,
-                                         topRightInset: currentTeamRightInset, topCanHide: currentTeamCanHide,
+                                         topRightInset: currentTeamRightInset, topHoverIconCount: currentTeamHoverIconCount,
                                          teamName: currentTeamName))
                 y += teamOuterGap
             }
@@ -2760,7 +2838,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         inLayout = false
         root.frame = NSRect(origin: .zero, size: frame.size)
         root.layer?.cornerRadius = barW / 2
-        for v in [pill, searchIcon, searchField, chatToggle, searchStatus, scroll] as [NSView] { v.isHidden = true }
+        for v in [pill, searchIcon, closeIdleIcon, searchField, chatToggle, searchStatus, scroll] as [NSView] { v.isHidden = true }
         barView.isHidden = false
         barView.frame = root.bounds
         barView.layer?.backgroundColor = barColor().cgColor
@@ -2883,6 +2961,97 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         return foldIdleH > 0 && ["done", "idle", "ended"].contains(r.state) && hours > foldIdleH
     }
 
+    /// Local rows eligible for the close (×) button: done, idle, or ended (not working or waiting).
+    func isClosableIdle(_ r: Row) -> Bool {
+        r.host == nil && ["done", "idle", "ended"].contains(r.state)
+    }
+
+    func closableIdleRows() -> [Row] {
+        guard fresh else { return [] }
+        return sorted(rowsWithPendingPins(snapshot?.rows ?? [])).filter { isClosableIdle($0) }
+    }
+
+    /// Close one local done/idle/ended tab after a confirm dialog. The daemon closes it only if
+    /// no hook event came since this list ("last") and it is not working (including subagents/tasks).
+    func confirmCloseRow(_ row: Row) {
+        guard isClosableIdle(row) else { return }
+        let folder = (row.cwd ?? "").isEmpty ? "" : " · " + ((row.cwd ?? "") as NSString).lastPathComponent
+        let resumeNote = row.agent == "agy"
+            ? "You can resume this conversation later with agy --resume."
+            : "Claude Code and Codex sessions can be resumed later from the search."
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Close “\(row.name)”?"
+        alert.informativeText = "The agent in this tab stops. \(resumeNote)\n\n"
+            + "• \(row.name)\(folder) (\(row.agent), \(row.state) \(shortAge(row.last ?? row.since)))"
+        let close = alert.addButton(withTitle: "Close Tab")
+        let cancel = alert.addButton(withTitle: "Cancel")
+        close.hasDestructiveAction = true
+        close.keyEquivalent = ""
+        cancel.keyEquivalent = "\r"  // Return cancels: closing must be a click
+        guard runAlert(alert) == .alertFirstButtonReturn else { return }
+        let last = row.last ?? row.since
+        sendRequest("close", row.session, extra: ["last": last])
+        pendingCloses[row.session] = (last, Date())
+        layout()
+    }
+
+    /// Bulk close dialog for local done/idle/ended tabs. Unpinned and unfocused tabs start checked;
+    /// pinned or focused tabs start unchecked so they are never closed by accident.
+    func confirmCloseIdle(_ rows: [Row]) {
+        let local = rows.filter { isClosableIdle($0) }
+        guard !local.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Close idle tabs?"
+        alert.informativeText = "Choose which local done/idle tabs to close. The agents in checked tabs stop "
+            + "(tabs that start working meanwhile stay open). Pinned and focused tabs start unchecked."
+        let boxes = local.map { r -> NSButton in
+            let folder = (r.cwd ?? "").isEmpty ? "" : " · " + ((r.cwd ?? "") as NSString).lastPathComponent
+            var tags: [String] = []
+            if r.pinned == true { tags.append("pinned") }
+            if r.focused { tags.append("focused") }
+            let tagText = tags.isEmpty ? "" : " [\(tags.joined(separator: ", "))]"
+            let title = "\(r.name)\(folder)  (\(r.agent), \(r.state) \(shortAge(r.last ?? r.since)))\(tagText)"
+            let b = NSButton(checkboxWithTitle: title, target: nil, action: nil)
+            b.state = (r.pinned == true || r.focused) ? .off : .on
+            b.lineBreakMode = .byTruncatingTail
+            return b
+        }
+        let stack = NSStackView(views: boxes)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        let width: CGFloat = 400
+        for b in boxes { b.widthAnchor.constraint(lessThanOrEqualToConstant: width).isActive = true }
+        let fit = stack.fittingSize
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: min(fit.height, 300)))
+        scrollView.hasVerticalScroller = fit.height > 300
+        scrollView.drawsBackground = false
+        stack.frame = NSRect(x: 0, y: 0, width: width, height: fit.height)
+        scrollView.documentView = stack
+        alert.accessoryView = scrollView
+        let close = alert.addButton(withTitle: "Close Tabs")
+        let cancel = alert.addButton(withTitle: "Cancel")
+        close.hasDestructiveAction = true
+        close.keyEquivalent = ""
+        cancel.keyEquivalent = "\r"  // Return cancels: closing must be a click
+        let helper = CloseBoxesTarget(boxes: boxes, button: close)
+        for b in boxes { b.target = helper; b.action = #selector(CloseBoxesTarget.changed(_:)) }
+        helper.update()
+        let answer = withExtendedLifetime(helper) { runAlert(alert) }
+        guard answer == .alertFirstButtonReturn else { return }
+        let chosen = zip(local, boxes).filter { $0.1.state == .on }.map { $0.0 }
+        guard !chosen.isEmpty else { return }
+        let now = Date()
+        for r in chosen {
+            let last = r.last ?? r.since
+            sendRequest("close", r.session, extra: ["last": last])
+            pendingCloses[r.session] = (last, now)
+        }
+        layout()
+    }
+
     /// The stale line's close icon: after a confirm dialog, ask the daemon to close the local stale
     /// tabs. Remote rows stay (the remote scan only reads). The daemon closes a tab only if no hook
     /// event came since this list ("last"): an agent that started work again stays.
@@ -2907,7 +3076,13 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         cancel.keyEquivalent = "\r"  // Return cancels: closing must be a click
         let answer = runAlert(alert)
         guard answer == .alertFirstButtonReturn else { return }
-        for r in local { sendRequest("close", r.session, extra: ["last": r.last ?? r.since]) }
+        let now = Date()
+        for r in local {
+            let last = r.last ?? r.since
+            sendRequest("close", r.session, extra: ["last": last])
+            pendingCloses[r.session] = (last, now)
+        }
+        layout()
     }
 
     /// Pin or unpin; the daemon keeps the pins.
@@ -3042,7 +3217,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
-    /// The daemon's rows with the pins and hides not yet in panel.json applied.
+    /// The daemon's rows with the pins, hides and closes not yet in panel.json applied.
     func rowsWithPendingPins(_ rows: [Row]) -> [Row] {
         pendingPins = pendingPins.filter { sid, p in
             Date().timeIntervalSince(p.since) < 5
@@ -3051,7 +3226,15 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         pendingHides = pendingHides.filter { sid, since in
             Date().timeIntervalSince(since) < 5 && rows.first(where: { $0.session == sid }).map { !$0.buried } ?? false
         }
-        return rows.map { r in
+        pendingCloses = pendingCloses.filter { sid, p in
+            guard Date().timeIntervalSince(p.since) < 5,
+                  let r = rows.first(where: { $0.session == sid }) else { return false }
+            // If the daemon rejected the close because the agent became active or got a new event,
+            // clear the pending close at once so the row reappears immediately.
+            return r.state != "working" && r.state != "waiting" && abs((r.last ?? r.since) - p.last) <= 0.5
+        }
+        return rows.compactMap { r in
+            if pendingCloses[r.session] != nil { return nil }
             var r = r
             if let p = pendingPins[r.session] { r.pinned = p.on }
             if pendingHides[r.session] != nil { r.buried = true; r.pinned = false }

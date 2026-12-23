@@ -46,9 +46,13 @@ def test_panel_rows_follow_the_tab_bar(tmp_path, monkeypatch):
 
 
 class FakeSession:
-    def __init__(self, sid):
+    def __init__(self, sid, process_title="claude", command_line="claude"):
         self.session_id = sid
         self.activated = False
+        self.vars = {"processTitle": process_title, "commandLine": command_line}
+
+    async def async_get_variable(self, name):
+        return self.vars.get(name, "")
 
     async def async_activate(self, select_tab=True, order_window_front=True):
         self.activated = True
@@ -58,8 +62,8 @@ class FakeSession:
 
 
 class FakeApp:
-    def __init__(self, sid):
-        self.session = FakeSession(sid)
+    def __init__(self, sid, process_title="claude", command_line="claude"):
+        self.session = FakeSession(sid, process_title=process_title, command_line=command_line)
         self.buried_sessions = [self.session]
         self.app_activated = False
 
@@ -222,15 +226,36 @@ def test_close_request_only_for_an_unchanged_tab(tmp_path, monkeypatch):
     (tmp_path / "requests").mkdir()
     ours = {"S": {"window": "w1", "index": 0}}
 
-    def close(sid, last, rec=None):
+    def close(sid, last, rec=None, overlay_recs=None, process_title="claude", command_line="claude"):
         if rec:
             recs["S"] = rec
-        app = FakeApp("S")
+        app = FakeApp("S", process_title=process_title, command_line=command_line)
         (tmp_path / "requests" / "a.json").write_text(json.dumps({"action": "close", "session": sid, "last": last}))
-        asyncio.run(daemon.handle_requests(ITerm2Backend(app), ours, {}))
+        asyncio.run(daemon.handle_requests(ITerm2Backend(app), ours, {}, overlay_recs=overlay_recs))
         return getattr(app.session, "closed", None)
 
     assert close("S", 100.0) is True and unburied == [] and ours == {}  # buried: closed where it is
     assert close("S", 90.0) is None                          # a hook event came after the panel listed it
     assert close("S", 100.0, {"state": "working", "ts": 100.0}) is None
+    assert close("S", 100.0, {"state": "done", "ts": 100.0}, overlay_recs={"S": {"state": "working"}}) is None
+    # Foreground job changed to an unrelated command (agent exited without SessionEnd): never close.
+    assert close("S", 100.0, {"agent": "claude", "state": "done", "ts": 100.0},
+                 process_title="vim", command_line="vim notes.md") is None
+    assert close("S", 100.0, {"agent": "claude", "state": "done", "ts": 100.0},
+                 process_title="claude", command_line="claude") is True
+    # Live subagent or agy background task started since last 5 s scan: never close.
+    monkeypatch.setattr(daemon.subagents, "scan", lambda _r, _n, prune=True: {"S": {"running": [{"kind": "self"}]}})
+    assert close("S", 100.0, {"agent": "claude", "state": "done", "ts": 100.0}) is None
+    monkeypatch.setattr(daemon.subagents, "scan", lambda _r, _n, prune=True: {})
+    monkeypatch.setattr(daemon.subagents, "scan_agy_tasks", lambda _r, _n: {"S": 1})
+    assert close("S", 100.0, {"agent": "agy", "state": "done", "ts": 100.0},
+                 process_title="agy", command_line="agy") is None
+    monkeypatch.setattr(daemon.subagents, "scan_agy_tasks", lambda _r, _n: {})
+    # Agent starts a new turn while async foreground/background checks run: recheck blocks close.
+    def start_turn_during_scan(_r, _n, prune=True):
+        recs["S"] = {"agent": "claude", "state": "working", "ts": 105.0}
+        return {}
+    monkeypatch.setattr(daemon.subagents, "scan", start_turn_during_scan)
+    assert close("S", 100.0, {"agent": "claude", "state": "done", "ts": 100.0}) is None
+    monkeypatch.setattr(daemon.subagents, "scan", lambda _r, _n, prune=True: {})
     assert close("S", None) is None and close("host:tmux-a-1", 100.0) is None  # no time; a remote row

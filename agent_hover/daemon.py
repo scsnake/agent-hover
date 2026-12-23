@@ -593,7 +593,7 @@ async def _exec_bus_register(term, sid, req, rec, notice_ref=None):
 
 
 async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
-                          pins=None, offer=None, recs=None, bus_tasks=None, bus_notice=None):
+                          pins=None, offer=None, recs=None, bus_tasks=None, bus_notice=None, overlay_recs=None):
     """Clicks from the hover panel: raise the tab (unbury if needed), select it and bring
     iTerm2 to the front. The click counts as a focus, not a pin: the normal rules apply
     from then on, so an idle tab is buried again after idle_park_s without focus.
@@ -676,7 +676,7 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
             log("reopen_dismiss", n=offer.dismiss(set(ids) if isinstance(ids, list) else None))
             continue
         if req.get("action") == "close" and sid and not far:
-            why = await close_tab(term, sid, req.get("last"), ours)
+            why = await close_tab(term, sid, req.get("last"), ours, overlay_recs=overlay_recs)
             log("close", session=sid, ok=why is None, **({"why": why} if why else {}))
             continue
         if req.get("action") in bus.BUS_ACTIONS and not far:
@@ -713,17 +713,43 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
             lag_s=round(time.time() - req.get("ts", time.time()), 2))
 
 
-async def close_tab(term, sid, last, ours):
+async def close_tab(term, sid, last, ours, overlay_recs=None):
     """Close a local tab that the person chose to close in the panel. Only if no hook event came
-    since the panel listed it (last = the time of its latest event then): an agent that started
-    work again in the meantime stays. force: the panel has asked already. None, or why not."""
+    since the panel listed it (last = the time of its latest event then), no subagent or
+    background task runs now, and the tab's foreground job is still that agent. force: the panel
+    has asked already. None, or why not."""
     rec = states.read_state(sid) or {}
     if not isinstance(last, (int, float)) or not isinstance(rec.get("ts"), (int, float)):
         return "unknown"
-    if rec.get("state") == states.WORKING or abs(rec["ts"] - last) > 0.5:
+    if (rec.get("state") == states.WORKING
+            or (overlay_recs or {}).get(sid, {}).get("state") == states.WORKING
+            or abs(rec["ts"] - last) > 0.5):
         return "changed"
     if not term.exists(sid):
         return "not found"
+    expected = rec.get("agent")
+    if expected:
+        try:
+            title = await term.get(sid, "process_title")
+            cmdline = await term.get(sid, "command_line")
+        except Exception:  # noqa: BLE001 - closed meanwhile
+            return "not found"
+        if detect_agent(title, cmdline) != expected:
+            return "agent gone"
+    # Fresh on-demand background-activity check: avoids the 5 s subagent/task scan window
+    # without pruning other agy conversations' subagent timing history.
+    now = time.time()
+    fresh_subs = await asyncio.to_thread(subagents.scan, {sid: rec}, now, False)
+    if (fresh_subs.get(sid) or {}).get("running"):
+        return "changed"
+    if expected == "agy" and await asyncio.to_thread(subagents.scan_agy_tasks, {sid: rec}, now):
+        return "changed"
+    # Re-read hook state right before force-closing: an agent may have started a new turn during the checks.
+    latest = states.read_state(sid) or {}
+    if (not isinstance(latest.get("ts"), (int, float))
+            or latest.get("state") == states.WORKING
+            or abs(latest["ts"] - last) > 0.5):
+        return "changed"
     await term.close(sid)
     if ours.pop(sid, None) is not None:
         save_buried(ours)
@@ -1435,7 +1461,7 @@ async def run(conn, args, remote_rt=None):
             if pending_requests():
                 t = time.monotonic()
                 await handle_requests(term, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
-                                      offer, real, bus_tasks=bus_tasks, bus_notice=bus_notice)
+                                      offer, real, bus_tasks=bus_tasks, bus_notice=bus_notice, overlay_recs=recs)
                 parts["requests"] = time.monotonic() - t
                 await term.refresh()
                 await focus.refresh(term)

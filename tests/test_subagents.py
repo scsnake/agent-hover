@@ -260,6 +260,9 @@ def test_scan_reads_agy_and_forgets_closed_sessions(tmp_path, monkeypatch):
     agy_status(tmp_path, monkeypatch, [agy_sub("x", "running")], time.time())
     out = subagents.scan({"s1": {"agent": "agy", "agent_session": AGY_ID}}, time.time())
     assert list(out) == ["s1"] and len(out["s1"]["running"]) == 1 and subagents._agy_seen
+    # prune=False (used for single-session checks) preserves other agy conversations' history.
+    subagents.scan({}, time.time(), prune=False)
+    assert subagents._agy_seen
     subagents.scan({}, time.time())
     assert subagents._agy_seen == {}
 

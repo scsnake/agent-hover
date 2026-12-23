@@ -252,12 +252,13 @@ def agy(conversation, now, tree=None):
             "done": len(ended)}
 
 
-def scan(recs, now):
+def scan(recs, now, prune=True):
     """iTerm session -> {running, recent, done}, for the Claude, Codex and agy records given."""
     out, tree = {}, None
-    live = {rec.get("agent_session") for rec in recs.values() if rec.get("agent") == "agy"}
-    for key in [k for k in _agy_seen if k[0] not in live]:
-        del _agy_seen[key]  # the tab closed or left the panel
+    if prune:
+        live = {rec.get("agent_session") for rec in recs.values() if rec.get("agent") == "agy"}
+        for key in [k for k in _agy_seen if k[0] not in live]:
+            del _agy_seen[key]  # the tab closed or left the panel
     for sid, rec in recs.items():
         agent, aid = rec.get("agent"), rec.get("agent_session")
         info = None
