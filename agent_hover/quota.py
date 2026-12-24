@@ -104,18 +104,22 @@ def codex_quota_file(path, tail_bytes=262144):
     return codex_quota(states._file_part(path, tail_bytes, tail=True), mtime)
 
 
-def agy_quota(model=None, account=None):
+def agy_quota(model=None, account=None, model_id=None):
     """The 5 h and weekly windows that apply to a model (the row's, else the status line's).
     A model with buckets of its own (gemini-argon-...-weekly) uses only those; any other model
-    uses its family's (gemini-5h, gemini-weekly). Non-Gemini models are the "3p" family."""
+    uses its family's (gemini-5h, gemini-weekly). Orchestrator uses Gemini quota; other
+    non-Gemini models are the "3p" family."""
     data = _load("agy", account)
     if not data or not isinstance(data.get("buckets"), dict):
         return None
-    name = (model or data.get("model") or "").lower()
-    if not name:
+    if model or model_id:
+        names = [str(x).lower() for x in (model, model_id) if x]
+    else:
+        names = [str(x).lower() for x in (data.get("model"), data.get("display_name")) if x]
+    if not names:
         return None
-    family = "gemini" if name.startswith("gemini") else "3p"
-    words = set(re.split(r"[^a-z0-9.]+", name))
+    family = "gemini" if any(n.startswith(("gemini", "orchestrator")) for n in names) else "3p"
+    words = {w for n in names for w in re.split(r"[^a-z0-9.]+", n) if w}
     mine = []
     for key, b in data["buckets"].items():
         if key.startswith(family + "-") and isinstance(b, dict) and isinstance(b.get("remaining"), (int, float)):

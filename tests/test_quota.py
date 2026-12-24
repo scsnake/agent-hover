@@ -38,7 +38,7 @@ def test_tee_never_fails_the_status_line(tmp_path):
 
 
 def test_agy_buckets_per_model(tmp_path, monkeypatch):
-    payload = {"model": {"id": "gemini-3.8-flash-high"}, "quota": {
+    payload = {"model": {"id": "gemini-3.8-flash-high", "display_name": "Gemini 3.8 Flash (High)"}, "quota": {
         "gemini-5h": {"remaining_fraction": 0.75, "reset_in_seconds": 600},
         "gemini-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": 86400},
         "gemini-argon-wtu-weekly": {"remaining_fraction": 0.1, "reset_in_seconds": 7200},
@@ -49,7 +49,43 @@ def test_agy_buckets_per_model(tmp_path, monkeypatch):
     assert [(w["label"], w["used"]) for w in flash["windows"]] == [("5h", 25.0), ("7d", 50.0)]
     argon = quota.agy_quota("Gemini 4 Argon (High)")  # its own bucket only
     assert [(w["label"], w["used"]) for w in argon["windows"]] == [("7d", 90.0)]
+    assert [(w["label"], w["used"]) for w in quota.agy_quota("gemini-4-argon-high")["windows"]] == [("7d", 90.0)]
+    # Orchestrator uses Gemini quota whether passed as hook display label or agy 1.6.4 model ID.
+    assert [(w["label"], w["used"]) for w in quota.agy_quota("Orchestrator (Neon)")["windows"]] == [("5h", 25.0), ("7d", 50.0)]
+    assert [(w["label"], w["used"]) for w in quota.agy_quota("gemini-pro-orchestrator-neon")["windows"]] == [("5h", 25.0), ("7d", 50.0)]
     assert [(w["label"], w["used"]) for w in quota.agy_quota("claude-opus")["windows"]] == [("5h", 0.0)]
+    assert [(w["label"], w["used"]) for w in quota.agy_quota("Claude Opus 5.5 (High)")["windows"]] == [("5h", 0.0)]
+
+
+def test_agy_1_6_4_model_id_and_display_name(tmp_path, monkeypatch):
+    from agent_hover import daemon
+    sid = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6"
+    payload = {
+        "session_id": sid,
+        "model": {"id": "custom-internal-id", "display_name": "Gemini Argon (High)", "effort": "high"},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.75, "reset_in_seconds": 600},
+            "gemini-argon-wtu-weekly": {"remaining_fraction": 0.2, "reset_in_seconds": 7200},
+            "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 0},
+        },
+    }
+    assert run_tee(tmp_path, "agy", payload).returncode == 0
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+    st = quota.session_status("agy", sid)
+    assert st["model"] == "Gemini Argon (High)" and st["model_id"] == "custom-internal-id"
+    # Fallback without model arg uses both saved id and display_name.
+    assert [(w["label"], w["used"]) for w in quota.agy_quota()["windows"]] == [("7d", 80.0)]
+    # row_quotas falls back to status model/model_id when daemon models cache has no entry yet.
+    recs = {"T1": {"agent": "agy", "agent_session": sid}}
+    q = daemon.row_quotas(["T1"], recs, {"T1": st}, {}, None)
+    assert [(w["label"], w["used"]) for w in q["T1"]["windows"]] == [("7d", 80.0)]
+    # Matching row_model == st["model_id"] still pairs with st["model"] (display_name).
+    q_by_id = daemon.row_quotas(["T1"], recs, {"T1": st}, {"T1": (1.0, "custom-internal-id")}, None)
+    assert [(w["label"], w["used"]) for w in q_by_id["T1"]["windows"]] == [("7d", 80.0)]
+    # A newer row_model differing from stale status uses row_model alone.
+    q_new = daemon.row_quotas(["T1"], recs, {"T1": st}, {"T1": (1.0, "Claude Opus 5.5 (High)")}, None)
+    assert [(w["label"], w["used"]) for w in q_new["T1"]["windows"]] == [("5h", 0.0)]
 
 
 def test_codex_windows_from_session_tail():

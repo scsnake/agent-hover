@@ -128,8 +128,20 @@ def row_quotas(listed, recs, statuses, models, codex_q):
     out = {}
     for sid in listed:
         agent = recs[sid].get("agent")
-        out[sid] = (claude_q[accounts[sid]] if agent == "claude" else codex_q if agent == "codex"
-                    else quota.agy_quota(models.get(sid, (0, None))[1], accounts[sid]) if agent == "agy" else None)
+        if agent == "claude":
+            out[sid] = claude_q[accounts[sid]]
+        elif agent == "codex":
+            out[sid] = codex_q
+        elif agent == "agy":
+            st = statuses.get(sid) or {}
+            row_model = models.get(sid, (0, None))[1]
+            st_model, st_model_id = st.get("model"), st.get("model_id")
+            if not row_model or row_model in (st_model, st_model_id):
+                out[sid] = quota.agy_quota(st_model or row_model, accounts[sid], model_id=st_model_id)
+            else:
+                out[sid] = quota.agy_quota(row_model, accounts[sid])
+        else:
+            out[sid] = None
     return out
 
 
@@ -1751,7 +1763,8 @@ async def run(conn, args, remote_rt=None):
                           "since": since.get(sid, (None, recs[sid]["ts"]))[1],
                           "last": recs[sid]["ts"],
                           "buried": sid in buried_now, "focused": focus.has(sid),
-                          "pinned": sid in pins, "hidden": sid in hidden, "model": models.get(sid, (0, None))[1],
+                          "pinned": sid in pins, "hidden": sid in hidden,
+                          "model": models.get(sid, (0, None))[1] or (statuses.get(sid) or {}).get("model"),
                           "cpu": usage.get(sid, (None, None))[0], "mem_mb": usage.get(sid, (None, None))[1],
                           "hot": hot.get(sid, False), "quota": quotas.get(sid), "status": statuses.get(sid),
                           "subagents": subs.get(sid), "bus": bus_info.get(sid),

@@ -256,10 +256,10 @@ AGY_IDLE = ["• Done: the loader reads gzip now.", "╭────────
             "╰──────────────────────╯", "  ? for shortcuts"]
 
 
-def agy_scan(screen=None):
+def agy_scan(screen=None, title="agi"):
     m = remote.MARK
     out = scan_output(codex_limit_tail())
-    out = out.replace(f"{m} ps\n", pane("2538", "%7", "a", "5", "230", "/data/agyproj", "agi") + f"\n{m} ps\n"
+    out = out.replace(f"{m} ps\n", pane("2538", "%7", "a", "5", "230", "/data/agyproj", title) + f"\n{m} ps\n"
                       + "230 1 0.0 4000 zsh -zsh\n500 230 3.0 120000 agy agy\n")
     if screen is not None:
         out = out.replace(f"{m} end", "\n".join([f"{m} screen %7", *screen, f"{m} end"]))
@@ -269,6 +269,10 @@ def agy_scan(screen=None):
 def test_agy_state_from_screen():
     first = agy_scan()
     assert (first["agent"], first["state"], first["name"]) == ("agy", states.IDLE, "agyproj")  # no screen yet
+    # agy 1.6.4 terminalTitle status glyphs must not trigger Claude's title_state() WORKING fallback.
+    titled = agy_scan(title="🟢 My Session · agyproj")
+    assert (titled["state"], titled["name"]) == (states.IDLE, "My Session · agyproj")
+    assert agy_scan(title="agy")["name"] == "agyproj"
     p = agy_scan(AGY_PERMISSION)
     assert (p["state"], p["detail"], p["screen_state"]) == (states.WAITING, "approve", True)
     assert "rm -rf build" in p["question"]

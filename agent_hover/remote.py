@@ -73,6 +73,7 @@ AGY_DIALOGS = ((("navigate", "tab amend"), 2, "approve"),  # permission: "↑/�
 AGY_WORKING_FOOTER = re.compile(r"(?m)^\s*─{3,}\s*esc to cancel\b")
 AGY_SPINNER = re.compile(r"(?m)^\s*[\u2801-\u28FF]+\s+\S")
 AGY_TITLE = "agi"  # agy's fixed terminal title: no name
+AGY_TITLES = {"agi", "agy"}
 SHELLS = {"zsh", "bash", "fish", "sh", "dash", "-zsh", "-bash", "login"}
 
 # Each running Codex (not `codex exec`): its open session files whose first line says
@@ -693,7 +694,10 @@ def build_rows(parsed, now):
             seen_pids.add(pid)
             agent = agents.detect_agent(table[pid][3].rsplit("/", 1)[-1], table[pid][4])
             if agent:
-                found[pane] = {"agent": agent, "pid": pid, "state": agents.title_state(p["pane_title"]),
+                # agy's state comes from its screen (agy_screen_state); do not feed agy 1.6.4
+                # terminalTitle status glyphs (e.g. "🟢 project") into Claude's title_state().
+                found[pane] = {"agent": agent, "pid": pid,
+                               "state": states.IDLE if agent == "agy" else agents.title_state(p["pane_title"]),
                                "since": now, "cwd": p["pane_current_path"], "agent_session": None}
                 break
             todo.extend(sorted(children.get(pid, [])))
@@ -740,7 +744,7 @@ def build_rows(parsed, now):
         if not key:
             continue
         title = agents.clean_name(p["pane_title"])
-        if title.split(".")[0] == host or (f["agent"] == "agy" and title == AGY_TITLE):
+        if title.split(".")[0] == host or (f["agent"] == "agy" and title in AGY_TITLES):
             title = ""  # tmux's default title (the host name), or agy's fixed one
         cpu, mem = agents.tree_usage(usage, f["pid"], children)
         waiting = f["state"] == states.WAITING

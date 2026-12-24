@@ -72,8 +72,13 @@ def picked(agent, data, now):
                 buckets[str(key)[:80]] = {"remaining": num(v["remaining_fraction"]),
                                           "resets_at": now + left if left is not None else None}
         model = data.get("model") if isinstance(data.get("model"), dict) else {}
-        name = model.get("id") or model.get("display_name") or ""
-        return {"buckets": buckets, "model": str(name)[:120], "ts": now} if buckets else None
+        model_id = model.get("id") or ""
+        display = model.get("display_name") or ""
+        name = model_id or display
+        out = {"buckets": buckets, "model": str(name)[:120], "ts": now}
+        if display and display != name:
+            out["display_name"] = str(display)[:120]
+        return out if buckets else None
     return None
 
 
@@ -139,6 +144,9 @@ def session_status(data, now, agent="", acct=None):
               "tok_in": num(ctx.get("total_input_tokens")), "tok_out": num(ctx.get("total_output_tokens")), "ts": now,
               "account": acct}
     if agent == "agy":
+        mid = model.get("id")
+        if isinstance(mid, str) and mid.strip():
+            status["model_id"] = mid.strip()[:80]
         status["subagents"] = agy_subagents(data)
         if data.get("tool_confirmation_pending") is True:
             status["tool_confirmation_pending"] = True
