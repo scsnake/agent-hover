@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from agent_hover import daemon, remote, states, windows_host
+from agent_hover import bus, daemon, remote, states, windows_host
 
 NOW = 1792750000.0
 SIDS = [f"d9541dca-fd05-4871-8f33-8b2eb241a82{i}" for i in range(5)]
@@ -29,19 +29,22 @@ def session(pid, i, pane="-", ms=1000, kb=204800, **kw):
     return [f"{M} claude", json.dumps(info), f"{M} win", f"{pid} {pane} {ms} {kb}"]
 
 
-def windows_scan(*sessions, wsl="running", end=True):
-    lines = [f"{M} host OFFICE-PC"] + [line for s in sessions for line in s] + [f"{M} wsl {wsl}"]
+def windows_scan(*sessions, wsl="running", end=True, nodes=None):
+    lines = [f"{M} host OFFICE-PC"] + [line for s in sessions for line in s]
+    lines += [f"{M} bus", nodes if isinstance(nodes, str) else json.dumps(nodes)] if nodes is not None else []
+    lines += [f"{M} wsl {wsl}"]
     return "\r\n".join(lines + ([f"{M} end"] if end else [])) + "\r\n"  # PowerShell ends lines with CRLF
 
 
-def linux_scan(*panes):
+def linux_scan(*panes, nodes=None):
     rows = []
     for number, title in panes:
         v = {"pid": "377", "pane_id": f"%{number}", "session_name": "main", "window_index": str(number),
              "pane_pid": str(500 + number), "pane_active": "1", "window_active": "1", "session_attached": "1",
              "pane_current_path": "/home/me", "window_name": "win", "pane_index": "1", "pane_title": title}
         rows.append(remote.SEP.join(v[f] for f in remote.FIELDS))
-    return "\n".join([f"{M} host wsl-box", f"{M} panes", *rows, f"{M} ps", "502 1 0.0 4000 init /init", f"{M} end", ""])
+    return "\n".join([f"{M} host wsl-box", f"{M} panes", *rows, f"{M} ps", "502 1 0.0 4000 init /init",
+                      *([f"{M} bus", json.dumps(nodes)] if nodes is not None else []), f"{M} end", ""])
 
 
 def answers(monkeypatch, windows, linux):
@@ -179,3 +182,50 @@ def test_click_and_peek_outside_tmux(monkeypatch):
 def test_marker_matches_the_key_format():
     pattern = re.search(r"AGENT_HOVER_PANE='\((.*?)\)'", windows_host.SCRIPT).group(1)
     assert re.fullmatch(pattern, remote.tmux_key("377", "%2"))
+
+
+def node(name, i, role="worker", lead=None, device="office", **kw):
+    return {"name": name, "kind": "claude", "native_id": SIDS[i], "role": role, "lead": lead, "label": "",
+            "term_slot": None, "gone_at": None, "team_name": None, "device": device,
+            "tasks": 0, "worker_tasks": 0, "created_tasks": 0, **kw}
+
+
+def test_bus_sessions_in_a_pane_and_outside(monkeypatch):
+    nodes = [node("lead", 0, "orchestrator", team_name="Reports", tasks=1, created_tasks=1),
+             node("w1", 1, lead="lead", tasks=1, worker_tasks=1), node("closed", 4)]
+    wsl_nodes = [node("wsl-one", 2, device="wsl-box")]  # the bus in WSL does not name a Windows session
+    answers(monkeypatch, windows_scan(session(10, 0), session(20, 1, "tmux-377-2"), session(30, 2), nodes=nodes),
+            linux_scan((2, "x"), nodes=wsl_nodes))
+    h = host()
+    assert h.scan(NOW) and set(h.rows) == {"win-10", "tmux-377-2", "win-30"}
+    lead, w1 = h.rows["win-10"]["bus"], h.rows["tmux-377-2"]["bus"]
+    assert (lead["name"], lead["role"], lead["team_name"], lead["device"], lead["created_tasks"]) == (
+        "lead", "orchestrator", "Reports", "office", 1)
+    assert (w1["name"], w1["team"], w1["worker_tasks"], w1["native_id"]) == ("w1", "lead", 1, SIDS[1])
+    assert "bus" not in h.rows["win-30"]
+    rows = {r["session"]: r["bus"] for r in daemon.remote_panel_rows([h], NOW, NOW, "", {}, set(), {}, set(), False)}
+    assert rows["office:win-10"]["name"] == "lead" and rows["office:win-30"] is None
+
+
+def test_bus_session_shows_once_when_the_host_has_the_device_name(monkeypatch):
+    answers(monkeypatch, windows_scan(session(10, 0), wsl="stopped", nodes=[node("w1", 0)]), None)
+    h = host()
+    assert h.scan(NOW)
+    rows = daemon.remote_panel_rows([h], NOW, NOW, "", {}, set(), {}, set(), False)
+    live = [{"device": "office", "address": f"@{name}", "kind": "claude", "role": "worker", "lead": "", "cwd": "",
+             "state": "idle", "updated_at": NOW} for name in ("w1", "w2")]
+    assert [s["address"] for s in bus.panel_remote_sessions(live, rows)] == ["@w2"]
+
+
+@pytest.mark.parametrize("nodes", [None, [], "", "Traceback: no such table", '{"name": "w1"}'])
+def test_no_bus_or_a_broken_one_keeps_the_rows(monkeypatch, nodes):
+    answers(monkeypatch, windows_scan(session(10, 0), wsl="stopped", nodes=nodes), None)
+    h = host()
+    assert h.scan(NOW) and "bus" not in h.rows["win-10"]
+
+
+def test_bus_script_fits_powershell():
+    """BUS_PY goes through a PowerShell here-string and an ASCII pipe."""
+    assert remote.BUS_PY.isascii() and not re.search(r"^\s*'@", remote.BUS_PY, re.M)
+    assert "mode=ro" in remote.BUS_PY and remote.BUS_PY in windows_host.collect_script()
+    compile(remote.BUS_PY, "BUS_PY", "exec")

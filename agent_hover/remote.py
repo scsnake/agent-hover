@@ -168,12 +168,9 @@ print(json.dumps(out))
 ' 2>/dev/null
 fi"""
 
-# Read-only snapshot of agent-bus nodes and open task counts on the remote host (no-op if bus.db is absent).
-BUS_PART = r"""db="${AGENT_BUS_DIR:-$HOME/.agent-bus}/bus.db"
-if [ -f "$db" ]; then
-  echo "$S bus"
-  python3 -c '
-import json, pathlib, sqlite3, sys
+# Read-only snapshot of agent-bus nodes and open task counts, as JSON; the argument is the bus.db path.
+# windows_host.py runs it too: ASCII only, and no line may start with '@ (the end of a PowerShell here-string).
+BUS_PY = r"""import json, pathlib, sqlite3, sys
 p = pathlib.Path(sys.argv[1]).resolve()
 dev = "local"
 try:
@@ -197,14 +194,14 @@ con.row_factory = sqlite3.Row
 cols = {r["name"] for r in con.execute("PRAGMA table_info(nodes)")}
 if {"name", "kind", "native_id", "role", "lead"} <= cols:
     sel = ["name", "kind", "native_id", "role", "lead",
-           "label" if "label" in cols else "'\'''\'' AS label",
+           "label" if "label" in cols else "'' AS label",
            "term_slot" if "term_slot" in cols else "NULL AS term_slot",
            "gone_at" if "gone_at" in cols else "NULL AS gone_at",
            "team_name" if "team_name" in cols else "NULL AS team_name"]
     nodes = [dict(r) for r in con.execute("SELECT " + ", ".join(sel) + " FROM nodes")]
     total, worker, created = {}, {}, {}
     try:
-        for r in con.execute("SELECT creator, assignee, owner FROM tasks WHERE state NOT IN ('\''done'\'','\''failed'\'','\''cancelled'\'','\''orphaned'\'')"):
+        for r in con.execute("SELECT creator, assignee, owner FROM tasks WHERE state NOT IN ('done','failed','cancelled','orphaned')"):
             cr = norm(r["creator"])
             ws = {norm(raw) for raw in (r["assignee"], r["owner"])}
             ws.discard(None)
@@ -226,7 +223,13 @@ if {"name", "kind", "native_id", "role", "lead"} <= cols:
         n["created_tasks"] = created.get(a, 0)
     print(json.dumps(nodes))
 con.close()
-' "$db" 2>/dev/null
+"""
+# The same on the remote host (no-op if bus.db is absent).
+BUS_PART = r"""db="${AGENT_BUS_DIR:-$HOME/.agent-bus}/bus.db"
+if [ -f "$db" ]; then
+  echo "$S bus"
+  python3 -c '
+""" + BUS_PY.replace("'", r"'\''") + r"""' "$db" 2>/dev/null
 fi"""
 
 # The tmux clients and the ssh connection each one came in on: its SSH_CONNECTION

@@ -17,13 +17,17 @@ where it is, in its own command line, for example in the tmux.conf of the WSL sy
   bind W new-window '~/.local/bin/win-pwsh'
 with a win-pwsh that runs pwsh.exe -NoExit -Command "$env:AGENT_HOVER_PANE='tmux-<server pid>-<pane number>'".
 A Claude session below that shell gets the pane's preview and click.
+
+agent-bus on the PC (optional): the scan also reads its bus.db, so a session that joined the bus shows
+its team. Give the host the PC's agent-bus device name (`bus remote status` there) as its "name": the
+panel needs it to see that the row and the bus session of that device are the same one.
 """
 import shlex
 import subprocess
 import time
 from pathlib import Path, PureWindowsPath
 
-from agent_hover import agents, remote, states
+from agent_hover import agents, bus, remote, states
 
 INTERVAL_S = 10.0
 LINUX_KEEP_S = 60.0  # after a failed scan in WSL, its last panes count this long
@@ -73,6 +77,16 @@ MODEL_PART = r"""foreach ($f in Get-ChildItem "$HOME\.claude\projects\*\SID.json
   if ($m.Count) { "$S model SID"; $m[$m.Count - 1].Value }
 }
 """
+# The agent-bus nodes, read by the Python of the agent-bus install (uv tool), else the one on PATH.
+BUS_PART = r"""$db = Join-Path $(if ($env:AGENT_BUS_DIR) { $env:AGENT_BUS_DIR } else { "$HOME\.agent-bus" }) 'bus.db'
+if (Test-Path -LiteralPath $db) {
+  $py = Join-Path $(if ($env:UV_TOOL_DIR) { $env:UV_TOOL_DIR } else { "$env:APPDATA\uv\tools" }) 'agent-bus\Scripts\python.exe'
+  if (-not (Test-Path -LiteralPath $py)) { $py = 'python.exe' }
+  "$S bus"
+  @'
+""" + remote.BUS_PY + r"""'@ | & $py -I - $db 2>$null
+}
+"""
 WSL_PART = "\"$S wsl $(if (@(wsl.exe --list --running --quiet) -contains 'DISTRO') { 'running' } else { 'stopped' })\"\n"
 
 
@@ -81,6 +95,7 @@ def collect_script(wsl=None, models=()):
     parts = [SCRIPT]
     parts += [MODEL_PART.replace("SID", sid) for agent, sid, _ in models
               if agent == "claude" and states.UUID_RE.fullmatch(str(sid))]
+    parts.append(BUS_PART)
     if wsl:
         parts.append(WSL_PART.replace("DISTRO", wsl))
     return "".join(parts) + '"$S end"\n'
@@ -93,6 +108,8 @@ def build_rows(parsed, linux, now, cpu=None):
     rows = remote.build_rows(linux, now) if linux else {}
     panes = {remote.tmux_key(p["pid"], p["pane_id"]): p for p in linux["panes"]} if linux else {}
     wsl_host = linux["host"].split(".")[0] if linux else ""
+
+    mine = []  # the keys of the Windows sessions: the bus on the PC does not know the ones in WSL
 
     def started(info):
         return info["startedAt"] if isinstance(info.get("startedAt"), (int, float)) else 0
@@ -126,6 +143,9 @@ def build_rows(parsed, linux, now, cpu=None):
                      "cpu": (cpu or {}).get(pid), "mem_mb": round(win["kb"] / 1024),
                      "active": bool(p) and p["pane_active"] == "1" and p["window_active"] == "1"
                                and p["session_attached"] not in ("", "0")}
+        mine.append(key)
+    for key, info in bus.match_rows(mine, rows, parsed["bus"], slot_for=lambda key: None).items():
+        rows[key]["bus"] = info
     return rows
 
 
