@@ -17,6 +17,7 @@
 #   ./run.sh remote script|check NAME   remote tmux hosts: the read-only script, or one test scan
 set -euo pipefail
 cd "$(dirname "$0")"
+SELF="$PWD/${0##*/}"  # this script by its full path: a relative "$0" breaks after the cd
 # An agy profile overrides HOME without symlinking ~/Library (needed for iTerm2's API socket and LaunchAgents).
 if [[ -n "${AGY_PROFILE_REAL_HOME:-}" && -d "$AGY_PROFILE_REAL_HOME" ]]; then
   export HOME="$AGY_PROFILE_REAL_HOME"
@@ -25,6 +26,7 @@ HOME_DIR="${AGENT_HOVER_HOME:-$HOME/.agent-hover}"
 PID="$HOME_DIR/daemon.pid"
 PANEL_PID="$HOME_DIR/panel.pid"
 PAUSED="$HOME_DIR/paused"  # written by "down": autostart's supervise loop then starts nothing
+PANEL_LOCK="$HOME_DIR/panel.lock"  # held while a panel is checked, built and started, or stopped
 LABEL="local.agent-hover"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 mkdir -p "$HOME_DIR/log"
@@ -44,6 +46,15 @@ alive() {
 
 panel_alive() {
   [[ -f "$PANEL_PID" ]] && ps -p "$(cat "$PANEL_PID")" -o command= 2>/dev/null | grep -q agent-hover-panel
+}
+
+# Run this script again with the panel lock held. "panel" checks for a running panel, builds it
+# (some seconds after a change) and only then writes panel.pid: without the lock, "up" and the
+# autostart supervise loop could both start one. A second caller waits for the first one, then
+# sees its panel. lockf closes the lock file in the command, so the panel does not hold the lock.
+with_panel_lock() {
+  if [[ -n "${AGENT_HOVER_PANEL_LOCKED:-}" ]]; then return 0; fi
+  exec lockf -k -t 300 "$PANEL_LOCK" env AGENT_HOVER_PANEL_LOCKED=1 "$SELF" "$@"
 }
 
 # True when config.json configures at least one enabled remote host (Stage 1 WezTerm autostart gate).
@@ -88,13 +99,16 @@ case "${1:-up}" in
   up)
     [[ $# -gt 0 ]] && shift
     rm -f "$PAUSED"
-    "$0" start --apply "$@" || echo "daemon: see the message above" >&2
-    "$0" panel
+    "$SELF" start --apply "$@" || echo "daemon: see the message above" >&2
+    "$SELF" panel
     ;;
   down)
     touch "$PAUSED"
-    "$0" panel-stop
-    "$0" stop
+    # Stop the daemon also when the panel is not stopped (for example, the panel lock timed out).
+    PANEL_RC=0
+    "$SELF" panel-stop || PANEL_RC=$?
+    "$SELF" stop
+    exit "$PANEL_RC"
     ;;
   start)
     shift
@@ -149,6 +163,7 @@ case "${1:-up}" in
     tail -f "$HOME_DIR/log/daemon.jsonl"
     ;;
   panel)
+    with_panel_lock panel
     if panel_alive; then echo "panel already running (pid $(cat "$PANEL_PID"))"; exit 0; fi
     if [[ ! -x .build/agent-hover-panel || panel/AgentHoverPanel.swift -nt .build/agent-hover-panel ]]; then
       mkdir -p .build
@@ -157,12 +172,13 @@ case "${1:-up}" in
     rotate "$HOME_DIR/log/panel.out"
     # Strip agent-session env vars so a panel started from an agent shell is not mistaken for an agent.
     env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CODEX_THREAD_ID -u CODEX_SANDBOX \
-        -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_LS_ADDRESS \
+        -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_LS_ADDRESS -u AGENT_HOVER_PANEL_LOCKED \
         nohup .build/agent-hover-panel >> "$HOME_DIR/log/panel.out" 2>&1 &
     echo $! > "$PANEL_PID"; echo "panel started (pid $!)"
     alive || echo "note: the daemon is not running; the panel shows 'daemon off'"
     ;;
   panel-stop)
+    with_panel_lock panel-stop
     if panel_alive; then
       kill -TERM "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"; echo "panel stopped"
     else
@@ -183,11 +199,11 @@ case "${1:-up}" in
     # The hooks run from this folder, so they use the new code at once. Restart what was running.
     if alive; then
       WAS="$(ps -p "$(cat "$PID")" -o command= | sed 's/.*agent_hover\.daemon *//')"
-      "$0" stop
+      "$SELF" stop
       # shellcheck disable=SC2086
-      "$0" start $WAS
+      "$SELF" start $WAS
     fi
-    if panel_alive; then "$0" panel-stop; "$0" panel; fi
+    if panel_alive; then "$SELF" panel-stop; "$SELF" panel; fi
     ;;
   search)
     shift
@@ -309,11 +325,11 @@ PY
         end_process "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"
       fi
       if [[ ! -f "$PAUSED" ]] && { pgrep -a -x iTerm2 >/dev/null || { pgrep -a -x wezterm-gui >/dev/null && has_remote_hosts; }; }; then
-        alive || "$0" start --apply || true
-        panel_alive || "$0" panel || true
+        alive || "$SELF" start --apply || true
+        panel_alive || "$SELF" panel || true
       fi
       sleep 10
     done
     ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,16p' "$SELF"; exit 2 ;;
 esac
