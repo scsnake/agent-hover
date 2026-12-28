@@ -78,8 +78,23 @@ def test_script_reads_only():
     assert script.isascii() and SIDS[0] in script and "../../etc" not in script
     for word in ("Set-", "Remove-", "Out-File", "Add-", "Stop-", "Start-", "New-Item", "--shutdown", "--exec", " -d ", " > "):
         assert word not in script, word
-    assert "'Open', 'Read'" in script and script.endswith('"$S end"\n')
+    assert "'Open', 'Read'" in script and script.endswith('"$S end"\n' + windows_host.END_LINE + "\n")
     assert "wsl.exe" not in windows_host.collect_script()
+
+
+def test_powershell_reads_the_script_up_to_the_end_line(monkeypatch):
+    """The end of stdin sometimes never comes over ssh to Windows: PowerShell must stop at END_LINE,
+    and give up by itself before the Mac does (it cannot stop a process on the PC)."""
+    ran = answers(monkeypatch, windows_scan(session(10, 0)), linux_scan((1, "x")))
+    assert host().scan(NOW)
+    (command, script), (_, wsl_script) = ran
+    lines = script.splitlines()
+    assert command == windows_host.POWERSHELL and lines[-1] == windows_host.END_LINE
+    assert lines.count(windows_host.END_LINE) == 1 and windows_host.END_LINE not in wsl_script
+    cmd = windows_host.POWERSHELL
+    assert f"$l -eq '{windows_host.END_LINE}'" in cmd and "[Console]::In." not in cmd and "ReadToEnd" not in cmd
+    assert f"AddSeconds({windows_host.READ_S})" in cmd and windows_host.READ_S < 30  # the Mac waits 30 s
+    assert "%" not in cmd and cmd.count('"') == 2 and cmd.endswith('"')  # cmd.exe passes it on unchanged
 
 
 def test_session_in_a_pane_and_outside(monkeypatch):

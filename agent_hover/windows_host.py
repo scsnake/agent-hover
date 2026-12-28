@@ -32,9 +32,21 @@ from agent_hover import agents, bus, remote, states
 INTERVAL_S = 10.0
 LINUX_KEEP_S = 60.0  # after a failed scan in WSL, its last panes count this long
 NO_PANE = "This session is not in tmux on the PC: no preview, and a click cannot open it."
-# cmd.exe, PowerShell and sh all pass this on unchanged. The script comes on stdin: a Windows
-# command line is too short for it.
-POWERSHELL = 'powershell -NoProfile -NonInteractive -Command "[Console]::In.ReadToEnd() | Invoke-Expression"'
+# The script comes on stdin: a Windows command line is too short for it. PowerShell reads it up to
+# END_LINE, not up to the end of stdin: over ssh to Windows, that end sometimes never comes, and the
+# process then waited for ever, also after the Mac gave up (one in about 20 scans, 2026-12-28). With
+# no END_LINE in READ_S seconds it exits with code 3. [Console]::In cannot do that: its ReadLineAsync
+# blocks. cmd.exe, PowerShell and sh pass the command on unchanged: no %, and no " inside the quotes.
+END_LINE = "#agent-hover-end"
+READ_S = 20
+POWERSHELL = (
+    'powershell -NoProfile -NonInteractive -Command "'
+    f'$d = [DateTime]::Now.AddSeconds({READ_S}); $r = New-Object IO.StreamReader([Console]::OpenStandardInput()); '
+    '$b = New-Object Text.StringBuilder; while (1) { $t = $r.ReadLineAsync(); '
+    'if (-not $t.Wait([Math]::Max(0, [int]($d - [DateTime]::Now).TotalMilliseconds))) '
+    f"{{ [Console]::Error.WriteLine('agent-hover: no end line in {READ_S} s'); exit 3 }}; "
+    f"$l = $t.Result; if ($l -eq $null -or $l -eq '{END_LINE}') {{ break }}; [void]$b.Append($l).Append([char]10) }}; "
+    'Invoke-Expression $b.ToString()"')
 
 SCRIPT = r"""$ErrorActionPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'; $env:WSL_UTF8 = '1'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
@@ -98,7 +110,7 @@ def collect_script(wsl=None, models=()):
     parts.append(BUS_PART)
     if wsl:
         parts.append(WSL_PART.replace("DISTRO", wsl))
-    return "".join(parts) + '"$S end"\n'
+    return "".join(parts) + '"$S end"\n' + END_LINE + "\n"
 
 
 def build_rows(parsed, linux, now, cpu=None):
