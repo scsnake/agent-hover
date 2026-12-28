@@ -348,12 +348,13 @@ def remote_order(host_rank, rows):
 
 
 def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None,
-                bus_team_names=None, bus_available=None, bus_remote=None, bus_notice=None):
+                bus_team_names=None, bus_available=None, bus_remote=None, bus_notice=None, bus_root=None):
     """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
     too, and keeps a row in place while the list is open). reopen_offer:
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
     sleeps.Sleeps.asleep; each row gets asleep_s, the time the Mac slept since its last event,
-    which the panel leaves out of the idle time that folds a row."""
+    which the panel leaves out of the idle time that folds a row. bus_root: the agent-bus folder that
+    the bus data came from; the panel gives it back with a file send (bus.send_files)."""
     bus.group_rows(rows)
     rows.sort(key=lambda r: (r.get("order") or [REMOTE_RANK * 2], r.get("name") or ""))  # no order: older callers
     if asleep is not None:
@@ -369,6 +370,8 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
         payload["bus_team_names"] = dict(bus_team_names)
     if bus_available is not None:
         payload["bus_available"] = bool(bus_available)
+    if bus_root:
+        payload["bus_root"] = bus_root
     if bus_remote:
         payload["bus_remote"] = list(bus_remote)
     if isinstance(bus_notice, dict) and time.time() - bus_notice.get("ts", 0) < 6.0:
@@ -648,6 +651,12 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
             if req["action"] == "pin":
                 hidden.pop(sid, None)  # a pinned tab shows again
             log(req["action"], session=sid)
+            continue
+        if req.get("action") == bus.BUS_SEND_FILE_ACTION:
+            # File sends bypass requests/ and run directly from AgentHoverPanel after GUI confirmation;
+            # reject any file-send request written into the shared requests/ directory.
+            log("request_rejected", action=bus.BUS_SEND_FILE_ACTION, to=req.get("to"),
+                why="file sends must run directly from the panel after GUI confirmation")
             continue
         if term is None:  # run_remote_only: every other action needs a local iTerm2 tab
             action = req.get("action")
@@ -1751,8 +1760,10 @@ async def run(conn, args, remote_rt=None):
             orders = tab_order(term.window_ids(), {sid: (p.window_id, p.tab_index, p.pane_index) for sid, p in where.items()}, ours)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
-            bus_nodes, bus_remote_raw = bus.load_snapshot(now=now)
+            bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
+            bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
             bus_info = bus.match_rows(listed, recs, bus_nodes)
+            bus.attach_remote_presence(far_rows, bus_remote_raw)
             bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
             write_panel([{"session": sid, "name": names.get(sid) or Path(recs[sid].get("cwd") or "?").name,
                           "agent": recs[sid].get("agent", ""), "state": recs[sid]["state"],
@@ -1776,7 +1787,7 @@ async def run(conn, args, remote_rt=None):
                         bus_leads=bus.live_leads(bus_nodes, bus_remote_raw),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
-                        bus_remote=bus_remote,
+                        bus_remote=bus_remote, bus_root=bus_root,
                         bus_notice=bus_notice[0])
 
             d = decide(tabs, now, cfg, focus.changed_ts, counts, asleep=slept.asleep)
@@ -1991,14 +2002,16 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
                     activity.save(last_focus, saved_since, now)
                 except OSError:
                     pass
-            bus_nodes, bus_remote_raw = bus.load_snapshot(now=now)
+            bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
+            bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
+            bus.attach_remote_presence(far_rows, bus_remote_raw)
             bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
             write_panel(far_rows, args.apply, update=bool(update_on and update.get("available")),
                         asleep=slept.asleep,
                         bus_leads=bus.live_leads(bus_nodes, bus_remote_raw),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
-                        bus_remote=bus_remote,
+                        bus_remote=bus_remote, bus_root=bus_root,
                         bus_notice=bus_notice[0])
             for _ in range(int(TICK_S / 0.2)):
                 try:

@@ -12,7 +12,9 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
+import unicodedata
 from pathlib import Path
 
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
@@ -20,9 +22,13 @@ NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 REMOTE_LEAD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}/@[a-z0-9][a-z0-9_-]{0,31}$")
 BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm", "bus_team")
 BUS_REGISTER_ACTIONS = ("bus_lead", "bus_join")
+BUS_SEND_FILE_ACTION = "bus_send_file"
 BUS_AGENTS = ("claude", "codex", "agy")
 MAX_TEAM_NAME_CHARS = 64
+MAX_SEND_FILES = 20
+MAX_SEND_NOTE_CHARS = 3000
 ACTION_TIMEOUT_S = 15.0
+SEND_FILE_TIMEOUT_S = 60.0
 
 
 def _real_home() -> Path:
@@ -32,6 +38,12 @@ def _real_home() -> Path:
 
 def bus_db_path() -> Path:
     return Path(os.environ.get("AGENT_BUS_DIR") or _real_home() / ".agent-bus") / "bus.db"
+
+
+def bus_root(db_path: Path | None = None) -> str:
+    """The real path of the agent-bus folder that this process uses. The daemon puts it in panel.json, so a
+    file send can refuse a panel whose environment names another bus."""
+    return os.path.realpath((Path(db_path) if db_path is not None else bus_db_path()).parent)
 
 
 def bus_cli() -> str | None:
@@ -221,6 +233,112 @@ def load_remote_sessions(db_path: Path | None = None, now: float | None = None) 
     return load_snapshot(db_path, now=now)[1]
 
 
+# The optional BusInfo fields of the panel. Its decoder refuses the whole panel.json for one wrong type.
+_BUS_INFO_TYPES = {"team": str, "team_name": str, "lead": str, "lead_kind": str, "lead_native_id": str,
+                   "native_id": str, "session_verified": bool, "device": str, "label": str,
+                   "tasks": int, "worker_tasks": int, "created_tasks": int}
+
+
+def _clean_bus_info(raw) -> tuple[dict | None, bool]:
+    """(a copy of a remote row's `bus` that the panel can decode, True when a field had a wrong type)."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not raw["name"]:
+        return None, True
+    b, bad = dict(raw), False
+    if not isinstance(b.get("role"), str):
+        bad = b.get("role") is not None
+        b["role"] = ""
+    for k, want in _BUS_INFO_TYPES.items():
+        v = b.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, want) or (want is int and (isinstance(v, bool) or abs(v) >= 2 ** 63)):
+            del b[k]
+            bad = True
+    return b, bad
+
+
+def attach_remote_presence(far_rows: list[dict], remote_sessions: list[dict]) -> None:
+    """Attach exact local bus.db remote_sessions metadata onto matching SSH remote rows.
+
+    Always copies each row's `bus` dict and clears stale `remote_presence` so cached SSH scan dicts
+    are never mutated and expired presence disappears immediately. Removes fields that the panel cannot
+    decode (the SSH data is from another host). A host can speak only for the device that has its name in
+    config.json: else it could claim the address of another device, and a file drop on its row would go
+    there. Rejects matches when kind, role,
+    or normalized lead conflicts between the SSH row and local bus.db presence.
+    """
+    if not far_rows:
+        return
+    by_key = {(s["device"], s["address"]): s for s in (remote_sessions or ())
+              if s.get("device") and s.get("address")}
+    for r in far_rows:
+        host = r.get("host")
+        orig_b = r.get("bus")
+        if not host or orig_b is None:
+            continue
+        b, bad = _clean_bus_info(orig_b)
+        r["bus"] = b
+        if b is None:
+            continue
+        b.pop("remote_presence", None)
+        b.pop("presence_conflict", None)
+        if bad:
+            b["presence_conflict"] = True
+            continue
+        if b.get("session_verified") is not True:
+            b["presence_conflict"] = True
+            continue
+        dev = b.get("device")
+        if not dev or dev == "local" or dev != host:
+            b["presence_conflict"] = True
+            continue
+        s = by_key.get((dev, f"@{b['name']}"))
+        if s is None:
+            b["presence_conflict"] = True
+            continue
+        row_kind = r.get("agent")
+        if row_kind is None:
+            row_kind = ""
+        elif not isinstance(row_kind, str):
+            b["presence_conflict"] = True
+            continue
+        pub_kind = s.get("kind") or ""
+        if not isinstance(pub_kind, str) or (row_kind and pub_kind and row_kind != pub_kind):
+            b["presence_conflict"] = True
+            continue
+        row_role = b.get("role")
+        if row_role is None:
+            row_role = ""
+        elif not isinstance(row_role, str):
+            b["presence_conflict"] = True
+            continue
+        pub_role = s.get("role") or ""
+        if not isinstance(pub_role, str) or row_role != pub_role:
+            b["presence_conflict"] = True
+            continue
+        raw_lead = b.get("lead")
+        if raw_lead is None:
+            raw_lead = ""
+        elif not isinstance(raw_lead, str):
+            b["presence_conflict"] = True
+            continue
+        norm_row_lead = (raw_lead if "/" in raw_lead else f"{dev}/@{raw_lead}") if raw_lead else ""
+        pub_lead = s.get("lead") or ""
+        if not isinstance(pub_lead, str):
+            b["presence_conflict"] = True
+            continue
+        norm_pub_lead = (pub_lead if "/" in pub_lead else f"{dev}/@{pub_lead}") if pub_lead else ""
+        if norm_row_lead != norm_pub_lead:
+            b["presence_conflict"] = True
+            continue
+        b["remote_presence"] = {
+            "kind": pub_kind,
+            "role": pub_role,
+            "lead": pub_lead,
+            "cwd": s.get("cwd") or "",
+        }
+
+
 def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()) -> list[dict]:
     """Project live remote_sessions for panel.json, skipping any already shown via SSH remote hosts."""
     if not remote_sessions:
@@ -229,7 +347,7 @@ def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()
     for r in far_rows:
         host = r.get("host")
         b = r.get("bus")
-        if host and isinstance(b, dict) and b.get("name"):
+        if host and isinstance(b, dict) and b.get("name") and not b.get("presence_conflict"):
             dev = b.get("device")
             key_dev = dev if isinstance(dev, str) and dev and dev != "local" else host
             covered.add((key_dev, f"@{b['name']}"))
@@ -352,7 +470,7 @@ def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
         agent, aid = rec.get("agent"), rec.get("agent_session")
         if agent and aid and (agent, aid) in by_native:
             node = by_native[(agent, aid)]
-            matched[sid] = _bus_entry(node, team_names, lead_bindings)
+            matched[sid] = _bus_entry(node, team_names, lead_bindings, session_verified=True)
             used_names.add(node["name"])
     for sid in listed:
         if sid in matched or recs[sid].get("agent_session"):
@@ -361,18 +479,19 @@ def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
         slot = slot_for(sid) if agent else None
         node = by_slot.get((agent, slot)) if (agent and slot) else None
         if node and node["name"] not in used_names:
-            matched[sid] = _bus_entry(node, team_names, lead_bindings)
+            matched[sid] = _bus_entry(node, team_names, lead_bindings, session_verified=False)
             used_names.add(node["name"])
     return matched
 
 
 def _bus_entry(node: dict, team_names: dict[str, str] | None = None,
-               lead_bindings: dict[str, tuple[str, str]] | None = None) -> dict:
+               lead_bindings: dict[str, tuple[str, str]] | None = None,
+               session_verified: bool = True) -> dict:
     role = node.get("role") or "worker"
     name = node["name"]
     lead = node.get("lead") or None
     team = name if role == "orchestrator" else lead
-    entry = {"name": name, "role": role, "team": team, "lead": lead}
+    entry = {"name": name, "role": role, "team": team, "lead": lead, "session_verified": bool(session_verified)}
     if team:
         if team_names is not None:
             tn = team_names.get(team)
@@ -402,16 +521,16 @@ def _bus_entry(node: dict, team_names: dict[str, str] | None = None,
 def group_rows(rows: list[dict]) -> list[dict]:
     """Place each multi-row agent-bus team together at its lead's tab-bar position.
 
-    A team is rows sharing the same non-empty bus.team (scoped by host, if any). Only teams with
-    2 or more visible rows are reordered. Inside each team, the orchestrator comes first, followed
+    A team is rows sharing the same non-empty bus.team (scoped by host, if any, and by bus.scope: a
+    Windows PC and its WSL can each have a bus). Only teams with 2 or more visible rows are reordered. Inside each team, the orchestrator comes first, followed
     by its workers in their original tab-bar order. Modifies each teamed row's "order" in place
     and returns rows.
     """
-    teams: dict[tuple[str | None, str], list[dict]] = {}
+    teams: dict[tuple[str | None, str | None, str], list[dict]] = {}
     for r in rows:
         bus = r.get("bus")
         if isinstance(bus, dict) and bus.get("team"):
-            teams.setdefault((r.get("host"), bus["team"]), []).append(r)
+            teams.setdefault((r.get("host"), bus.get("scope"), bus["team"]), []).append(r)
 
     multi = [members for members in teams.values() if len(members) >= 2]
     if not multi:
@@ -567,6 +686,7 @@ def run_action(req: dict, cli: str | None = None, db_path: Path | None = None) -
 
 
 _REGISTER_SCRIPT = """
+import asyncio
 import json, sys
 from agent_bus import adapters, delivery, ops
 from agent_bus.store import Bus, BusError
@@ -705,4 +825,427 @@ def register_session(req: dict, rec: dict | None, py: str | None = None) -> tupl
         err_detail = str(data.get("deliver_error") or "guide message queued").strip()[:160]
         return True, "guide_undelivered", f"{addr}: {err_detail}" if addr else err_detail
     return True, "", addr
+
+
+_SEND_FILE_SCRIPT = """
+import inspect, json, os, sys, unicodedata
+from pathlib import Path
+try:
+    from agent_bus import delivery, files, ops
+    from agent_bus.store import Bus, BusError
+except ImportError as e:  # nothing was sent
+    print(json.dumps({"ok": False, "error": f"installed agent-bus is too old for file sends; upgrade agent-bus ({e})"}))
+    sys.exit(0)
+
+req = json.loads(sys.stdin.read())
+to = req["to"]
+raw_paths = req["paths"]
+approved_raw = req.get("approved_real")
+approved_ids_raw = req.get("approved_ids")
+exp_agent = req.get("expected_agent")
+exp_native = req.get("expected_native_id")
+exp_remote = req.get("expected_remote")
+note = (req.get("note") or "").strip()
+cwd = os.getcwd()
+anchored = [os.path.expanduser(p) if os.path.isabs(os.path.expanduser(p)) else os.path.join(cwd, os.path.expanduser(p))
+            for p in raw_paths]
+default_note = "I send you a file." if len(anchored) == 1 else f"I send you {len(anchored)} files."
+text = note or default_note
+
+bus_root_raw = req.get("bus_root")
+exp_root = req.get("expected_bus_root")
+if not bus_root_raw or not exp_root or os.path.realpath(bus_root_raw) != exp_root:  # before Bus() makes a bus there
+    print(json.dumps({"ok": False, "error": "this agent-bus folder is not the one that the agent-hover daemon shows"}))
+    sys.exit(0)
+b = Bus(root=Path(exp_root))
+sending = False
+try:
+    if not hasattr(delivery, "in_agent_shell"):
+        raise BusError("installed agent-bus is too old for GUI file sends (missing in_agent_shell); upgrade agent-bus")
+    if delivery.in_agent_shell():
+        raise BusError("GUI file send cannot be run from an agent shell")
+    if "/" in to:
+        target_dev = to.split("/", 1)[0]
+        if target_dev == b.settings.device_id:
+            raise BusError(f"refusing remote target {to!r}: device matches local device {b.settings.device_id!r}")
+    out_params = inspect.signature(files.Outgoing).parameters
+    send_params = inspect.signature(ops.send_message).parameters
+    if not isinstance(approved_raw, list) or len(approved_raw) != len(anchored):
+        raise BusError("missing or mismatched approved_real file list")
+    if "approved_real" not in out_params:
+        raise BusError("installed agent-bus is too old for GUI-confirmed file sends; upgrade agent-bus")
+    if not isinstance(approved_ids_raw, list) or len(approved_ids_raw) != len(anchored):
+        raise BusError("missing or mismatched approved_ids file identity list")
+    if not all(isinstance(item, list) and len(item) == 5 for item in approved_ids_raw):
+        raise BusError("approved_ids entries must include all 5 file identity fields")
+    if "approved_ids" not in out_params:
+        raise BusError("installed agent-bus is too old for file identity verification; upgrade agent-bus")
+    expected_list = [Path(p) for p in approved_raw]
+    def _same_approved(real_p, exp_p):
+        if real_p == exp_p:
+            return True
+        if unicodedata.normalize("NFC", str(real_p)).casefold() != unicodedata.normalize("NFC", str(exp_p)).casefold():
+            return False
+        try:
+            return os.path.samefile(real_p, exp_p)
+        except OSError:
+            return False
+    confirm = lambda real, _to: any(_same_approved(real, exp) for exp in expected_list)
+    expected_ids = [tuple(int(v) for v in item) for item in approved_ids_raw]
+    outgoing = files.Outgoing(
+        anchored, None,
+        confirm_outside=confirm,
+        use_caller_cwd=False,
+        approved_real=expected_list,
+        approved_ids=expected_ids,
+    )
+    send_kwargs = {"paths": outgoing}
+    if "/" in to:
+        if (not isinstance(exp_remote, dict)
+                or not all(k in exp_remote and isinstance(exp_remote[k], str) for k in ("kind", "role", "lead", "cwd"))
+                or not exp_remote["kind"] or not exp_remote["role"]):
+            raise BusError("missing or incomplete expected_remote recipient verification")
+        if "expected_remote" not in send_params:
+            raise BusError("installed agent-bus is too old for verified remote file sends; upgrade agent-bus")
+        send_kwargs["expected_remote"] = exp_remote
+    else:
+        if not exp_agent or not exp_native:
+            raise BusError("missing expected local session binding")
+        if "expected_binding" not in send_params:
+            raise BusError("installed agent-bus is too old for verified local file sends; upgrade agent-bus")
+        send_kwargs["expected_binding"] = (exp_agent, exp_native)
+    sending = True
+    r = ops.send_message(b, "user:hover", to, text, **send_kwargs)
+    sent = r.get("files") or []
+    names = [str(f.get("name") or "") for f in sent]
+    print(json.dumps({
+        "ok": True,
+        "to": to,
+        "names": names,
+        "count": len(sent),
+        "state": r.get("state"),
+        "error": r.get("error"),
+    }))
+except BusError as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+except OSError as e:
+    if sending:
+        print(json.dumps({"ok": False, "uncertain": True, "error": str(e)}))
+    else:
+        print(json.dumps({"ok": False, "error": str(e)}))
+finally:
+    b.close()
+"""
+
+
+def _clean_target(value) -> str | None:
+    """Validate a file-send target: local `@name` or remote `<device>/@<name>`."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if "/" in s:
+        return s if REMOTE_LEAD_RE.fullmatch(s) else None
+    if s.startswith("@"):
+        name = _clean_name(s)
+        return f"@{name}" if name else None
+    return None
+
+
+def validate_send_files(req: dict) -> tuple[dict | None, str | None]:
+    """Validate a panel bus_send_file request."""
+    if req.get("action") != BUS_SEND_FILE_ACTION:
+        return None, f"unknown action: {req.get('action')!r}"
+    to = _clean_target(req.get("to"))
+    if not to:
+        return None, "invalid agent-bus target address"
+    raw_paths = req.get("paths")
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return None, "no files to send"
+    if len(raw_paths) > MAX_SEND_FILES:
+        return None, f"too many files ({len(raw_paths)} > {MAX_SEND_FILES}): send an archive"
+    paths: list[str] = []
+    for p in raw_paths:
+        if not isinstance(p, str) or not p.strip():
+            return None, "invalid file path"
+        paths.append(p)
+    raw_approved = req.get("approved_real")
+    if not isinstance(raw_approved, list) or len(raw_approved) != len(paths):
+        return None, "missing or invalid approved_real path list"
+    approved_real: list[str] = []
+    for p in raw_approved:
+        if not isinstance(p, str) or not os.path.isabs(p):
+            return None, "approved_real entries must be absolute paths"
+        approved_real.append(p)
+    raw_approved_ids = req.get("approved_ids")
+    if not isinstance(raw_approved_ids, list) or len(raw_approved_ids) != len(paths):
+        return None, "missing or invalid approved_ids list"
+    approved_ids: list[list[int]] = []
+    for item in raw_approved_ids:
+        if (not isinstance(item, (list, tuple)) or len(item) != 5
+                or not all(isinstance(v, int) and not isinstance(v, bool) for v in item)):
+            return None, "approved_ids entries must be 5-integer (dev, ino, size, mtime_ns, ctime_ns) identities"
+        approved_ids.append(list(item))
+    expected_remote: dict[str, str] | None = None
+    expected_agent: str | None = None
+    expected_native_id: str | None = None
+    if "/" in to:
+        raw_expected_remote = req.get("expected_remote")
+        if not isinstance(raw_expected_remote, dict):
+            return None, "missing or invalid expected_remote"
+        expected_remote = {}
+        for k in ("kind", "role", "lead", "cwd"):
+            if k not in raw_expected_remote or not isinstance(raw_expected_remote[k], str):
+                return None, f"missing or invalid expected_remote.{k}"
+            expected_remote[k] = raw_expected_remote[k]
+        if not expected_remote["kind"] or not expected_remote["role"]:
+            return None, "expected_remote.kind and expected_remote.role are required"
+    else:
+        raw_agent = req.get("agent")
+        raw_nid = req.get("native_id")
+        if not isinstance(raw_agent, str) or raw_agent not in BUS_AGENTS:
+            return None, "missing or invalid local recipient agent"
+        if not isinstance(raw_nid, str) or not raw_nid.strip():
+            return None, "missing or invalid local recipient native_id"
+        expected_agent = raw_agent
+        expected_native_id = raw_nid
+    raw_note = req.get("note")
+    note = ""
+    if raw_note is not None:
+        if not isinstance(raw_note, str):
+            return None, "invalid note"
+        note = raw_note.strip()
+        if len(note) > MAX_SEND_NOTE_CHARS:
+            return None, f"note is too long (max {MAX_SEND_NOTE_CHARS} chars)"
+    exp_root = req.get("expected_bus_root")
+    if not isinstance(exp_root, str) or not os.path.isabs(exp_root):
+        return None, "the agent-hover daemon did not report its agent-bus folder; restart agent-hover"
+    out = {
+        "to": to,
+        "expected_bus_root": exp_root,
+        "paths": paths,
+        "approved_real": approved_real,
+        "approved_ids": approved_ids,
+        "note": note,
+    }
+    if expected_remote is not None:
+        out["expected_remote"] = expected_remote
+    else:
+        out["expected_agent"] = expected_agent
+        out["expected_native_id"] = expected_native_id
+    return out, None
+
+
+def _prepare_send_files(req: dict, py: str | None = None,
+                        db_path: Path | None = None) -> tuple[str | None, dict | None, str | None]:
+    """Validate and bind a file-send request, returning (python_exe, payload, error)."""
+    payload, err = validate_send_files(req)
+    if err or not payload:
+        return None, None, err or "invalid request"
+    to = payload["to"]
+    root = bus_root(db_path)
+    if root != payload["expected_bus_root"]:
+        return None, None, (f"the panel uses another agent-bus folder ({root}) than the daemon "
+                            f"({payload['expected_bus_root']}); restart agent-hover")
+    payload["bus_root"] = root
+    if "/" in to:
+        local_dev, _ = _read_settings(Path(root))
+        target_dev = to.split("/", 1)[0]
+        if target_dev == local_dev:
+            return None, None, f"refusing remote target {to!r}: device matches local device {local_dev!r}"
+    else:
+        bind_err = verify_binding(
+            {"node": to[1:], "agent": payload["expected_agent"], "native_id": payload["expected_native_id"]},
+            db_path=db_path,
+        )
+        if bind_err:
+            return None, None, bind_err
+    exe = py if py is not None else bus_python()
+    if not exe:
+        return None, None, "agent-bus CLI not found in PATH or ~/.local/bin"
+    return exe, payload, None
+
+
+def _escape_display_text(text: str, escape_backslash: bool = True) -> str:
+    """Escape controls, format/bidi overrides, and line/paragraph separators for single-line notices."""
+    out: list[str] = []
+    for ch in text:
+        if escape_backslash and ch == "\\":
+            out.append("\\\\")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        else:
+            cat = unicodedata.category(ch)
+            if cat[0] == "C" or cat in ("Zl", "Zp"):
+                code = ord(ch)
+                out.append(f"\\x{code:02x}" if code < 0x100 else (f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}"))
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
+def _send_label(names: list, count: int) -> str:
+    """Two sends of the same number of files must not look the same: name the first file, with its folder."""
+    parts = [p for p in Path(names[0]).parts if p not in ("/", "\\")] if names and isinstance(names[0], str) else []
+    first = "/".join(_escape_display_text(p) for p in parts[-2:])
+    if not first:
+        return f"{count} files"
+    return first if count == 1 else f"{first} + {count - 1} more"
+
+
+def _parse_send_files_output(to: str, path_count: int, returncode: int, stdout: str, stderr: str,
+                             label: str | None = None) -> tuple[bool, str, str]:
+    out_text = (stdout or "").strip()
+    if returncode != 0:
+        msg = (stderr or "").strip() or out_text or f"agent-bus exited {returncode}"
+        detail = _escape_display_text(msg.splitlines()[-1], escape_backslash=False)[:140]
+        return False, "uncertain", f"Uncertain send outcome ({detail}); check `bus file ls` before retrying"
+    if not out_text:
+        return False, "uncertain", "Uncertain send outcome (empty response); check `bus file ls` before retrying"
+    try:
+        data = json.loads(out_text.splitlines()[-1])
+    except ValueError:
+        return False, "uncertain", "Uncertain send outcome (unexpected response); check `bus file ls` before retrying"
+    if not isinstance(data, dict) or not isinstance(data.get("ok"), bool):
+        return False, "uncertain", "Uncertain send outcome (malformed response); check `bus file ls` before retrying"
+    if not data["ok"]:
+        err_detail = _escape_display_text(
+            str(data.get("error") or "agent-bus file send failed"), escape_backslash=False
+        )[:200]
+        if data.get("uncertain") is True:
+            return False, "uncertain", f"Uncertain send outcome ({err_detail[:140]}); check `bus file ls` before retrying"
+        return False, "error", err_detail
+    raw_names = data.get("names")
+    if raw_names is not None and not isinstance(raw_names, list):
+        return False, "uncertain", "Uncertain send outcome (malformed response); check `bus file ls` before retrying"
+    raw_count = data.get("count")
+    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count != path_count:
+        return False, "uncertain", "Uncertain send outcome (attachment count mismatch); check `bus file ls` before retrying"
+    state = data.get("state")
+    if state is not None and not isinstance(state, str):
+        return False, "uncertain", "Uncertain send outcome (malformed response); check `bus file ls` before retrying"
+    names = [n for n in (raw_names or []) if isinstance(n, str) and n]
+    count = raw_count
+    label = label or _send_label(names, count)
+    deliver_err = _escape_display_text(str(data.get("error") or "").strip(), escape_backslash=False)[:160]
+    if state in ("bounced", "expired"):
+        return False, "error", f"Could not deliver {label} → {to}: {deliver_err or state}"
+    if state not in ("queued", "passive", "delivered", "acked", "sent"):
+        return False, "uncertain", (f"Uncertain send outcome (delivery state {str(state)[:40]!r}); "
+                                    "check `bus file ls` before retrying")
+    if deliver_err:
+        return True, "queued_warning", f"Queued {label} → {to} (delivery pending: {deliver_err})"
+    if "/" in to:
+        return True, "queued", f"Queued {label} → {to} (syncing)"
+    if state in ("delivered", "acked"):
+        return True, "sent", f"Sent {label} → {to}"
+    return True, "queued", f"Queued {label} → {to} (waiting for session)"
+
+
+def send_files(req: dict, py: str | None = None, db_path: Path | None = None) -> tuple[bool, str, str]:
+    """Send 1..MAX_SEND_FILES GUI-confirmed files to a local or remote agent-bus session.
+
+    Returns (ok, status, message), where status is one of:
+    'sent', 'queued', 'queued_warning' (enqueued for retry, delivery error), 'timeout', 'uncertain', or 'error'.
+    """
+    exe, payload, err = _prepare_send_files(req, py=py, db_path=db_path)
+    if err or not exe or not payload:
+        return False, "error", _escape_display_text(err or "invalid request", escape_backslash=False)
+    to = payload["to"]
+    try:
+        r = subprocess.run(
+            [exe, "-c", _SEND_FILE_SCRIPT],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=SEND_FILE_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "timeout", f"Timed out sending to {to}; check `bus file ls` before retrying"
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "error", _escape_display_text(str(e), escape_backslash=False)[:200]
+    return _parse_send_files_output(to, len(payload["paths"]), r.returncode, r.stdout, r.stderr,
+                                    label=_send_label(payload["paths"], len(payload["paths"])))
+
+
+def _notify_send_result(status: str, msg: str) -> bool:
+    """True when macOS took the notification. False: the panel keeps the result until the user opens the list."""
+    if sys.platform != "darwin" or not msg:
+        return False
+    titles = {
+        "sent": "agent-bus file sent",
+        "queued": "agent-bus file queued",
+        "queued_warning": "agent-bus file queued (delivery pending)",
+        "timeout": "agent-bus file send timed out",
+        "uncertain": "agent-bus file send uncertain",
+    }
+    title = titles.get(status, "agent-bus file send failed")
+
+    def _as_str(s: str) -> str:
+        clean = _escape_display_text(s, escape_backslash=False)
+        return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    script = f"display notification {_as_str(msg)} with title {_as_str(title)}\n"
+    try:
+        return subprocess.run(
+            ["/usr/bin/osascript", "-"],
+            input=script,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _name_the_send(req: dict, msg: str) -> str:
+    """Several sends can run at the same time: a failure must say which one it is about."""
+    to, paths = req.get("to"), req.get("paths")
+    if not isinstance(to, str) or not to:
+        return msg
+    safe_to = _escape_display_text(to, escape_backslash=False)
+    if f"→ {safe_to}" in msg or not isinstance(paths, list) or not paths:
+        return msg
+    return f"{_send_label(paths, len(paths))} → {safe_to}: {msg}"
+
+
+def _run_send_file_stdin(stdin=None, notify: bool = True) -> dict:
+    """Direct panel-to-bus entrypoint (`python -m agent_hover.bus --send-file-stdin`).
+
+    Invoked directly by AgentHoverPanel over a private stdin pipe after user confirmation so
+    untrusted processes writing to ~/.agent-hover/requests/ cannot trigger file sends.
+    """
+    src = sys.stdin if stdin is None else stdin
+    try:
+        req = json.loads(src.read() or "{}")
+    except ValueError:
+        req = {}
+    if not isinstance(req, dict):
+        req = {}
+    started = time.strftime("%H:%M:%S")  # tells apart two sends of the same names to the same session
+    ok, status, msg = send_files(req)
+    msg = _escape_display_text(msg, escape_backslash=False)
+    if not ok:
+        msg = _name_the_send(req, msg)
+    msg = f"{msg} [{started}]"
+    notified = _notify_send_result(status, msg) if notify else False
+    return {"ok": ok, "status": status, "message": msg, "notified": notified}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--send-file-stdin":
+        if hasattr(os, "setpgrp"):
+            try:
+                os.setpgrp()
+            except OSError:
+                pass
+        res = _run_send_file_stdin(notify="--no-notify" not in sys.argv[2:])
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res["ok"] else 1)
+    sys.exit(2)
 

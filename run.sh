@@ -155,7 +155,10 @@ case "${1:-up}" in
       swiftc -O -swift-version 5 panel/AgentHoverPanel.swift -o .build/agent-hover-panel
     fi
     rotate "$HOME_DIR/log/panel.out"
-    nohup .build/agent-hover-panel >> "$HOME_DIR/log/panel.out" 2>&1 &
+    # Strip agent-session env vars so a panel started from an agent shell is not mistaken for an agent.
+    env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CODEX_THREAD_ID -u CODEX_SANDBOX \
+        -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_LS_ADDRESS \
+        nohup .build/agent-hover-panel >> "$HOME_DIR/log/panel.out" 2>&1 &
     echo $! > "$PANEL_PID"; echo "panel started (pid $!)"
     alive || echo "note: the daemon is not running; the panel shows 'daemon off'"
     ;;

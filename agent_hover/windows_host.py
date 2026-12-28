@@ -145,7 +145,7 @@ def build_rows(parsed, linux, now, cpu=None):
                                and p["session_attached"] not in ("", "0")}
         mine.append(key)
     for key, info in bus.match_rows(mine, rows, parsed["bus"], slot_for=lambda key: None).items():
-        rows[key]["bus"] = info
+        rows[key]["bus"] = {**info, "scope": "windows"}  # WSL can have its own bus with the same names
     return rows
 
 

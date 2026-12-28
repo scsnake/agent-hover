@@ -207,6 +207,30 @@ def test_bus_sessions_in_a_pane_and_outside(monkeypatch):
     assert rows["office:win-10"]["name"] == "lead" and rows["office:win-30"] is None
 
 
+@pytest.mark.parametrize("devices", [("office", "wsl-box"), ("local", "local")])
+def test_windows_and_wsl_teams_with_the_same_lead_name_stay_apart(monkeypatch, devices):
+    win, wsl = devices
+    linux = linux_scan((1, "x"), (3, "y"), nodes=[node("lead", 2, "orchestrator", device=wsl),
+                                                 node("w1", 3, lead="lead", device=wsl)])
+    claude = [line for pid, i in ((501, 2), (503, 3)) for line in (f"{M} claude", json.dumps(
+        {"pid": pid, "sessionId": SIDS[i], "cwd": "/home/me", "status": "idle", "statusUpdatedAt": NOW * 1000}))]
+    linux = linux.replace("502 1 0.0 4000 init /init", "\n".join(
+        ["501 1 0.0 4000 claude claude", "503 1 0.0 4000 claude claude", *claude]))
+    answers(monkeypatch, windows_scan(session(10, 0), session(20, 1), nodes=[
+        node("lead", 0, "orchestrator", device=win), node("w1", 1, lead="lead", device=win)]), linux)
+    h = host()
+    assert h.scan(NOW)
+    rows = daemon.remote_panel_rows([h], NOW, NOW, "", {}, set(), {}, set(), False)
+    assert len(rows) == 4 and all(r["bus"]["team"] == "lead" for r in rows)
+    bus.group_rows(rows)
+    rows.sort(key=lambda r: r["order"])
+    first, second = rows[:2], rows[2:]
+    for team in (first, second):
+        assert [r["bus"]["name"] for r in team] == ["lead", "w1"]
+        assert len({r["bus"].get("scope") for r in team}) == 1
+    assert first[0]["bus"].get("scope") != second[0]["bus"].get("scope")
+
+
 def test_bus_session_shows_once_when_the_host_has_the_device_name(monkeypatch):
     answers(monkeypatch, windows_scan(session(10, 0), wsl="stopped", nodes=[node("w1", 0)]), None)
     h = host()

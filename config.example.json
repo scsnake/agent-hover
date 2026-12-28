@@ -9,7 +9,8 @@
     "closed_days": 7,
     "dock_px": 4,
     "dock_delay_ms": 500,
-    "magnet_px": 24
+    "magnet_px": 24,
+    "drag_expand_px": 120
   },
   "daemon": {
     "n_active": 5,

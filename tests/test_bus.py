@@ -1,4 +1,6 @@
 import json
+import os
+import re
 import sqlite3
 
 from agent_hover import bus, daemon
@@ -136,10 +138,10 @@ def test_match_rows_by_native_id_and_term_slot():
     }
     nodes.append({"name": "old", "kind": "codex", "native_id": "x-old-2", "role": "worker", "lead": "lead", "term_slot": "iterm:S6"})
     matched = bus.match_rows(list(recs), recs, nodes)
-    assert matched["S1"] == {"name": "lead", "role": "orchestrator", "team": "lead", "lead": None, "native_id": "c-1", "label": "boss", "tasks": 1}
-    assert matched["S2"] == {"name": "w1", "role": "worker", "team": "lead", "lead": "lead", "lead_kind": "claude", "lead_native_id": "c-1", "native_id": "x-1"}
+    assert matched["S1"] == {"name": "lead", "role": "orchestrator", "team": "lead", "lead": None, "session_verified": True, "native_id": "c-1", "label": "boss", "tasks": 1}
+    assert matched["S2"] == {"name": "w1", "role": "worker", "team": "lead", "lead": "lead", "session_verified": False, "lead_kind": "claude", "lead_native_id": "c-1", "native_id": "x-1"}
     assert "S3" not in matched
-    assert matched["S4"] == {"name": "solo", "role": "worker", "team": None, "lead": None, "native_id": "a-1"}
+    assert matched["S4"] == {"name": "solo", "role": "worker", "team": None, "lead": None, "session_verified": True, "native_id": "a-1"}
     assert "S5" not in matched
     assert "S6" not in matched
 
@@ -660,22 +662,83 @@ def test_remote_table_lead_column_and_live_remote_leads(tmp_path):
     assert by_addr[("gpubox", "@hibike-lead")]["lead"] is None
     assert by_addr[("gpubox", "@hibike-w1")]["lead"] == "hibike-lead"
 
-    # panel_remote_sessions carries lead through cleanly.
+    # panel_remote_sessions carries lead through cleanly; attach_remote_presence enriches SSH rows safely.
     proj = bus.panel_remote_sessions(rem)
     assert next(p for p in proj if p["address"] == "@hibike-w1")["lead"] == "hibike-lead"
+    cached_bus = {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": "hibike-lead", "session_verified": True}
+    ssh_rows = [{
+        "host": "gpubox",
+        "agent": "claude",
+        "cwd": "/different/tmux/cwd",
+        "bus": cached_bus,
+    }]
+    bus.attach_remote_presence(ssh_rows, rem)
+    assert "remote_presence" not in cached_bus  # cached dict must not be mutated
+    assert ssh_rows[0]["bus"]["remote_presence"] == {
+        "kind": "claude",
+        "role": "worker",
+        "lead": "hibike-lead",
+        "cwd": "/data/h",
+    }
+    # Expired/empty remote_sessions must clear previous remote_presence.
+    bus.attach_remote_presence(ssh_rows, [])
+    assert "remote_presence" not in ssh_rows[0]["bus"]
+    # Conflicting kind, role, lead, missing SSH device, or slot-only (unverified) match must NOT attach
+    # remote_presence and must keep the separate RemoteBusRowView visible.
+    conflict_rows = [
+        {"host": "gpubox", "agent": "codex", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": "hibike-lead", "session_verified": True}},
+        {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "orchestrator", "lead": None, "session_verified": True}},
+        {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": "other-lead", "session_verified": True}},
+        {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "role": "worker", "lead": "hibike-lead", "session_verified": True}},
+        {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": "hibike-lead", "session_verified": False}},
+        {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": "hibike-lead"}},
+        {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": 123, "session_verified": True}},
+    ]
+    bus.attach_remote_presence(conflict_rows, rem)
+    assert all("remote_presence" not in r["bus"] and r["bus"].get("presence_conflict") is True for r in conflict_rows)
+    # A host cannot speak for a device with another name: its row must not take that device's address.
+    other = [{"host": "evil", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker",
+                                                         "lead": "hibike-lead", "session_verified": True}}]
+    bus.attach_remote_presence(other, rem)
+    assert "remote_presence" not in other[0]["bus"] and other[0]["bus"]["presence_conflict"] is True
+    assert any(p["address"] == "@hibike-w1" for p in bus.panel_remote_sessions(rem, other))
+    # Fields that the panel cannot decode are removed: one wrong type would hide every row.
+    good = {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": "hibike-lead", "session_verified": True}
+    for k, v in (("device", 5), ("session_verified", "yes"), ("lead", 123), ("label", []), ("tasks", True),
+                 ("tasks", 1.5), ("tasks", 2 ** 70), ("native_id", {})):
+        bad_row = {"host": "gpubox", "agent": "claude", "bus": {**good, k: v}}
+        bus.attach_remote_presence([bad_row], rem)
+        assert k not in bad_row["bus"] and bad_row["bus"]["presence_conflict"] is True, (k, v)
+        assert "remote_presence" not in bad_row["bus"]
+    for role in (None, 7):
+        bad_row = {"host": "gpubox", "agent": "claude", "bus": {**good, "role": role}}
+        bus.attach_remote_presence([bad_row], rem)
+        assert bad_row["bus"]["role"] == "" and "remote_presence" not in bad_row["bus"]
+    for info in ({**good, "name": 5}, {"role": "worker"}, "text", []):
+        bad_row = {"host": "gpubox", "agent": "claude", "bus": info}
+        bus.attach_remote_presence([bad_row], rem)
+        assert bad_row["bus"] is None
+    shown_after_conflict = bus.panel_remote_sessions(rem, conflict_rows)
+    assert any(p["address"] == "@hibike-w1" for p in shown_after_conflict)
 
     # live_leads includes local leads first, then live remote orchestrators (excluding expired & workers).
     assert bus.live_leads(nodes, rem) == ["local-lead", "gpubox/@hibike-lead", "office/@off-lead"]
     assert bus.live_remote_leads(rem) == ["gpubox/@hibike-lead", "office/@off-lead"]
 
     # Local workers sharing a remote lead carry team=lead (not unassigned) and group together.
+    # Primary (agent, agent_session) matches set session_verified=True; term_slot-only fallbacks set False.
     recs = {
         "S1": {"agent": "agy", "agent_session": "a2"},
         "S2": {"agent": "codex", "agent_session": "c2"},
+        "S_SLOT": {"agent": "agy"},  # no agent_session -> term_slot fallback only
     }
-    matched = bus.match_rows(["S1", "S2"], recs, nodes)
+    nodes_with_slot = [*nodes, {"name": "slot-only", "kind": "agy", "native_id": "a9", "role": "worker", "term_slot": "iterm:S_SLOT"}]
+    matched = bus.match_rows(["S1", "S2", "S_SLOT"], recs, nodes_with_slot)
     assert matched["S1"]["team"] == "gpubox/@hibike-lead" and matched["S1"]["lead"] == "gpubox/@hibike-lead"
+    assert matched["S1"]["session_verified"] is True
     assert matched["S2"]["team"] == "gpubox/@hibike-lead" and matched["S2"]["lead"] == "gpubox/@hibike-lead"
+    assert matched["S2"]["session_verified"] is True
+    assert matched["S_SLOT"]["name"] == "slot-only" and matched["S_SLOT"]["session_verified"] is False
     rows = [
         {"session": "S1", "name": "a", "order": [0, 1], "bus": matched["S1"]},
         {"session": "S3", "name": "mid", "order": [0, 2], "bus": None},
@@ -686,8 +749,595 @@ def test_remote_table_lead_column_and_live_remote_leads(tmp_path):
     assert [r["session"] for r in rows] == ["S1", "S2", "S3"]
 
 
+def test_validate_and_send_files(tmp_path, monkeypatch):
+    root = os.path.realpath(tmp_path)
+    # Validation: valid local & remote targets require approved_real, 5-int approved_ids, and complete recipient binding.
+    big_ino = (1 << 63) + 12345
+    fid5 = [1, big_ino, 128, 1700000000000000000, 1700000000000000001]
+    rem_meta = {"kind": "agy", "role": "orchestrator", "lead": "", "cwd": "/data/gabor_ddpm"}
+    p, err = bus.validate_send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "cthgpu/@phd-lead",
+        "paths": ["/tmp/a.json"],
+        "approved_real": ["/tmp/a.json"],
+        "approved_ids": [fid5],
+        "expected_remote": rem_meta,
+        "note": "  check this ",
+    })
+    assert err is None and p == {
+        "expected_bus_root": root,
+        "to": "cthgpu/@phd-lead",
+        "paths": ["/tmp/a.json"],
+        "approved_real": ["/tmp/a.json"],
+        "approved_ids": [fid5],
+        "expected_remote": rem_meta,
+        "note": "check this",
+    }
+
+    p, err = bus.validate_send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": ["/tmp/a.json"],
+        "approved_real": ["/tmp/a.json"],
+        "approved_ids": [fid5],
+        "agent": "claude",
+        "native_id": "c-new",
+    })
+    assert err is None and p["to"] == "@lead" and p["expected_agent"] == "claude" and p["expected_native_id"] == "c-new"
+
+    for bad in (
+        {"action": "bus_send_file", "to": "lead", "paths": ["/tmp/a.json"], "approved_real": ["/tmp/a.json"], "approved_ids": [fid5], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "bad device/@lead", "paths": ["/tmp/a.json"], "approved_real": ["/tmp/a.json"], "approved_ids": [fid5], "expected_remote": rem_meta},
+        {"action": "bus_send_file", "to": "@lead", "paths": [], "approved_real": [], "approved_ids": [], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"] * 21, "approved_real": ["/tmp/a"] * 21, "approved_ids": [fid5] * 21, "agent": "claude", "native_id": "c1"},
+        # Missing or incomplete verification fields must all be rejected (including 2-int / 4-int identities and partial expected_remote).
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_ids": [fid5], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [fid5]},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [fid5], "agent": "claude"},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [[1, 2]], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [[1, 2, 3, 4]], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "cthgpu/@phd-lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [fid5]},
+        {"action": "bus_send_file", "to": "cthgpu/@phd-lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [fid5], "expected_remote": {"kind": "agy"}},
+        {"action": "bus_send_file", "to": "cthgpu/@phd-lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [fid5], "expected_remote": {"kind": "agy", "role": "", "lead": "", "cwd": "/data"}},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["relative.txt"], "approved_ids": [fid5], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": [], "approved_ids": [fid5], "agent": "claude", "native_id": "c1"},
+        {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"], "approved_ids": [[1]], "agent": "claude", "native_id": "c1"},
+    ):
+        _, err = bus.validate_send_files({"expected_bus_root": root, **bad})
+        assert err is not None and "agent-bus folder" not in err
+
+    # Local binding mismatch is rejected before spawning python.
+    db = tmp_path / "bus.db"
+    (tmp_path / "config.json").write_text(json.dumps({"settings": {"device_id": "macbook", "cross_device": True}}))
+    _make_bus_db(db, nodes=[{"name": "lead", "kind": "claude", "native_id": "c-new", "role": "orchestrator"}])
+    ok, status, msg = bus.send_files(
+        {"action": "bus_send_file", "expected_bus_root": root, "to": "@lead", "paths": ["/tmp/a.json"],
+         "approved_real": ["/tmp/a.json"], "approved_ids": [fid5],
+         "agent": "claude", "native_id": "c-old"},
+        py="/nonexistent/python",
+        db_path=db,
+    )
+    assert not ok and status == "error" and "belongs to another session" in msg
+
+    # Remote target matching local device_id is rejected before spawning python.
+    ok, status, msg = bus.send_files(
+        {"action": "bus_send_file", "expected_bus_root": root, "to": "macbook/@lead", "paths": ["/tmp/a.json"],
+         "approved_real": ["/tmp/a.json"], "approved_ids": [fid5], "expected_remote": rem_meta},
+        py="/nonexistent/python",
+        db_path=db,
+    )
+    assert not ok and status == "error" and "matches local device" in msg
+
+    # Remote queued, local delivered (carrying expected binding into subprocess), and queued delivery warning.
+    seen = {}
+
+    def run_stub(resp, raw_stdout=None):
+        class _FakeDone:
+            returncode = 0
+            stdout = raw_stdout if raw_stdout is not None else (json.dumps(resp) + "\n")
+            stderr = ""
+
+        def fake_run(cmd, input=None, capture_output=True, text=True, timeout=None):
+            seen["cmd"] = cmd
+            seen["payload"] = json.loads(input)
+            return _FakeDone()
+
+        monkeypatch.setattr(bus.subprocess, "run", fake_run)
+
+    run_stub({"ok": True, "to": "cthgpu/@phd-lead", "names": ["ballot.json"], "count": 1, "state": "queued", "error": None})
+    ok, status, msg = bus.send_files(
+        {"action": "bus_send_file", "expected_bus_root": root, "to": "cthgpu/@phd-lead", "paths": ["/Users/me/Downloads/ballot.json"],
+         "approved_real": ["/Users/me/Downloads/ballot.json"], "approved_ids": [fid5],
+         "expected_remote": rem_meta},
+        py="/usr/bin/python3",
+        db_path=db,
+    )
+    assert ok and status == "queued" and msg == "Queued Downloads/ballot.json → cthgpu/@phd-lead (syncing)"
+    assert seen["payload"]["approved_real"] == ["/Users/me/Downloads/ballot.json"]
+    assert seen["payload"]["approved_ids"] == [fid5]
+    assert seen["payload"]["expected_remote"] == rem_meta
+
+    local_req = {
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": ["/tmp/ballot.json"],
+        "approved_real": ["/tmp/ballot.json"],
+        "approved_ids": [fid5],
+        "agent": "claude",
+        "native_id": "c-new",
+    }
+    run_stub({"ok": True, "to": "@lead", "names": ["ballot.json"], "count": 1, "state": "delivered", "error": None})
+    ok, status, msg = bus.send_files(local_req, py="/usr/bin/python3", db_path=db)
+    assert ok and status == "sent" and msg == "Sent tmp/ballot.json → @lead"
+    assert seen["payload"]["expected_agent"] == "claude"
+    assert seen["payload"]["expected_native_id"] == "c-new"
+
+    # Delivery retry warning must NOT be reported as a failed enqueue (ok=True, status='queued_warning').
+    run_stub({"ok": True, "to": "@lead", "names": ["ballot.json"], "count": 1, "state": "queued", "error": "socket closed"})
+    ok, status, msg = bus.send_files(local_req, py="/usr/bin/python3", db_path=db)
+    assert ok and status == "queued_warning" and "delivery pending: socket closed" in msg
+
+    # Terminal bounced state must be reported as an error, and acked as sent.
+    run_stub({"ok": True, "to": "@lead", "names": ["ballot.json"], "count": 1, "state": "bounced", "error": "node taken over"})
+    ok, status, msg = bus.send_files(local_req, py="/usr/bin/python3", db_path=db)
+    assert not ok and status == "error" and "Could not deliver" in msg
+
+    run_stub({"ok": True, "to": "@lead", "names": ["ballot.json"], "count": 1, "state": "acked", "error": None})
+    ok, status, msg = bus.send_files(local_req, py="/usr/bin/python3", db_path=db)
+    assert ok and status == "sent" and seen["payload"]["approved_ids"] == [fid5]
+
+    # Empty stdout, malformed JSON, and missing/zero/partial attachment counts report 'uncertain'.
+    for bad_out in (
+        "",
+        "null\n",
+        "[]\n",
+        '{"ok": "yes"}\n',
+        '{"ok": true, "count": "bad"}\n',
+        '{"ok": true, "names": "nope"}\n',
+        '{"ok": true, "count": 0, "names": [], "state": "delivered"}\n',
+        '{"ok": true, "state": "delivered"}\n',
+    ):
+        run_stub(None, raw_stdout=bad_out)
+        ok, status, msg = bus.send_files(local_req, py="/usr/bin/python3", db_path=db)
+        assert not ok and status == "uncertain" and "bus file ls" in msg
+
+    two_file_req = {
+        **local_req,
+        "paths": ["/tmp/a.json", "/tmp/b.json"],
+        "approved_real": ["/tmp/a.json", "/tmp/b.json"],
+        "approved_ids": [fid5, fid5],
+    }
+    run_stub({"ok": True, "to": "@lead", "names": ["a.json"], "count": 1, "state": "delivered", "error": None})
+    ok, status, msg = bus.send_files(two_file_req, py="/usr/bin/python3", db_path=db)
+    assert not ok and status == "uncertain" and "attachment count mismatch" in msg
+
+    # Subprocess timeout reports 'timeout' and abnormal crash reports 'uncertain'.
+    def fake_timeout(*_a, **_k):
+        raise bus.subprocess.TimeoutExpired(cmd=["python"], timeout=60)
+
+    monkeypatch.setattr(bus.subprocess, "run", fake_timeout)
+    ok, status, msg = bus.send_files(local_req, py="/usr/bin/python3", db_path=db)
+    assert not ok and status == "timeout" and "bus file ls" in msg
+
+    class _Crashed:
+        returncode = -9
+        stdout = ""
+        stderr = "killed"
+
+    monkeypatch.setattr(bus.subprocess, "run", lambda *_a, **_k: _Crashed())
+    ok, status, msg = bus.send_files(local_req, py="/usr/bin/python3", db_path=db)
+    assert not ok and status == "uncertain" and "bus file ls" in msg
 
 
+def test_daemon_rejects_untrusted_requests_dir_file_sends(tmp_path, monkeypatch):
+    """Any process can write to requests/, so daemon.handle_requests must reject bus_send_file even with a live terminal."""
+    import asyncio
+    import time
+    from agent_hover import states
+
+    class _FakeTerm:
+        def buried(self):
+            return []
+
+    req_dir = tmp_path / "requests"
+    req_dir.mkdir()
+    monkeypatch.setattr(daemon, "REQUEST_DIR", req_dir)
+    monkeypatch.setattr(states, "HOME", tmp_path)
+    sent_calls = []
+    logged = []
+    monkeypatch.setattr(bus, "send_files", lambda *a, **k: (sent_calls.append((a, k)), (True, "sent", "ok"))[1])
+    monkeypatch.setattr(daemon, "log", lambda event, **kw: logged.append((event, kw)))
+
+    (req_dir / "forged.json").write_text(json.dumps({
+        "action": "bus_send_file",
+        "session": "S1",
+        "ts": time.time(),
+        "to": "@lead",
+        "paths": ["/tmp/secret.txt"],
+        "approved_real": ["/tmp/secret.txt"],
+        "approved_ids": [[1, 2, 3, 4, 5]],
+        "agent": "claude",
+        "native_id": "c-1",
+    }))
+
+    asyncio.run(daemon.handle_requests(_FakeTerm(), {}, {}))
+    assert sent_calls == []
+    assert not (req_dir / "forged.json").exists()
+    assert any(ev == "request_rejected" and kw.get("action") == bus.BUS_SEND_FILE_ACTION for ev, kw in logged)
 
 
+def test_send_file_script_end_to_end_verification(tmp_path, monkeypatch):
+    """Execute the real _SEND_FILE_SCRIPT subprocess against isolated stub agent_bus modules."""
+    import os
+    import sys
 
+    bus_dir = tmp_path / "custom_bus"
+    bus_dir.mkdir()
+    db = bus_dir / "bus.db"
+    root = os.path.realpath(bus_dir)
+    (bus_dir / "config.json").write_text(json.dumps({"settings": {"device_id": "macbook", "cross_device": True}}))
+    _make_bus_db(db, nodes=[{"name": "lead", "kind": "claude", "native_id": "c-1", "role": "orchestrator"}])
+
+    doc = tmp_path / "sample.json"
+    doc.write_text('{"ok": true}', encoding="utf-8")
+    st = os.lstat(doc)
+    good_id = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+    # Build an isolated stub `agent_bus` package in tmp_path so tests never touch ~/.agent-bus.
+    stub_root = tmp_path / "stub_pkg"
+    pkg = stub_root / "agent_bus"
+    pkg.mkdir(parents=True)
+    record_file = tmp_path / "recorded.json"
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "delivery.py").write_text(
+        "import os\n"
+        "def in_agent_shell():\n"
+        "    return bool(os.environ.get('STUB_AGENT_SHELL'))\n",
+        encoding="utf-8",
+    )
+    (pkg / "store.py").write_text(
+        "import json, os\n"
+        "class BusError(Exception): pass\n"
+        "class _Settings:\n"
+        "    device_id = 'macbook'\n"
+        "class Bus:\n"
+        "    def __init__(self, root=None):\n"
+        "        self.root = root\n"
+        "        self.settings = _Settings()\n"
+        "    def close(self): pass\n",
+        encoding="utf-8",
+    )
+    (pkg / "files.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from .store import BusError\n"
+        "class Outgoing:\n"
+        "    def __init__(self, paths, cwd, confirm_outside=None, use_caller_cwd=False, approved_real=None, approved_ids=None):\n"
+        "        self.paths, self.cwd = paths, cwd\n"
+        "        self.confirm_outside, self.use_caller_cwd = confirm_outside, use_caller_cwd\n"
+        "        self.approved_real, self.approved_ids = approved_real, approved_ids\n",
+        encoding="utf-8",
+    )
+    (pkg / "ops.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "from .store import BusError\n"
+        f"REC = Path({str(record_file)!r})\n"
+        "def send_message(bus, who, to, text, paths=None, expected_binding=None, expected_remote=None):\n"
+        "    if bus.root is None:\n"
+        "        raise BusError('default Bus() opened instead of explicit bus_root')\n"
+        "    for raw, exp_real, exp_id in zip(paths.paths, paths.approved_real, paths.approved_ids):\n"
+        "        real = Path(os.path.realpath(raw))\n"
+        "        if not paths.confirm_outside(real, to):\n"
+        "            raise BusError('file destination changed after confirmation')\n"
+        "        st = os.lstat(real)\n"
+        "        actual = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)\n"
+        "        if tuple(exp_id) != actual:\n"
+        "            raise BusError('file was modified after confirmation')\n"
+        "    if expected_binding and expected_binding != ('claude', 'c-1'):\n"
+        "        raise BusError('recipient changed after confirmation')\n"
+        "    if expected_remote and expected_remote.get('kind') != 'agy':\n"
+        "        raise BusError('remote session changed after confirmation')\n"
+        "    REC.write_text(json.dumps({\n"
+        "        'bus_root': str(bus.root), 'who': who, 'to': to, 'text': text,\n"
+        "        'approved_real': [str(p) for p in paths.approved_real],\n"
+        "        'approved_ids': [list(x) for x in paths.approved_ids],\n"
+        "        'expected_binding': list(expected_binding) if expected_binding else None,\n"
+        "        'expected_remote': expected_remote,\n"
+        "    }), encoding='utf-8')\n"
+        "    return {'state': 'delivered', 'error': None, 'files': [{'name': Path(paths.paths[0]).name}]}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PYTHONPATH", str(stub_root))
+
+    # 1) Happy path with 5-integer identity and explicit bus_root (default bus untouched).
+    monkeypatch.delenv("STUB_AGENT_SHELL", raising=False)
+    ok, status, msg = bus.send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": [str(doc)],
+        "approved_real": [os.path.realpath(doc)],
+        "approved_ids": [good_id],
+        "agent": "claude",
+        "native_id": "c-1",
+        "note": "hello",
+    }, py=sys.executable, db_path=db)
+    assert ok and status == "sent" and msg == f"Sent {doc.parent.name}/sample.json → @lead"
+    rec = json.loads(record_file.read_text(encoding="utf-8"))
+    assert rec["bus_root"] == root
+    assert rec["approved_ids"] == [good_id]
+    assert rec["expected_binding"] == ["claude", "c-1"]
+
+    # 1b) Direct --send-file-stdin entrypoint runs cleanly and refuses agent shells inside _SEND_FILE_SCRIPT.
+    import io
+    monkeypatch.setenv("STUB_AGENT_SHELL", "1")
+    ok_ag, status_ag, msg_ag = bus.send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": [str(doc)],
+        "approved_real": [os.path.realpath(doc)],
+        "approved_ids": [good_id],
+        "agent": "claude",
+        "native_id": "c-1",
+    }, py=sys.executable, db_path=db)
+    assert not ok_ag and status_ag == "error" and "agent shell" in msg_ag
+    monkeypatch.delenv("STUB_AGENT_SHELL", raising=False)
+    monkeypatch.setattr(bus, "send_files", lambda req: (True, "sent", f"Sent {req['to']}"))
+    res_cli = bus._run_send_file_stdin(io.StringIO(json.dumps({"to": "@lead"})), notify=False)
+    assert re.fullmatch(r"Sent @lead \[\d\d:\d\d:\d\d\]", res_cli.pop("message"))
+    assert res_cli == {"ok": True, "status": "sent", "notified": False}
+    monkeypatch.undo()
+    monkeypatch.setenv("PYTHONPATH", str(stub_root))
+
+    # 1c) Equivalent macOS case / Unicode NFC-NFD spelling passes confirm_outside with matching file identity.
+    if sys.platform == "darwin":
+        cafe_nfc = tmp_path / "caf\u00e9.txt"
+        cafe_nfd = tmp_path / "cafe\u0301.txt"
+        cafe_nfc.write_text("espresso", encoding="utf-8")
+        st_c = os.lstat(cafe_nfc)
+        cafe_id = [st_c.st_dev, st_c.st_ino, st_c.st_size, st_c.st_mtime_ns, st_c.st_ctime_ns]
+        ok_c, status_c, _ = bus.send_files({
+            "action": "bus_send_file",
+            "expected_bus_root": root,
+            "to": "@lead",
+            "paths": [str(cafe_nfd)],
+            "approved_real": [os.path.realpath(cafe_nfc)],
+            "approved_ids": [cafe_id],
+            "agent": "claude",
+            "native_id": "c-1",
+        }, py=sys.executable, db_path=db)
+        assert ok_c and status_c == "sent"
+
+    # 2) Changed file rejected via 5-integer identity check inside _SEND_FILE_SCRIPT.
+    ok, status, msg = bus.send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": [str(doc)],
+        "approved_real": [os.path.realpath(doc)],
+        "approved_ids": [[good_id[0], good_id[1], good_id[2], good_id[3], good_id[4] + 1]],
+        "agent": "claude",
+        "native_id": "c-1",
+    }, py=sys.executable, db_path=db)
+    assert not ok and status == "error" and "modified after confirmation" in msg
+
+    # 3) Remote recipient metadata mismatch rejected inside _SEND_FILE_SCRIPT.
+    ok, status, msg = bus.send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "cthgpu/@phd-lead",
+        "paths": [str(doc)],
+        "approved_real": [os.path.realpath(doc)],
+        "approved_ids": [good_id],
+        "expected_remote": {"kind": "codex", "role": "orchestrator", "lead": "", "cwd": "/data"},
+    }, py=sys.executable, db_path=db)
+    assert not ok and status == "error" and "remote session changed" in msg
+
+    # 4) Post-commit OSError during ops.send_message reports 'uncertain' (never definite 'error').
+    orig_ops_src = (pkg / "ops.py").read_text(encoding="utf-8")
+    (pkg / "ops.py").write_text(
+        "def send_message(bus, who, to, text, paths=None, expected_binding=None, expected_remote=None):\n"
+        "    raise OSError('No space left on device')\n",
+        encoding="utf-8",
+    )
+    ok, status, msg = bus.send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": [str(doc)],
+        "approved_real": [os.path.realpath(doc)],
+        "approved_ids": [good_id],
+        "agent": "claude",
+        "native_id": "c-1",
+    }, py=sys.executable, db_path=db)
+    assert not ok and status == "uncertain" and "bus file ls" in msg
+    (pkg / "ops.py").write_text(orig_ops_src, encoding="utf-8")
+
+    # 5) Outdated agent-bus missing delivery.in_agent_shell is rejected with upgrade error.
+    orig_del_src = (pkg / "delivery.py").read_text(encoding="utf-8")
+    (pkg / "delivery.py").write_text("# legacy delivery module without in_agent_shell\n", encoding="utf-8")
+    ok, status, msg = bus.send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": [str(doc)],
+        "approved_real": [os.path.realpath(doc)],
+        "approved_ids": [good_id],
+        "agent": "claude",
+        "native_id": "c-1",
+    }, py=sys.executable, db_path=db)
+    assert not ok and status == "error" and "too old" in msg
+    (pkg / "delivery.py").write_text(orig_del_src, encoding="utf-8")
+
+    # 6) Outdated agent-bus API (Outgoing lacking approved_ids) rejected with upgrade error.
+    (pkg / "files.py").write_text(
+        "class Outgoing:\n"
+        "    def __init__(self, paths, cwd, confirm_outside=None, use_caller_cwd=False, approved_real=None):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    ok, status, msg = bus.send_files({
+        "action": "bus_send_file",
+        "expected_bus_root": root,
+        "to": "@lead",
+        "paths": [str(doc)],
+        "approved_real": [os.path.realpath(doc)],
+        "approved_ids": [good_id],
+        "agent": "claude",
+        "native_id": "c-1",
+    }, py=sys.executable, db_path=db)
+    assert not ok and status == "error" and "too old" in msg
+
+
+def test_send_files_refuses_another_bus_than_the_daemon(tmp_path, monkeypatch):
+    """A panel with another AGENT_BUS_DIR shows the daemon's sessions: it must not send through its own bus."""
+    import subprocess
+    import sys
+
+    roots = {}
+    for name in ("daemon_bus", "panel_bus"):
+        d = tmp_path / name
+        d.mkdir()
+        _make_bus_db(d / "bus.db", nodes=[{"name": "lead", "kind": "claude", "native_id": "c-1", "role": "orchestrator"}])
+        roots[name] = os.path.realpath(d)
+    req = {"action": "bus_send_file", "to": "@lead", "paths": ["/tmp/a"], "approved_real": ["/tmp/a"],
+           "approved_ids": [[1, 2, 3, 4, 5]], "agent": "claude", "native_id": "c-1"}
+
+    # The daemon writes its real folder in panel.json, also when AGENT_BUS_DIR is a symlink.
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "daemon_bus")
+    monkeypatch.setenv("AGENT_BUS_DIR", str(link))
+    monkeypatch.setattr(daemon, "PANEL_FILE", tmp_path / "panel.json")
+    monkeypatch.setattr(daemon.states, "HOME", tmp_path)
+    daemon.write_panel([], apply=True)
+    assert "bus_root" not in json.loads((tmp_path / "panel.json").read_text())  # unknown: the panel cannot send
+    daemon.write_panel([], apply=True, bus_root=bus.bus_root())
+    shown = json.loads((tmp_path / "panel.json").read_text())["bus_root"]
+    assert shown == roots["daemon_bus"]
+
+    calls = []
+
+    def fake_run(cmd, input=None, **kw):
+        calls.append(json.loads(input))
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "count": 1, "names": ["a"], "state": "delivered"}), "")
+
+    real_run = subprocess.run
+    monkeypatch.setattr(bus.subprocess, "run", fake_run)
+    monkeypatch.setenv("AGENT_BUS_DIR", str(tmp_path / "panel_bus"))
+    ok, status, msg = bus.send_files({**req, "expected_bus_root": shown}, py="/nonexistent/python")
+    assert not ok and status == "error" and "another agent-bus folder" in msg and calls == []
+    for missing in (req, {**req, "expected_bus_root": ""}, {**req, "expected_bus_root": "bus"}, {**req, "expected_bus_root": 5}):
+        ok, status, msg = bus.send_files(missing, py="/nonexistent/python")
+        assert not ok and "did not report its agent-bus folder" in msg and calls == []
+
+    # The same bus through another path is the same bus, and the sender gets its root explicitly.
+    monkeypatch.setenv("AGENT_BUS_DIR", str(link))
+    ok, status, _ = bus.send_files({**req, "expected_bus_root": shown}, py="/nonexistent/python")
+    assert ok and status == "sent" and calls[0]["bus_root"] == calls[0]["expected_bus_root"] == shown
+
+    # The script checks again, before it opens (and could create) a bus.
+    stub = tmp_path / "stub/agent_bus"
+    stub.mkdir(parents=True)
+    for mod, src in {"__init__": "", "delivery": "", "files": "", "ops": "",
+                     "store": "class BusError(Exception): pass\ndef Bus(root=None): raise SystemExit('opened')\n"}.items():
+        (stub / f"{mod}.py").write_text(src, encoding="utf-8")
+    payload = {**calls[0], "bus_root": roots["panel_bus"]}
+    r = real_run([sys.executable, "-c", bus._SEND_FILE_SCRIPT], input=json.dumps(payload), capture_output=True,
+                 text=True, env={**os.environ, "PYTHONPATH": str(stub.parent)})
+    assert r.returncode == 0 and json.loads(r.stdout)["ok"] is False and "opened" not in r.stderr
+
+
+def test_send_files_blank_stderr_is_an_uncertain_outcome():
+    for stderr, stdout, want in (("\n", "", "exited 1"), (" \n", "partial\n", "partial"), ("", "", "exited 1"),
+                                 ("Traceback\nboom\n", "", "boom")):
+        ok, status, msg = bus._parse_send_files_output("@lead", 1, 1, stdout, stderr)
+        assert not ok and status == "uncertain" and want in msg
+
+
+def test_send_files_unknown_state_is_an_uncertain_outcome():
+    def parse(to, **data):
+        return bus._parse_send_files_output(to, 1, 0, json.dumps({"ok": True, "count": 1, "names": ["a"], **data}), "")
+    for to in ("@lead", "gpubox/@lead"):
+        for data in ({}, {"state": None}, {"state": ""}, {"state": "failed"}, {"state": "failed", "error": "x"}):
+            ok, status, msg = parse(to, **data)
+            assert not ok and status == "uncertain" and "bus file ls" in msg, (to, data)
+        assert parse(to, state="queued")[:2] == (True, "queued")
+    assert parse("gpubox/@lead", state="sent")[:2] == (True, "queued")
+    assert parse("@lead", state="delivered")[:2] == (True, "sent")
+
+
+def test_send_script_without_the_files_module_asks_for_an_upgrade(tmp_path):
+    import subprocess
+    import sys
+    stub = tmp_path / "agent_bus"
+    stub.mkdir()
+    for mod in ("__init__", "delivery", "ops"):
+        (stub / f"{mod}.py").write_text("", encoding="utf-8")
+    r = subprocess.run([sys.executable, "-c", bus._SEND_FILE_SCRIPT], input="{}", capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": str(tmp_path)})
+    ok, status, msg = bus._parse_send_files_output("@lead", 1, r.returncode, r.stdout, r.stderr)
+    assert not ok and status == "error" and "upgrade agent-bus" in msg
+
+
+def test_send_result_reports_a_failed_notification(monkeypatch):
+    import io
+    import subprocess
+    monkeypatch.setattr(bus.sys, "platform", "darwin")
+    monkeypatch.setattr(bus, "send_files", lambda req: (False, "uncertain", "check"))
+    for result, want in ((subprocess.CompletedProcess([], 0), True), (subprocess.CompletedProcess([], 1), False),
+                         (subprocess.TimeoutExpired("osascript", 5), False), (OSError("gone"), False)):
+        def run(*a, _r=result, **k):
+            if isinstance(_r, Exception):
+                raise _r
+            return _r
+        monkeypatch.setattr(bus.subprocess, "run", run)
+        assert bus._run_send_file_stdin(io.StringIO("{}"))["notified"] is want
+
+
+def test_failed_send_names_its_files_and_recipient(monkeypatch):
+    import io
+    for ok, text, paths, want in (
+        (False, "Uncertain send outcome", ["/p1/a.txt"], "p1/a.txt → @lead: Uncertain send outcome"),
+        (False, "Uncertain send outcome", ["/p2/a.txt", "/p2/b.txt"], "p2/a.txt + 1 more → @lead: Uncertain send outcome"),
+        (False, "Could not deliver a.txt → @lead: gone", ["/tmp/a.txt"], "Could not deliver a.txt → @lead: gone"),
+        (False, "invalid request", None, "invalid request"),
+        (True, "Sent a.txt → @lead", ["/tmp/a.txt"], "Sent a.txt → @lead"),
+    ):
+        monkeypatch.setattr(bus, "send_files", lambda req, _r=(ok, "s", text): _r)
+        req = io.StringIO(json.dumps({"to": "@lead", "paths": paths}))
+        got = bus._run_send_file_stdin(req, notify=False)["message"]
+        assert re.fullmatch(re.escape(want) + r" \[\d\d:\d\d:\d\d\]", got), got
+
+
+def test_send_label_and_notifications_escape_control_and_bidi_chars(monkeypatch):
+    import io
+    import subprocess
+    tricky_path = "/tmp/dir\u202e1/bad\nname\u2028\u2029\\ntxt.json"
+    lbl = bus._send_label([tricky_path], 2)
+    assert "\n" not in lbl and "\u202e" not in lbl and "\u2028" not in lbl and "\u2029" not in lbl
+    assert "\\u202e" in lbl and "\\n" in lbl and "\\u2028" in lbl and "\\u2029" in lbl and "\\\\ntxt.json" in lbl
+    assert lbl.endswith(" + 1 more")
+
+    out_json = json.dumps({"ok": True, "count": 1, "names": ["bad\nname\u202e.json"], "state": "delivered"})
+    ok, status, msg = bus._parse_send_files_output("@lead", 1, 0, out_json, "")
+    assert ok and status == "sent"
+    assert "\n" not in msg and "\u202e" not in msg
+    assert "bad\\nname\\u202e.json → @lead" in msg
+
+    captured_scripts = []
+    monkeypatch.setattr(bus.sys, "platform", "darwin")
+    monkeypatch.setattr(bus, "send_files", lambda req: (False, "error", "cannot read bad\u202e\nfile"))
+    monkeypatch.setattr(
+        bus.subprocess, "run",
+        lambda *a, **kw: (captured_scripts.append(kw.get("input", "")), subprocess.CompletedProcess([], 0))[1],
+    )
+    res = bus._run_send_file_stdin(io.StringIO(json.dumps({"to": "@lead", "paths": [tricky_path]})), notify=True)
+    assert "\n" not in res["message"] and "\u202e" not in res["message"]
+    assert len(captured_scripts) == 1 and "\u202e" not in captured_scripts[0]

@@ -124,6 +124,13 @@ struct Row: Decodable {
     let order: [Double]?   // place in the tab bars (daemon tab_order), compared as a list; older daemons: none
 }
 
+struct RemotePresence: Decodable {
+    let kind: String
+    let role: String
+    let lead: String?
+    let cwd: String?
+}
+
 struct BusInfo: Decodable {
     let name: String
     let role: String       // "orchestrator" or "worker"
@@ -133,10 +140,25 @@ struct BusInfo: Decodable {
     let lead_kind: String? // orchestrator's agent kind (for verifying worker-initiated bus_team)
     let lead_native_id: String? // orchestrator's native_id (for verifying worker-initiated bus_team)
     let native_id: String? // bound session/thread/conversation id for verifying actions
+    let session_verified: Bool? // true only when matched by (agent, agent_session), not term_slot fallback
+    let device: String?    // remote host's agent-bus device_id (for SSH remote rows)
+    let scope: String?     // "windows": the bus of a Windows PC, not the one in its WSL
+    let remote_presence: RemotePresence?  // matching local bus.db remote_sessions metadata
     let label: String?
     let tasks: Int?        // total open bus tasks naming this node
     let worker_tasks: Int? // open tasks where this node is assignee or owner (bus rm)
     let created_tasks: Int? // open tasks created by this node (bus end --cancel-open)
+
+    /// The address for a file drop on this row, or nil when bus.py would refuse the send.
+    func dropAddress(host: String?) -> String? {
+        if let h = host, !h.isEmpty {
+            guard let dev = device, !dev.isEmpty, dev != "local",
+                  let rp = remote_presence, !rp.kind.isEmpty, !rp.role.isEmpty else { return nil }
+            return "\(dev)/@\(name)"
+        }
+        guard session_verified == true, let nid = native_id, !nid.isEmpty else { return nil }
+        return "@\(name)"
+    }
 }
 
 struct Subagents: Decodable {
@@ -197,6 +219,8 @@ struct BusRemoteSession: Decodable {
     let cwd: String?
     let state: String?
     let updated_at: Double?
+
+    var acceptsDrop: Bool { !kind.isEmpty && !role.isEmpty }  // bus.py refuses a send without them
 }
 
 /// Format an agent-bus lead address: bare local `lead` -> `@lead`, remote `dev/@lead` -> `dev/@lead`.
@@ -219,6 +243,7 @@ struct Snapshot: Decodable {
     let bus_leads: [String]?           // live agent-bus orchestrator names (bus.py)
     let bus_team_names: [String: String]?  // live orchestrator name -> custom team name
     let bus_available: Bool?           // true when the local `bus` CLI is installed
+    let bus_root: String?              // the agent-bus folder that the daemon reads; a file send must use the same one
     let bus_remote: [BusRemoteSession]?    // live cross-device agent-bus sessions (read-only)
     let bus_notice: BusNotice?         // transient agent-bus action feedback (daemon.py)
 }
@@ -234,6 +259,8 @@ var closedDays: Double = 7  // search also lists agents closed in the last N day
 var dockPx: CGFloat = 4  // the dock zone: the drag pushes the panel this far past the screen's right edge
 var dockDelayMs: Double = 500  // a drag must stay in the dock zone this long before a release docks
 var magnetPx: CGFloat = 24  // a dragged panel this close to a screen edge snaps flush to it; 0: off
+var dragExpandPx: CGFloat = 120  // proximity around collapsed pill/bar that expands panel during a file drag
+var fileDragMode = false  // true during an active file drag: freezes rows, disables hover/click/menus
 func fs(_ base: CGFloat) -> CGFloat { (base * fontSize / 12).rounded() }
 var pillHeight: CGFloat { fs(26) }
 var rowHeight: CGFloat { fs(22) }
@@ -258,6 +285,7 @@ func reloadPanelConfig() -> Bool {
         dockPx = CGFloat(min(200, max(0, panelCfg["dock_px"] as? Double ?? 4)))
         dockDelayMs = min(5000, max(0, panelCfg["dock_delay_ms"] as? Double ?? 500))
         magnetPx = CGFloat(min(200, max(0, panelCfg["magnet_px"] as? Double ?? 24)))
+        dragExpandPx = CGFloat(min(400, max(0, panelCfg["drag_expand_px"] as? Double ?? 120)))
     } else {
         hoverMs = 120
         hotkeySpec = "ctrl+opt+space"
@@ -267,6 +295,7 @@ func reloadPanelConfig() -> Bool {
         dockPx = 4
         dockDelayMs = 500
         magnetPx = 24
+        dragExpandPx = 120
     }
     let changed = size != fontSize || width != listWidth
     fontSize = size
@@ -372,12 +401,14 @@ final class PillView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
+        if fileDragMode { return }
         if let win = window {
             dragLoop(win, onBegin: onDragBegin, onMove: onDragMove, onEnd: onDragEnd, onClick: onClick)
         }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        if fileDragMode { return nil }
         guard closableIdleCount > 0, onCloseIdle != nil else { return nil }
         let m = NSMenu()
         m.delegate = menuDelegate
@@ -432,6 +463,7 @@ final class BarView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
+        if fileDragMode { return }
         if let win = window { dragLoop(win, onBegin: onDragBegin, onMove: onDragMove, onEnd: onDragEnd, onClick: nil) }
     }
 }
@@ -465,9 +497,9 @@ final class ClosedRowView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
-    override func mouseDown(with event: NSEvent) { onClick(hit) }
+    override func mouseEntered(with event: NSEvent) { if fileDragMode { return }; hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { if fileDragMode { return }; hover = false; needsDisplay = true }
+    override func mouseDown(with event: NSEvent) { if fileDragMode { return }; onClick(hit) }
 
     override func draw(_ dirtyRect: NSRect) {
         if hover {
@@ -520,6 +552,7 @@ final class ReopenLineView: NSView {
 
     /// As in RowView: read at draw time, since the views are rebuilt each second.
     private var cursor: NSPoint? {
+        if fileDragMode { return nil }
         guard let w = window else { return nil }
         let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
         return bounds.contains(p) ? p : nil
@@ -528,16 +561,17 @@ final class ReopenLineView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
-    override func mouseMoved(with event: NSEvent) { needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) { if fileDragMode { return }; hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { if fileDragMode { return }; hover = false; needsDisplay = true }
+    override func mouseMoved(with event: NSEvent) { if fileDragMode { return }; needsDisplay = true }
     override func mouseDown(with event: NSEvent) {
+        if fileDragMode { return }
         if dismissRect.contains(convert(event.locationInWindow, from: nil)) { onDismiss() } else { onClick() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let c = cursor
-        if hover || c != nil {
+        if !fileDragMode && (hover || c != nil) {
             NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 5, yRadius: 5).fill()
         }
@@ -580,18 +614,25 @@ final class HeadingView: NSView {
 /// Transient 1-line feedback banner for agent-bus actions (e.g., Make lead sent / busy error).
 final class NoticeView: NSView {
     let notice: BusNotice
-    init(notice: BusNotice, frame: NSRect) {
+    let onClick: (() -> Void)?  // set: the notice stays until this click
+    let waiting: Int  // more kept notices behind this one
+    init(notice: BusNotice, waiting: Int = 0, frame: NSRect, onClick: (() -> Void)? = nil) {
         self.notice = notice
+        self.waiting = waiting
+        self.onClick = onClick
         super.init(frame: frame)
+        toolTip = notice.text + (onClick == nil ? "" : "\nClick: hide this message")
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { if !fileDragMode { onClick?() } }
     override func draw(_ dirtyRect: NSRect) {
         let accent: NSColor = notice.ok ? .systemGreen : .systemOrange
         accent.withAlphaComponent(0.14).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 6, dy: 2), xRadius: 5, yRadius: 5).fill()
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
-        let prefix = notice.ok ? "✓ " : "! "
+        let prefix = (onClick == nil ? "" : "× ") + (notice.ok ? "✓ " : "! ") + (waiting > 0 ? "(+\(waiting)) " : "")
         let s = NSMutableAttributedString(string: prefix, attributes: [
             .font: NSFont.systemFont(ofSize: fs(11), weight: .semibold), .foregroundColor: accent, .paragraphStyle: style,
         ])
@@ -603,10 +644,11 @@ final class NoticeView: NSView {
     }
 }
 
-/// Read-only cross-device agent-bus session row (from bus.db remote_sessions).
-/// Never interactive: no click-to-focus, no hover icons, no context menu.
+/// Cross-device agent-bus session row (from bus.db remote_sessions).
+/// Non-clickable, but accepts dropped files during an active file drag.
 final class RemoteBusRowView: NSView {
     let item: BusRemoteSession
+    var dropHighlight = false
 
     init(item: BusRemoteSession, frame: NSRect) {
         self.item = item
@@ -616,6 +658,15 @@ final class RemoteBusRowView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func draw(_ dirtyRect: NSRect) {
+        if dropHighlight {
+            let rect = bounds.insetBy(dx: 4, dy: 1)
+            let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+            NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+            path.fill()
+            NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
+            path.lineWidth = 1.5
+            path.stroke()
+        }
         let y = (bounds.height - fs(15)) / 2
         let st = (item.state ?? "?").lowercased()
         let glyph: NSAttributedString
@@ -930,6 +981,11 @@ final class RowView: NSView {
     var hoverIconCount: Int { 1 + (canHide ? 1 : 0) + (canClose ? 1 : 0) }
     var blinkOff = false  // the limit-over blink, off phase: the agent mark is not drawn
     var teamRole: TeamRole = .none
+    var dropHighlight = false
+    var dropTargetAddress: String? {
+        guard let b = row.bus else { return nil }
+        return b.dropAddress(host: row.host)
+    }
     private var inTeam: Bool { if case .none = teamRole { return false }; return true }
 
     init(row: Row, frame: NSRect, note: String? = nil, onClick: @escaping (Row) -> Void) {
@@ -944,19 +1000,21 @@ final class RowView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseEntered(with event: NSEvent) { needsDisplay = true; onHoverChange?() }
-    override func mouseExited(with event: NSEvent) { needsDisplay = true; onHoverChange?() }
-    override func mouseMoved(with event: NSEvent) { needsDisplay = true; onHoverChange?() }  // the icon under the cursor
+    override func mouseEntered(with event: NSEvent) { if fileDragMode { return }; needsDisplay = true; onHoverChange?() }
+    override func mouseExited(with event: NSEvent) { if fileDragMode { return }; needsDisplay = true; onHoverChange?() }
+    override func mouseMoved(with event: NSEvent) { if fileDragMode { return }; needsDisplay = true; onHoverChange?() }  // the icon under the cursor
 
     /// The cursor in this view, or nil. Read at draw time: the rows are rebuilt each second, and
     /// a new view gets no mouseEntered for a cursor that is already on it.
     private var cursor: NSPoint? {
+        if fileDragMode { return nil }
         guard let w = window else { return nil }
         let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
         return bounds.contains(p) ? p : nil
     }
 
     override func mouseDown(with event: NSEvent) {
+        if fileDragMode { return }
         let p = convert(event.locationInWindow, from: nil)
         let icons = iconRects()
         if icons.pin.contains(p) {
@@ -1004,6 +1062,7 @@ final class RowView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {  // right-click or control-click
+        if fileDragMode { return nil }
         let pinned = row.pinned == true
         let m = NSMenu()
         m.delegate = menuDelegate
@@ -1144,13 +1203,23 @@ final class RowView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let cursor = self.cursor
         let hover = cursor != nil
-        if hover {
+        if dropHighlight {
+            let inset: CGFloat = inTeam ? 6 : 4
+            let radius: CGFloat = inTeam ? 4 : 5
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: 1), xRadius: radius, yRadius: radius)
+            NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+            path.fill()
+            NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
+            path.lineWidth = 1.5
+            path.stroke()
+        } else if hover {
             NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).setFill()
             let inset: CGFloat = inTeam ? 6 : 4
             let radius: CGFloat = inTeam ? 4 : 5
             NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: 1), xRadius: radius, yRadius: radius).fill()
         }
-        let dim: NSColor = row.buried ? dimColor : .labelColor
+        let nonDroppable = fileDragMode && dropTargetAddress == nil
+        let dim: NSColor = nonDroppable ? NSColor.labelColor.withAlphaComponent(0.32) : (row.buried ? dimColor : .labelColor)
         let y = (bounds.height - fs(15)) / 2
         if row.pinned == true, let pin = pinIcon() {
             pin.draw(in: NSRect(x: pad - 1, y: y + 1, width: pin.size.width, height: pin.size.height))
@@ -1366,9 +1435,9 @@ final class FoldView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseEntered(with event: NSEvent) { hover = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hover = false; needsDisplay = true }
-    override func mouseMoved(with event: NSEvent) { needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) { if fileDragMode { return }; hover = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { if fileDragMode { return }; hover = false; needsDisplay = true }
+    override func mouseMoved(with event: NSEvent) { if fileDragMode { return }; needsDisplay = true }
 
     private var closeRect: NSRect? {
         onClose == nil ? nil : NSRect(x: bounds.width - pad - fs(26), y: 0, width: fs(24), height: bounds.height)
@@ -1376,16 +1445,19 @@ final class FoldView: NSView {
 
     /// As in RowView: read at draw time, since the views are rebuilt each second.
     private var cursor: NSPoint? {
+        if fileDragMode { return nil }
         guard let w = window else { return nil }
         let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
         return bounds.contains(p) ? p : nil
     }
 
     override func mouseDown(with event: NSEvent) {
+        if fileDragMode { return }
         if let r = closeRect, r.contains(convert(event.locationInWindow, from: nil)) { onClose?() } else { onClick() }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        if fileDragMode { return nil }
         guard onClose != nil else { return nil }
         let m = NSMenu()
         m.delegate = menuDelegate
@@ -1400,7 +1472,7 @@ final class FoldView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let c = cursor
-        if hover || c != nil {
+        if !fileDragMode && (hover || c != nil) {
             NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 5, yRadius: 5).fill()
             if let r = closeRect {
@@ -1423,9 +1495,14 @@ final class FoldView: NSView {
     }
 }
 
-/// Root view: hover anywhere on the panel expands it.
+/// Root view: hover anywhere on the panel expands it, and file drags over the panel route to Controller.
 final class RootView: NSVisualEffectView {
     var onHover: ((Bool) -> Void)?
+    var onDragEntered: ((NSDraggingInfo) -> NSDragOperation)?
+    var onDragUpdated: ((NSDraggingInfo) -> NSDragOperation)?
+    var onDragExited: ((NSDraggingInfo?) -> Void)?
+    var onPerformDrop: ((NSDraggingInfo) -> Bool)?
+    var onDragEnded: ((NSDraggingInfo) -> Void)?
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1436,6 +1513,11 @@ final class RootView: NSVisualEffectView {
 
     override func mouseEntered(with event: NSEvent) { onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { onDragEntered?(sender) ?? [] }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { onDragUpdated?(sender) ?? [] }
+    override func draggingExited(_ sender: NSDraggingInfo?) { onDragExited?(sender) }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { onPerformDrop?(sender) ?? false }
+    override func draggingEnded(_ sender: NSDraggingInfo) { onDragEnded?(sender) }
 }
 
 /// Rows are laid out top-down in the scroll view's document.
@@ -1489,6 +1571,7 @@ final class TeamOverlayView: FlippedView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if fileDragMode { return }
         guard let p = cursorPoint else { return }
         for box in teamBoxes {
             guard let name = box.teamName, !name.isEmpty, box.rect.contains(p) else { continue }
@@ -1545,11 +1628,109 @@ final class CloseBoxesTarget: NSObject {
     }
 }
 
+struct DragInitialState {
+    let expanded: Bool
+    let searchMode: Bool
+    let foldOpen: Bool
+    let docked: Bool
+}
+
+struct DropTarget {
+    let address: String
+    let displayName: String
+    let session: String
+    let agent: String?
+    let nativeId: String?
+    let remoteMeta: [String: String]?
+    let isLocal: Bool
+    let busRoot: String?  // the daemon's agent-bus folder when the rows were laid out
+    let rowView: RowView?
+    let remoteView: RemoteBusRowView?
+}
+
+func formatBytes(_ n: Int64) -> String {
+    let kb: Double = 1024, mb = kb * 1024, gb = mb * 1024
+    let v = Double(n)
+    if v >= gb { return String(format: "%.1f GB", v / gb) }
+    if v >= mb { return String(format: "%.1f MB", v / mb) }
+    if v >= kb { return String(format: "%.1f KB", v / kb) }
+    return "\(n) bytes"
+}
+
+func resolveRealPath(_ path: String) -> String? {
+    guard let ptr = realpath(path, nil) else { return nil }
+    defer { free(ptr) }
+    return String(cString: ptr)
+}
+
+func shortHomePath(_ path: String) -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if path == home { return "~" }
+    if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
+    return path
+}
+
+func checkedTimespecNs(_ ts: timespec) -> Int64? {
+    let (secNs, ov1) = Int64(ts.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+    if ov1 { return nil }
+    let (total, ov2) = secNs.addingReportingOverflow(Int64(ts.tv_nsec))
+    return ov2 ? nil : total
+}
+
+func fileIdentity(_ path: String) -> [NSNumber]? {
+    var st = stat()
+    guard stat(path, &st) == 0 else { return nil }
+    guard let mtimeNs = checkedTimespecNs(st.st_mtimespec),
+          let ctimeNs = checkedTimespecNs(st.st_ctimespec) else { return nil }
+    return [
+        NSNumber(value: st.st_dev),
+        NSNumber(value: st.st_ino),
+        NSNumber(value: st.st_size),
+        NSNumber(value: mtimeNs),
+        NSNumber(value: ctimeNs),
+    ]
+}
+
+/// A monotonic time that also counts the sleep of the Mac (DispatchTime and systemUptime stop in sleep).
+func continuousSeconds() -> Double {
+    Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9
+}
+
+/// False for file://other-host/path: its path would name another file on this Mac.
+func isLocalFileURL(_ url: URL) -> Bool {
+    let host = (url.host ?? "").lowercased()
+    return url.isFileURL && (host.isEmpty || host == "localhost")
+}
+
+func escapeDisplayPath(_ text: String) -> String {
+    var out = ""
+    for scalar in text.unicodeScalars {
+        switch scalar.value {
+        case 0x5C: out += "\\\\"
+        case 0x0A: out += "\\n"
+        case 0x0D: out += "\\r"
+        case 0x09: out += "\\t"
+        default:
+            let cat = scalar.properties.generalCategory
+            if cat == .control || cat == .format || cat == .lineSeparator || cat == .paragraphSeparator {
+                let v = scalar.value
+                out += v < 0x100 ? String(format: "\\x%02x", v)
+                    : (v < 0x10000 ? String(format: "\\u%04x", v) : String(format: "\\U%08x", v))
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+    }
+    return out
+}
+
 final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     let panel: Panel
     let root = RootView()
     let pill = PillView()
     var rowViews: [RowView] = []
+    var remoteBusViews: [RemoteBusRowView] = []
+    var layoutBusRoot: String?    // snapshot.bus_root of the rows on screen (snapshot itself changes during a drag)
     let scroll = NSScrollView()   // the row list; scrolls when it is taller than the screen allows
     let listView = ListView()
     let teamOverlay = TeamOverlayView()
@@ -1616,6 +1797,30 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     var chatBusy = false
     var chatProcess: Process?
     var chatTimer: Timer?
+    // File drag-and-drop state: sensitively expands near collapsed pill/bar, freezes rows, confirms drop.
+    var dragPollTimer: Timer?
+    var wasMouseDown = false
+    var idleDragChangeCount: Int = NSPasteboard(name: .drag).changeCount
+    var lastCheckedDragChangeCount: Int = -1
+    var lastCheckedDragValid = false
+    var dragInitialState: DragInitialState?
+    var polledPressCount: UInt32 = 0  // pressCount() at the last pollFileDrag
+    var polledDragChangeCount = -1    // the drag pasteboard's changeCount at the last poll with the button down
+    var dragSeq = 0       // draggingSequenceNumber of the drag that is or was over the panel
+    var endedDragSeq = 0  // this drag was released and its frozen rows are gone: a late drop can hit another row
+    var dragPressCount: UInt32 = 0  // the system's count of button presses when the file drag began
+    var dropInFlight = false
+    var dropPrepToken = 0
+    var draggingOverPanel = false
+    var dragDropAllowed = false
+    var dragReleaseGraceSince: Date?
+    var lastDragAutoScrollAt: Date = .distantPast
+    /// Results of file sends, oldest first: a missed one leads to a second send. A failure stays until a click, a
+    /// success until the open list showed it for 6 s. macOS can hide a notification (Focus) and still report success.
+    var keptNotices: [(notice: BusNotice, shownAt: Double?)] = []
+    var highlightedRowView: RowView?
+    var highlightedRemoteView: RemoteBusRowView?
+    var lastAutoScrollHighlightAt: Double = 0
 
     var anchor = NSPoint.zero  // top-right corner of the panel, in screen coordinates
     var docked = false         // edge bar mode: at the right edge of the screen
@@ -1641,6 +1846,12 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         root.layer?.cornerRadius = 9
         root.layer?.masksToBounds = true
         root.onHover = { [weak self] inside in self?.hover(inside) }
+        root.registerForDraggedTypes([.fileURL])
+        root.onDragEntered = { [weak self] info in self?.handleDragEntered(info) ?? [] }
+        root.onDragUpdated = { [weak self] info in self?.handleDragUpdated(info) ?? [] }
+        root.onDragExited = { [weak self] info in self?.handleDragExited(info) }
+        root.onPerformDrop = { [weak self] info in self?.handlePerformDrop(info) ?? false }
+        root.onDragEnded = { [weak self] info in self?.handleDragEnded(info) }
         panel.onMouseDown = { [weak self] in self?.stopBlinks() }
         pill.onDragBegin = { [weak self] in self?.dragBegan() }
         pill.onDragMove = { [weak self] raw in self?.dragMoved(raw) ?? raw }
@@ -1688,6 +1899,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.syncSpace() }
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+        let dragTimer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            self?.pollFileDrag()
+        }
+        RunLoop.main.add(dragTimer, forMode: .common)
+        dragPollTimer = dragTimer
     }
 
     func loadPosition() -> NSPoint {
@@ -1845,6 +2061,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     // Enter expands. Leaving is found by polling the cursor while the list is open:
     // the exit event can be lost when the panel resizes or rebuilds its rows under the cursor.
     func hover(_ inside: Bool) {
+        if fileDragMode || dropInFlight { return }
         if !inside { hoverBlocked = false }
         if alwaysExpanded || !inside || expanded || hoverBlocked { return }
         if hoverMs <= 0 { expand(); return }
@@ -1935,6 +2152,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     func checkOutside() {
+        if fileDragMode || dropInFlight { outsideSince = nil; hidePreview(); return }
         if menuOpen || modalOpen { outsideSince = nil; hidePreview(); return }
         if alwaysExpanded && previewForced { updatePreview(); return }
         if searchMode { updatePreview(); return }  // typing: keep the list open
@@ -2289,10 +2507,10 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             v.isHidden = true
             root.addSubview(v)
         }
-        // A click outside the panel takes the keyboard away: end the search.
+        // A click outside the panel takes the keyboard away: end the search (unless dragging or confirming a drop).
         NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel,
                                                queue: .main) { [weak self] _ in
-            guard let self = self, self.searchMode else { return }
+            guard let self = self, self.searchMode, !fileDragMode, !self.dropInFlight else { return }
             self.endSearch()
             if !self.panel.frame.contains(NSEvent.mouseLocation) { self.collapse() }
         }
@@ -2308,8 +2526,12 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     }()
     var searchPython: URL { projectRoot.appendingPathComponent(".venv/bin/python") }
 
-    @objc func searchIconClicked() { searchMode ? endSearch() : startSearch() }
+    @objc func searchIconClicked() {
+        if fileDragMode || dropInFlight { return }
+        searchMode ? endSearch() : startSearch()
+    }
     @objc func closeIdleIconClicked() {
+        if fileDragMode || dropInFlight { return }
         let rows = closableIdleRows()
         guard !rows.isEmpty else { return }
         confirmCloseIdle(rows)
@@ -2361,6 +2583,10 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        // The rows are frozen: they can be the results of an earlier query.
+        if fileDragMode || dropInFlight {
+            return selector == #selector(NSResponder.cancelOperation(_:)) || selector == #selector(NSResponder.insertNewline(_:))
+        }
         if selector == #selector(NSResponder.cancelOperation(_:)) {  // Esc
             collapse()
             return true
@@ -2468,10 +2694,14 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     func refresh() {
+        if (NSEvent.pressedMouseButtons & 1) == 0 && !fileDragMode && !dropInFlight {
+            idleDragChangeCount = NSPasteboard(name: .drag).changeCount
+        }
         if hoverBlocked && !panel.frame.contains(NSEvent.mouseLocation) { hoverBlocked = false }  // lost exit event
         if let data = try? Data(contentsOf: panelFile) {
             snapshot = try? JSONDecoder().decode(Snapshot.self, from: data)
         }
+        if fileDragMode || dropInFlight || modalOpen { return }  // freeze rows while dragging or confirming drop
         reloadAgentMarks()
         let layoutChanged = reloadPanelConfig()
         if hotkeySpec != hotkeyRegistered {
@@ -2493,6 +2723,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     /// On the first desktop Space: order the panel in (it joins that Space). Elsewhere: order it
     /// out, so a panel started on another Space, or left on one, never shows there.
     func syncSpace() {
+        if fileDragMode || dropInFlight { return }
         let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) }
         let show = onFirstSpace(of: screen) ?? true
         if show && (!panel.isVisible || !panel.isOnActiveSpace) {
@@ -2554,7 +2785,35 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         return out
     }
 
+    func teamKey(_ r: Row) -> String? {
+        guard let t = r.bus?.team, !t.isEmpty else { return nil }
+        return "\(r.host ?? ""):\(r.bus?.scope ?? ""):\(t)"
+    }
+
+    /// Which of `rows` go behind the fold line. Keeps an agent-bus team out of the fold while any teammate is active.
+    func foldedStaleTest(_ rows: [Row]) -> (Row) -> Bool {
+        let activeTeams = Set(rows.compactMap { !isStale($0) ? teamKey($0) : nil })
+        return { r in
+            guard self.isStale(r) else { return false }
+            if let k = self.teamKey(r), activeTeams.contains(k) { return false }
+            return true
+        }
+    }
+
+    func ageKeptNotices() {
+        guard expanded && panel.isVisible else {
+            if !keptNotices.isEmpty { keptNotices[0].shownAt = nil }
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        if let n = keptNotices.first, n.notice.ok, let t = n.shownAt, now - t >= 6 { keptNotices.removeFirst() }
+        if !keptNotices.isEmpty && keptNotices[0].shownAt == nil { keptNotices[0].shownAt = now }
+    }
+
     func layout() {
+        if fileDragMode || dropInFlight { return }  // freeze rows while a file drag or drop dialog is active
+        layoutBusRoot = snapshot?.bus_root
+        ageKeptNotices()
         if docked && !expanded && !searchMode {
             layoutBar()
             return
@@ -2566,6 +2825,9 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         let pillW = max(90, pill.content.size().width + pad * 2 + 6)
         rowViews.forEach { $0.removeFromSuperview() }
         rowViews = []
+        remoteBusViews = []
+        highlightedRowView = nil
+        highlightedRemoteView = nil
         foldView?.removeFromSuperview()
         foldView = nil
         closedViews.forEach { $0.removeFromSuperview() }
@@ -2576,18 +2838,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         pill.closableIdleCount = closableIdle.count
         let all = expanded && fresh ? sorted(pendingRows) : []  // no stale list when the daemon is off
         var rows = filtered(all)
-        func teamKey(_ r: Row) -> String? {
-            guard let t = r.bus?.team, !t.isEmpty else { return nil }
-            return "\(r.host ?? ""):\(t)"
-        }
         // Search shows every match; otherwise stale rows go after one fold line.
-        // Keep an agent-bus team out of the fold while any teammate is active.
-        let activeTeams = Set(rows.compactMap { !isStale($0.0) ? teamKey($0.0) : nil })
-        func isFoldedStale(_ r: Row) -> Bool {
-            guard isStale(r) else { return false }
-            if let k = teamKey(r), activeTeams.contains(k) { return false }
-            return true
-        }
+        let isFoldedStale = foldedStaleTest(rows.map { $0.0 })
         let stale = searchMode ? [] : rows.filter { isFoldedStale($0.0) }
         if !stale.isEmpty { rows = rows.filter { !isFoldedStale($0.0) } + (foldOpen ? stale : []) }
         let foldAt = rows.count - (foldOpen ? stale.count : 0)  // index of the fold line
@@ -2624,24 +2876,28 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             }
         }
         let remoteBusLines = remoteBusGroups.reduce(0) { $0 + 1 + $1.items.count }
-        let busNotice: BusNotice? = {
-            guard expanded && fresh, let n = snapshot?.bus_notice, Date().timeIntervalSince1970 - n.ts < 6 else { return nil }
-            return n
-        }()
-        let open = !all.isEmpty || !remoteBusGroups.isEmpty || searchMode || offer != nil || busNotice != nil
+        let keptNotice = expanded ? keptNotices.first?.notice : nil  // also when the daemon is off
+        let daemonNotice = expanded && fresh ? (snapshot?.bus_notice).flatMap {
+            Date().timeIntervalSince1970 - $0.ts < 6 ? $0 : nil
+        } : nil
+        let notices = [daemonNotice, keptNotice].compactMap { $0 }  // from the bottom line up
+        let open = !all.isEmpty || !remoteBusGroups.isEmpty || searchMode || offer != nil || !notices.isEmpty
         let barH: CGFloat = searchMode ? fs(30) : 0
         let leftIconsW: CGFloat = open ? fs(22) + (closableIdle.isEmpty ? 0 : fs(22)) : 0
         let width = open ? max(pillW + leftIconsW, listWidth) : pillW
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
         let closed = searchMode && chatQuery == query && query.count >= 2 ? closedResults : []
         let lines = rows.count + (stale.isEmpty ? 0 : 1) + remoteBusLines
-            + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1) + (busNotice == nil ? 0 : 1)
+            + (closed.isEmpty ? 0 : closed.count + 1) + (offer == nil ? 0 : 1)
+        let noticeH = CGFloat(notices.count) * rowHeight  // at the bottom: scrolling cannot hide it
         let teamExtra = CGFloat(teamStarts.count) * (teamOuterGap + teamInnerPad) * 2
         let docH = lines == 0 ? 0 : CGFloat(lines) * rowHeight + teamExtra + 6
-        // A long list stops at the screen's visible height; the rest scrolls.
-        let maxListH = max(rowHeight * 3, (screen?.visibleFrame.height ?? 800) - pillHeight - barH - 16)
+        // Stop at the space available below anchor.y so bottom notices never clamp frame.origin.y upward
+        // or shift visible session rows under the cursor.
+        let availBelowAnchor = screen.map { anchor.y - $0.visibleFrame.minY } ?? 800
+        let maxListH = max(rowHeight * 3, availBelowAnchor - pillHeight - barH - noticeH - 8)
         let listH = lines == 0 ? (searchMode ? 4 : 0) : min(docH, maxListH)
-        let height = pillHeight + barH + listH
+        let height = pillHeight + barH + noticeH + listH
         var frame = NSRect(x: anchor.x - width, y: anchor.y - height, width: width, height: height)
         if let screen = screen {
             frame.origin.x = max(screen.visibleFrame.minX, frame.origin.x)
@@ -2668,16 +2924,24 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             chatToggle.frame = NSRect(x: width - pad - fs(130), y: barY + 1, width: fs(56), height: fs(20))
             searchField.frame = NSRect(x: pad, y: barY, width: width - pad * 3 - fs(130), height: fs(24))
         }
+        // Place notices at the bottom of the panel (outside scroll) so appearing or expiring notices
+        // expand downward from anchor.y without shifting any session row under the cursor.
+        for (i, n) in notices.enumerated() {
+            let kept = keptNotice != nil && i == notices.count - 1
+            let v = NoticeView(notice: n, waiting: kept ? keptNotices.count - 1 : 0,
+                               frame: NSRect(x: 0, y: CGFloat(i) * rowHeight, width: width, height: rowHeight),
+                               onClick: !kept ? nil : { [weak self] in
+                                   guard let self = self, !self.keptNotices.isEmpty else { return }
+                                   self.keptNotices.removeFirst()
+                                   self.layout()
+                               })
+            root.addSubview(v)
+            closedViews.append(v)
+        }
         scroll.isHidden = lines == 0
-        scroll.frame = NSRect(x: 0, y: 0, width: width, height: listH)
+        scroll.frame = NSRect(x: 0, y: noticeH, width: width, height: listH)
         listView.frame = NSRect(x: 0, y: 0, width: width, height: max(docH, listH))
         var y: CGFloat = 2
-        if let n = busNotice {
-            let v = NoticeView(notice: n, frame: NSRect(x: 0, y: y, width: width, height: rowHeight))
-            listView.addSubview(v)
-            closedViews.append(v)
-            y += rowHeight
-        }
         if let o = offer {
             let v = ReopenLineView(count: o.sessions.count, ended: o.ended,
                                    frame: NSRect(x: 0, y: y, width: width, height: rowHeight),
@@ -2801,6 +3065,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             for item in group.items {
                 let v = RemoteBusRowView(item: item, frame: NSRect(x: 0, y: y, width: width, height: rowHeight))
                 listView.addSubview(v)
+                remoteBusViews.append(v)
                 closedViews.append(v)
                 y += rowHeight
             }
@@ -2829,6 +3094,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     func layoutBar() {
         rowViews.forEach { $0.removeFromSuperview() }
         rowViews = []
+        closedViews.forEach { $0.removeFromSuperview() }  // the notice lines are on root, over the bar
+        closedViews = []
+        remoteBusViews = []
+        highlightedRowView = nil
+        highlightedRemoteView = nil
         let vis = (NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
                    ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
         let h = pillHeight + rowHeight * 2
@@ -2873,7 +3143,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     /// Show a modal alert cleanly above the floating panel and hide any hover preview/info frames.
-    func runAlert(_ alert: NSAlert) -> NSApplication.ModalResponse {
+    /// onVisible runs once, when the dialog is on the screen.
+    func runAlert(_ alert: NSAlert, onVisible: (() -> Void)? = nil) -> NSApplication.ModalResponse {
         modalOpen = true
         outsideSince = nil
         hidePreview()
@@ -2882,11 +3153,13 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         alert.window.level = abovePanel
         NSApp.activate(ignoringOtherApps: true)
         // NSAlert.runModal() resets alert.window.level to .modalPanel (8), below .statusBar (25).
-        // Lift it back above the floating panel once the modal loop starts.
-        DispatchQueue.main.async {
+        // Lift it back above the floating panel once the modal loop starts. Not with DispatchQueue.main: a
+        // caller that runs in a main-queue block holds that queue until the dialog closes.
+        RunLoop.main.perform(inModes: [.modalPanel]) {
             guard alert.window.isVisible else { return }
             alert.window.level = abovePanel
             alert.window.makeKeyAndOrderFront(nil)
+            onVisible?()
         }
         let answer = alert.runModal()
         NSApp.deactivate()  // the keyboard goes back to the app that had it
@@ -2940,6 +3213,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
 
     /// The hotkey: open the list in search mode, also on another Space; again: close it.
     func hotkeyPressed() {
+        if fileDragMode || dropInFlight { return }
         if searchMode { collapse(); return }
         if !panel.isVisible || !panel.isOnActiveSpace {
             panel.collectionBehavior = [.ignoresCycle, .moveToActiveSpace]
@@ -3242,20 +3516,954 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
-    func sendRequest(_ action: String, _ session: String, extra: [String: Any] = [:]) {
-        try? FileManager.default.createDirectory(at: requestDir, withIntermediateDirectories: true)
-        let id = UUID().uuidString
-        var obj: [String: Any] = extra
-        obj["action"] = action
-        obj["session"] = session
-        obj["ts"] = Date().timeIntervalSince1970
-        guard let body = try? JSONSerialization.data(withJSONObject: obj) else { return }
-        let tmp = requestDir.appendingPathComponent(".\(id).tmp")
-        try? body.write(to: tmp)
-        try? FileManager.default.moveItem(at: tmp, to: requestDir.appendingPathComponent("\(id).json"))
+    @discardableResult
+    func sendRequest(_ action: String, _ session: String, extra: [String: Any] = [:]) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: requestDir, withIntermediateDirectories: true)
+            let id = UUID().uuidString
+            var obj: [String: Any] = extra
+            obj["action"] = action
+            obj["session"] = session
+            obj["ts"] = Date().timeIntervalSince1970
+            let body = try JSONSerialization.data(withJSONObject: obj)
+            let tmp = requestDir.appendingPathComponent(".\(id).tmp")
+            try body.write(to: tmp)
+            try FileManager.default.moveItem(at: tmp, to: requestDir.appendingPathComponent("\(id).json"))
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - File Drag & Drop (agent-bus)
+
+    func hasBusTargets() -> Bool {
+        // No bus_root: an older daemon still runs, and bus.py would refuse each send.
+        guard let snap = snapshot, fresh, snap.bus_available != false, usableBusRoot(snap.bus_root) else { return false }
+        if snap.rows.contains(where: { r in
+            guard let b = r.bus else { return false }
+            return b.dropAddress(host: r.host) != nil
+        }) { return true }
+        return snap.bus_remote?.contains(where: { $0.acceptsDrop }) ?? false
+    }
+
+    /// Lightweight type-only pasteboard check used during drag polling and hover.
+    /// Never calls `item.string(forType: .fileURL)` so lazy/promised pasteboard providers cannot
+    /// block the main thread before the user actually drops.
+    func pasteboardAdvertisesFilesOnly(_ pb: NSPasteboard) -> Bool {
+        guard pb.types?.contains(.fileURL) == true else { return false }
+        guard let items = pb.pasteboardItems, !items.isEmpty else { return false }
+        if items.count > 20 { return true }
+        for item in items {
+            if !item.types.contains(.fileURL) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func isValidFileDragPasteboard(_ pb: NSPasteboard) -> Bool {
+        let cc = pb.changeCount
+        if cc == lastCheckedDragChangeCount {
+            return lastCheckedDragValid
+        }
+        let valid = pasteboardAdvertisesFilesOnly(pb)
+        lastCheckedDragChangeCount = cc
+        lastCheckedDragValid = valid
+        return valid
+    }
+
+    func isSystemFileDrag() -> Bool {
+        guard hasBusTargets() else { return false }
+        let pb = NSPasteboard(name: .drag)
+        guard pb.changeCount != idleDragChangeCount else { return false }
+        return isValidFileDragPasteboard(pb)
+    }
+
+    func pollFileDrag() {
+        // A release and a new press between two polls: the count of presses shows it, the button state does not.
+        let presses = Self.pressCount()
+        let ownDrag = fileDragMode && dragPressCount == presses  // the new press started this file drag already
+        let graceNewPress = fileDragMode && dragReleaseGraceSince != nil && presses != dragPressCount
+        let newPress = (wasMouseDown && presses != polledPressCount && !ownDrag) || graceNewPress
+        polledPressCount = presses
+        if newPress && fileDragMode && !modalOpen && !dropInFlight {
+            endedDragSeq = dragSeq  // its rows are not frozen any more: refuse its late drop
+            endFileDrag(restore: true)
+        }
+        let down = (NSEvent.pressedMouseButtons & 1) != 0 && !newPress
+        if !down {
+            if wasMouseDown || graceNewPress {
+                wasMouseDown = false
+                // After a new press, the pasteboard can already hold its drag: only the count of the last poll is old.
+                idleDragChangeCount = newPress ? polledDragChangeCount : NSPasteboard(name: .drag).changeCount
+                lastCheckedDragChangeCount = -1
+                lastCheckedDragValid = false
+            }
+            if fileDragMode && !modalOpen && !dropInFlight {
+                if draggingOverPanel {
+                    let now = Date()
+                    if dragReleaseGraceSince == nil { dragReleaseGraceSince = now }
+                    if now.timeIntervalSince(dragReleaseGraceSince!) >= 0.25 {
+                        endedDragSeq = dragSeq
+                        endFileDrag(restore: true)
+                    }
+                } else {
+                    endFileDrag(restore: true)
+                }
+            }
+            return
+        }
+        dragReleaseGraceSince = nil
+        wasMouseDown = true
+        polledDragChangeCount = NSPasteboard(name: .drag).changeCount
+        if modalOpen || dropInFlight || animating { return }
+        if !fileDragMode {
+            // Check panel visibility and proximity halo BEFORE touching the drag pasteboard.
+            guard panel.isVisible else { return }
+            let halo = panel.frame.insetBy(dx: -dragExpandPx, dy: -dragExpandPx)
+            guard halo.contains(NSEvent.mouseLocation) else { return }
+            if isSystemFileDrag() {
+                beginFileDrag()
+            }
+        } else if draggingOverPanel && dragDropAllowed {
+            // Intentional spec: once expanded by a file drag, keep the panel expanded and frozen
+            // until drop or mouse release (do not collapse mid-drag when cursor briefly leaves).
+            autoScrollListDuringDrag()
+        }
+    }
+
+    func autoScrollListDuringDrag(at windowPoint: NSPoint? = nil) {
+        guard fileDragMode, draggingOverPanel, dragDropAllowed, expanded, !scroll.isHidden else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastDragAutoScrollAt) >= 0.06 else { return }
+        let docH = listView.bounds.height
+        let visRect = scroll.documentVisibleRect
+        let maxY = max(0, docH - visRect.height)
+        guard maxY > 0.5 else { return }
+        let winPt = windowPoint ?? panel.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let inScroll = scroll.convert(winPt, from: nil)
+        guard scroll.bounds.contains(inScroll) else { return }
+        let edgeZone = min(max(rowHeight * 1.5, 28), scroll.bounds.height * 0.25)
+        let distFromTop = scroll.isFlipped ? inScroll.y : (scroll.bounds.height - inScroll.y)
+        let distFromBottom = scroll.isFlipped ? (scroll.bounds.height - inScroll.y) : inScroll.y
+        let sign: CGFloat = listView.isFlipped ? 1 : -1
+        var delta: CGFloat = 0
+        if distFromBottom < edgeZone {
+            let factor = max(0.35, (edgeZone - distFromBottom) / edgeZone)
+            delta = sign * rowHeight * 0.9 * factor
+        } else if distFromTop < edgeZone {
+            let factor = max(0.35, (edgeZone - distFromTop) / edgeZone)
+            delta = -sign * rowHeight * 0.9 * factor
+        }
+        guard delta != 0 else { return }
+        let curY = visRect.origin.y
+        let nextY = min(maxY, max(0, curY + delta))
+        guard abs(nextY - curY) > 0.5 else { return }
+        lastDragAutoScrollAt = now
+        let prevRow = highlightedRowView
+        let prevRem = highlightedRemoteView
+        scroll.contentView.scroll(to: NSPoint(x: visRect.origin.x, y: nextY))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        _ = updateDropHighlight(at: winPt)
+        if highlightedRowView !== prevRow || highlightedRemoteView !== prevRem {
+            lastAutoScrollHighlightAt = continuousSeconds()
+            panel.displayIfNeeded()
+        }
+    }
+
+    func hasFoldedBusTargets() -> Bool {
+        guard !foldOpen, !searchMode, let snap = snapshot, fresh else { return false }
+        let rows = rowsWithPendingPins(snap.rows)
+        let folded = foldedStaleTest(rows)
+        return rows.contains(where: { r in
+            guard folded(r), let b = r.bus else { return false }
+            return b.dropAddress(host: r.host) != nil
+        })
+    }
+
+    func beginFileDrag() {
+        guard !fileDragMode else { return }
+        dragInitialState = DragInitialState(expanded: expanded, searchMode: searchMode,
+                                            foldOpen: foldOpen, docked: docked)
+        dragPressCount = Self.pressCount()
+        stopIntent()
+        stopBlinks()
+        hidePreview()
+        hoverBlocked = false
+        let needExpand = !expanded
+        let needUnfold = hasFoldedBusTargets()
+        if needExpand { expanded = true }
+        if needUnfold { foldOpen = true }
+        if needExpand || needUnfold {
+            layout()
+        }
+        fileDragMode = true
+        root.layer?.borderWidth = 1.5
+        root.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        redrawForFileDrag()
+    }
+
+    func redrawForFileDrag() {
+        for v in rowViews { v.needsDisplay = true }
+        for v in remoteBusViews { v.needsDisplay = true }
+        foldView?.needsDisplay = true
+        listView.needsDisplay = true
+        teamOverlay.needsDisplay = true
+        pill.needsDisplay = true
+    }
+
+    func clearDropHighlight() {
+        if let rv = highlightedRowView {
+            rv.dropHighlight = false
+            rv.needsDisplay = true
+            highlightedRowView = nil
+        }
+        if let rbv = highlightedRemoteView {
+            rbv.dropHighlight = false
+            rbv.needsDisplay = true
+            highlightedRemoteView = nil
+        }
+    }
+
+    func usableBusRoot(_ root: String?) -> Bool { root?.hasPrefix("/") == true }
+
+    func dropTarget(at windowPoint: NSPoint) -> DropTarget? {
+        guard expanded, usableBusRoot(layoutBusRoot) else { return nil }
+        let inScroll = scroll.convert(windowPoint, from: nil)
+        guard scroll.bounds.contains(inScroll) else { return nil }
+        let p = listView.convert(windowPoint, from: nil)
+        for rv in rowViews where rv.frame.contains(p) {
+            guard let addr = rv.dropTargetAddress else { return nil }
+            let isLocal = rv.row.host == nil
+            let rMeta: [String: String]? = isLocal ? nil : rv.row.bus?.remote_presence.map { rp in
+                [
+                    "kind": rp.kind,
+                    "role": rp.role,
+                    "lead": rp.lead ?? "",
+                    "cwd": rp.cwd ?? "",
+                ]
+            }
+            return DropTarget(
+                address: addr,
+                displayName: rv.row.name,
+                session: rv.row.session,
+                agent: isLocal ? rv.row.agent : nil,
+                nativeId: isLocal ? rv.row.bus?.native_id : nil,
+                remoteMeta: rMeta,
+                isLocal: isLocal,
+                busRoot: layoutBusRoot,
+                rowView: rv,
+                remoteView: nil
+            )
+        }
+        for rbv in remoteBusViews where rbv.frame.contains(p) {
+            guard rbv.item.acceptsDrop else { return nil }
+            let addr = "\(rbv.item.device)/\(rbv.item.address)"
+            let rMeta: [String: String] = [
+                "kind": rbv.item.kind,
+                "role": rbv.item.role,
+                "lead": rbv.item.lead ?? "",
+                "cwd": rbv.item.cwd ?? "",
+            ]
+            return DropTarget(
+                address: addr,
+                displayName: addr,
+                session: "",
+                agent: nil,
+                nativeId: nil,
+                remoteMeta: rMeta,
+                isLocal: false,
+                busRoot: layoutBusRoot,
+                rowView: nil,
+                remoteView: rbv
+            )
+        }
+        return nil
+    }
+
+    func updateDropHighlight(at windowPoint: NSPoint) -> NSDragOperation {
+        let target = dropTarget(at: windowPoint)
+        if target?.rowView !== highlightedRowView || target?.remoteView !== highlightedRemoteView {
+            clearDropHighlight()
+            if let rv = target?.rowView {
+                rv.dropHighlight = true
+                rv.needsDisplay = true
+                highlightedRowView = rv
+            } else if let rbv = target?.remoteView {
+                rbv.dropHighlight = true
+                rbv.needsDisplay = true
+                highlightedRemoteView = rbv
+            }
+        }
+        return target != nil ? .copy : []
+    }
+
+    func dragAllowsCopy(_ sender: NSDraggingInfo) -> Bool {
+        sender.draggingSourceOperationMask.contains(.copy)
+    }
+
+    func adoptDragSequenceIfNeeded(_ seq: Int, pasteboard: NSPasteboard) {
+        if fileDragMode && seq != dragSeq {
+            // A distinct drag sequence arrived (for example during the 250 ms release grace of the previous drag):
+            // refresh press and pasteboard baselines so pollFileDrag tracks the new drag instead of ending it.
+            dragPressCount = Self.pressCount()
+            polledPressCount = dragPressCount
+            wasMouseDown = (NSEvent.pressedMouseButtons & 1) != 0
+            polledDragChangeCount = pasteboard.changeCount
+        }
+        dragSeq = seq
+    }
+
+    func handleDragEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !dropInFlight && !modalOpen else { clearDropHighlight(); return [] }
+        let seq = sender.draggingSequenceNumber
+        guard seq != endedDragSeq else { dragDropAllowed = false; clearDropHighlight(); return [] }
+        guard hasBusTargets() else { dragDropAllowed = false; return [] }
+        guard isValidFileDragPasteboard(sender.draggingPasteboard) else {
+            dragDropAllowed = false
+            clearDropHighlight()
+            return []
+        }
+        adoptDragSequenceIfNeeded(seq, pasteboard: sender.draggingPasteboard)
+        draggingOverPanel = true
+        dragReleaseGraceSince = nil
+        if !fileDragMode { beginFileDrag() }
+        guard dragAllowsCopy(sender) else {
+            dragDropAllowed = false
+            clearDropHighlight()
+            return []
+        }
+        dragDropAllowed = true
+        return updateDropHighlight(at: sender.draggingLocation)
+    }
+
+    func handleDragUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !dropInFlight && !modalOpen else { clearDropHighlight(); return [] }
+        guard fileDragMode else { return handleDragEntered(sender) }
+        let seq = sender.draggingSequenceNumber
+        guard seq != endedDragSeq else { dragDropAllowed = false; clearDropHighlight(); return [] }
+        draggingOverPanel = true
+        dragReleaseGraceSince = nil
+        guard dragAllowsCopy(sender), isValidFileDragPasteboard(sender.draggingPasteboard) else {
+            dragDropAllowed = false
+            clearDropHighlight()
+            return []
+        }
+        adoptDragSequenceIfNeeded(seq, pasteboard: sender.draggingPasteboard)
+        dragDropAllowed = true
+        autoScrollListDuringDrag(at: sender.draggingLocation)
+        return updateDropHighlight(at: sender.draggingLocation)
+    }
+
+    func handleDragExited(_ sender: NSDraggingInfo?) {
+        if let s = sender, fileDragMode, s.draggingSequenceNumber != dragSeq { return }
+        draggingOverPanel = false
+        dragDropAllowed = false
+        clearDropHighlight()
+    }
+
+    /// Capture independent file URL values while the drag session is still active, bounded by a
+    /// short timeout so a stalled lazy pasteboard provider cannot freeze the panel permanently.
+    enum BoundedURLRead {
+        case ok([URL])
+        case invalid
+        case timedOut
+    }
+
+    func captureDroppedFileURLsBounded(_ items: [NSPasteboardItem], timeoutSeconds: Double = 2.0) -> BoundedURLRead {
+        let sem = DispatchSemaphore(value: 0)
+        var result: BoundedURLRead = .invalid
+        DispatchQueue.global(qos: .userInitiated).async {
+            var urls: [URL] = []
+            urls.reserveCapacity(items.count)
+            for item in items {
+                guard let raw = item.string(forType: .fileURL),
+                      let url = URL(string: raw),
+                      isLocalFileURL(url) else {
+                    result = .invalid
+                    sem.signal()
+                    return
+                }
+                urls.append(url)
+            }
+            result = .ok(urls)
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            return .timedOut
+        }
+        return result
+    }
+
+    /// A confirm dialog that is visible only this long after the drop has no Return key for Send: by then the
+    /// user can be typing in another app. The time includes the opening of the dialog itself.
+    static let promptDropSeconds = 0.4
+
+    static func pressCount() -> UInt32 {
+        CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+    }
+
+    /// When the button was released, in continuousSeconds: a busy main thread gets the drop later than that.
+    func releaseTime() -> Double {
+        // A click after the drop: its release is not the drop, so the drop is of unknown age. Treat it as old.
+        guard Self.pressCount() == dragPressCount else { return -.infinity }
+        let now = continuousSeconds()
+        let up = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseUp)
+        let down = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+        // Else the system did not record the release of this drag yet: it is now.
+        return up >= 0 && up < down ? now - up : now
+    }
+
+    func handlePerformDrop(_ sender: NSDraggingInfo) -> Bool {
+        let droppedAt = releaseTime()
+        guard !dropInFlight && !modalOpen else {
+            dragDropAllowed = false
+            clearDropHighlight()
+            return false
+        }
+        guard sender.draggingSequenceNumber != endedDragSeq else {
+            dragDropAllowed = false
+            clearDropHighlight()
+            setLocalNotice("Nothing sent: the drop arrived too late. Drop the files again.")
+            layout()
+            return false
+        }
+        guard dragAllowsCopy(sender),
+              let target = dropTarget(at: sender.draggingLocation) else {
+            dragDropAllowed = false
+            clearDropHighlight()
+            return false
+        }
+        let matchesHighlight = (target.rowView != nil && target.rowView === highlightedRowView)
+            || (target.remoteView != nil && target.remoteView === highlightedRemoteView)
+        guard matchesHighlight, continuousSeconds() - lastAutoScrollHighlightAt >= 0.12 else {
+            draggingOverPanel = false
+            dragDropAllowed = false
+            clearDropHighlight()
+            setLocalNotice("Nothing sent: the list moved under the cursor. Drop the files again.")
+            endFileDrag(restore: true)
+            return false
+        }
+        let pb = sender.draggingPasteboard
+        guard pb.types?.contains(.fileURL) == true,
+              let items = pb.pasteboardItems, !items.isEmpty else {
+            dragDropAllowed = false
+            clearDropHighlight()
+            return false
+        }
+        if items.count > 20 {
+            dropInFlight = true
+            draggingOverPanel = false
+            dragDropAllowed = false
+            clearDropHighlight()
+            prepareAndConfirmDrop(urls: [], target: target, droppedAt: droppedAt, tooManyCount: items.count)
+            return true
+        }
+        for item in items {
+            if !item.types.contains(.fileURL) {
+                dragDropAllowed = false
+                clearDropHighlight()
+                return false
+            }
+        }
+        // Capture independent URL values BEFORE returning from performDragOperation so lazy drag
+        // providers cannot release their data or be overwritten by a subsequent drag, while bounding
+        // the wait so an unresponsive provider cannot hang the panel.
+        switch captureDroppedFileURLsBounded(items) {
+        case .ok(let urls):
+            guard !urls.isEmpty else {
+                dragDropAllowed = false
+                clearDropHighlight()
+                return false
+            }
+            dropInFlight = true
+            draggingOverPanel = false
+            dragDropAllowed = false
+            clearDropHighlight()
+            prepareAndConfirmDrop(urls: urls, target: target, droppedAt: droppedAt)
+            return true
+        case .invalid:
+            dragDropAllowed = false
+            clearDropHighlight()
+            return false
+        case .timedOut:
+            draggingOverPanel = false
+            dragDropAllowed = false
+            clearDropHighlight()
+            let msg = "Timed out reading dropped files from the source app; try again."
+            setLocalNotice(msg)
+            postMacNotification(title: "agent-bus file send timed out", message: msg)
+            endFileDrag(restore: true)
+            return false
+        }
+    }
+
+    func handleDragEnded(_ sender: NSDraggingInfo) {
+        if fileDragMode && sender.draggingSequenceNumber != dragSeq { return }
+        draggingOverPanel = false
+        dragDropAllowed = false
+        if !dropInFlight && !modalOpen && fileDragMode {
+            endFileDrag(restore: true)
+        }
+    }
+
+    struct PreparedDrop {
+        let tooManyCount: Int?
+        let sizeOverflow: Bool
+        let missing: [String]
+        let folders: [String]
+        let originalPaths: [String]
+        let resolvedPaths: [String]
+        let approvedIds: [[NSNumber]]
+        let fileLines: [String]
+        let totalBytes: Int64
+    }
+
+    /// Inspect dropped file metadata (filePathURL, realpath, stat, size) off the main thread under
+    /// a bounded timeout so unresponsive network volumes never block or wedge the panel.
+    func prepareAndConfirmDrop(urls: [URL], target: DropTarget, droppedAt: Double, tooManyCount: Int? = nil) {
+        dropPrepToken += 1
+        let token = dropPrepToken
+        if let overCount = tooManyCount ?? (urls.count > 20 ? urls.count : nil) {
+            let prep = PreparedDrop(tooManyCount: overCount, sizeOverflow: false,
+                                    missing: [], folders: [], originalPaths: [],
+                                    resolvedPaths: [], approvedIds: [], fileLines: [], totalBytes: 0)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.dropInFlight, self.dropPrepToken == token else { return }
+                self.dropPrepToken += 1
+                self.confirmAndSendDrop(prep: prep, target: target, droppedAt: droppedAt)
+            }
+            return
+        }
+        // Bounded 5 s deadline covering filePathURL / realpath / stat I/O.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            guard let self = self, self.dropInFlight, self.dropPrepToken == token, !self.modalOpen else { return }
+            self.dropPrepToken += 1
+            self.dropInFlight = false
+            let msg = "Timed out reading dropped file metadata; check the volume and try again."
+            self.setLocalNotice(msg)
+            self.postMacNotification(title: "agent-bus file send timed out", message: msg)
+            self.endFileDrag(restore: true)
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fm = FileManager.default
+            var folders: [String] = []
+            var missing: [String] = []
+            var originalPaths: [String] = []
+            var resolvedPaths: [String] = []
+            var approvedIds: [[NSNumber]] = []
+            var fileLines: [String] = []
+            var totalBytes: Int64 = 0
+            var sizeOverflow = false
+            for rawURL in urls {
+                let u = (rawURL as NSURL).filePathURL ?? rawURL
+                guard isLocalFileURL(u), !u.path.isEmpty, let real = resolveRealPath(u.path) else {
+                    missing.append(u.lastPathComponent.isEmpty ? rawURL.absoluteString : u.lastPathComponent)
+                    continue
+                }
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: real, isDirectory: &isDir), isDir.boolValue {
+                    folders.append((real as NSString).lastPathComponent)
+                    continue
+                }
+                guard let fid = fileIdentity(real) else {
+                    missing.append(u.lastPathComponent)
+                    continue
+                }
+                let sz = fid[2].int64Value
+                let (nextTotal, overflow) = totalBytes.addingReportingOverflow(sz)
+                if sz < 0 || overflow {
+                    sizeOverflow = true
+                    break
+                }
+                totalBytes = nextTotal
+                originalPaths.append(u.path)
+                resolvedPaths.append(real)
+                approvedIds.append(fid)
+                let realDisp = escapeDisplayPath(shortHomePath(real))
+                let origNorm = (u.path as NSString).standardizingPath
+                if origNorm != real && (u.lastPathComponent != (real as NSString).lastPathComponent) {
+                    fileLines.append("• \(escapeDisplayPath(u.lastPathComponent)) → \(realDisp) (\(formatBytes(sz)))")
+                } else {
+                    fileLines.append("• \(realDisp) (\(formatBytes(sz)))")
+                }
+            }
+            let prep = PreparedDrop(
+                tooManyCount: nil,
+                sizeOverflow: sizeOverflow,
+                missing: missing,
+                folders: folders,
+                originalPaths: originalPaths,
+                resolvedPaths: resolvedPaths,
+                approvedIds: approvedIds,
+                fileLines: fileLines,
+                totalBytes: totalBytes
+            )
+            DispatchQueue.main.async {
+                guard let self = self, self.dropInFlight, self.dropPrepToken == token else { return }
+                self.dropPrepToken += 1
+                self.confirmAndSendDrop(prep: prep, target: target, droppedAt: droppedAt)
+            }
+        }
+    }
+
+    func confirmAndSendDrop(prep: PreparedDrop, target: DropTarget, droppedAt: Double) {
+        defer {
+            dropInFlight = false
+            endFileDrag(restore: true)
+        }
+        if let count = prep.tooManyCount {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Too many files (\(count))"
+            alert.informativeText = "agent-bus allows at most 20 files in one message. Send an archive instead."
+            alert.addButton(withTitle: "OK")
+            _ = runAlert(alert)
+            return
+        }
+        if prep.sizeOverflow {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Files are too large"
+            alert.informativeText = "Combined file size exceeds the supported limit."
+            alert.addButton(withTitle: "OK")
+            _ = runAlert(alert)
+            return
+        }
+        if !prep.missing.isEmpty {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Cannot read file"
+            alert.informativeText = "File not found or broken symlink: \(prep.missing[0])."
+            alert.addButton(withTitle: "OK")
+            _ = runAlert(alert)
+            return
+        }
+        if !prep.folders.isEmpty {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Cannot send folders"
+            alert.informativeText = "agent-bus sends single files only (found folder: \(prep.folders[0])). "
+                + "Compress it to a .zip archive first."
+            alert.addButton(withTitle: "OK")
+            _ = runAlert(alert)
+            return
+        }
+        let originalPaths = prep.originalPaths
+        let resolvedPaths = prep.resolvedPaths
+        let approvedIds = prep.approvedIds
+        let fileLines = prep.fileLines
+        let totalBytes = prep.totalBytes
+        let firstName = escapeDisplayPath((resolvedPaths[0] as NSString).lastPathComponent)
+        let summary = resolvedPaths.count == 1
+            ? "“\(firstName)” (\(formatBytes(totalBytes)))"
+            : "\(resolvedPaths.count) files (\(formatBytes(totalBytes)))"
+        let alert = NSAlert()
+        alert.messageText = "Send \(summary) to \(target.address)?"
+        // The row's name can come from a remote host: escaped, short, and on its own line after the address.
+        let rowLine = target.displayName == target.address
+            ? "" : "\nSession name: “\(escapeDisplayPath(String(target.displayName.prefix(80))))”"
+        if target.isLocal {
+            alert.informativeText = "Target: \(target.address)\(rowLine)"
+        } else {
+            alert.informativeText = "Target: \(target.address) [remote address]\(rowLine)\n"
+                + "Remote sends route by address, not session ID. If another session takes \(target.address) before sync finishes, it will receive these files."
+        }
+        let accW: CGFloat = 380
+        let listH: CGFloat = min(180, max(48, CGFloat(fileLines.count) * 18 + 12))
+        let noteH: CGFloat = 24
+        let gap: CGFloat = 8
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: accW, height: listH + gap + noteH))
+        let fileScroll = NSScrollView(frame: NSRect(x: 0, y: noteH + gap, width: accW, height: listH))
+        fileScroll.borderType = .bezelBorder
+        fileScroll.hasVerticalScroller = true
+        fileScroll.autohidesScrollers = true
+        let fileText = NSTextView(frame: NSRect(x: 0, y: 0, width: accW - 2, height: listH - 2))
+        fileText.isEditable = false
+        fileText.isSelectable = true
+        fileText.drawsBackground = true
+        fileText.backgroundColor = .textBackgroundColor
+        fileText.font = NSFont.systemFont(ofSize: 11.5)
+        fileText.textColor = .labelColor
+        fileText.textContainerInset = NSSize(width: 4, height: 4)
+        fileText.isVerticallyResizable = true
+        fileText.isHorizontallyResizable = false
+        fileText.autoresizingMask = [.width]
+        fileText.textContainer?.widthTracksTextView = true
+        fileText.textContainer?.containerSize = NSSize(width: accW - 20, height: CGFloat.greatestFiniteMagnitude)
+        fileText.string = fileLines.joined(separator: "\n")
+        fileScroll.documentView = fileText
+        accessory.addSubview(fileScroll)
+        let noteField = NSTextField(frame: NSRect(x: 0, y: 0, width: accW, height: noteH))
+        noteField.placeholderString = "Optional note (leave blank for default)"
+        accessory.addSubview(noteField)
+        alert.accessoryView = accessory
+        let sendBtn = alert.addButton(withTitle: "Send")
+        sendBtn.keyEquivalent = ""  // Return confirms (default Yes) from the moment that the dialog is visible
+        let cancelBtn = alert.addButton(withTitle: "Cancel")
+        cancelBtn.keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = noteField
+        var note = ""
+        var firstShow = true
+        while true {
+            let isFirst = firstShow
+            firstShow = false
+            let answer = runAlert(alert) {
+                // Unless the initial dialog came late: then Send needs a click.
+                if !isFirst || continuousSeconds() - droppedAt < Self.promptDropSeconds {
+                    sendBtn.keyEquivalent = "\r"
+                } else {
+                    sendBtn.keyEquivalent = ""
+                }
+            }
+            guard answer == .alertFirstButtonReturn else { return }
+            note = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let noteLen = note.unicodeScalars.count
+            if noteLen <= 3000 { break }
+            let warn = NSAlert()
+            warn.alertStyle = .warning
+            warn.messageText = "Note is too long (\(noteLen) > 3,000 characters)"
+            warn.informativeText = "Shorten the note and click Send again."
+            warn.addButton(withTitle: "OK")
+            _ = runAlert(warn)
+        }
+        var payload: [String: Any] = [
+            "action": "bus_send_file",
+            "session": target.session,
+            "to": target.address,
+            "expected_bus_root": target.busRoot ?? "",
+            "paths": originalPaths,
+            "approved_real": resolvedPaths,
+            "approved_ids": approvedIds,
+        ]
+        if !note.isEmpty { payload["note"] = note }
+        if target.isLocal {
+            if let agent = target.agent { payload["agent"] = agent }
+            if let nid = target.nativeId { payload["native_id"] = nid }
+        } else if let rm = target.remoteMeta {
+            payload["expected_remote"] = rm
+        }
+        dispatchConfirmedFileSend(payload)
+    }
+
+    /// The result line of a file send (keptNotices).
+    func setLocalNotice(_ text: String, ok: Bool = false) {
+        keptNotices.append((BusNotice(text: text, ok: ok, ts: Date().timeIntervalSince1970), nil))
+    }
+
+    func postMacNotification(title: String, message: String) {
+        func asLit(_ s: String) -> String {
+            var out = "\""
+            for scalar in s.unicodeScalars {
+                if scalar.value < 0x20 || scalar.value == 0x7F {
+                    out += " "
+                } else if scalar.value == 0x5C {
+                    out += "\\\\"
+                } else if scalar.value == 0x22 {
+                    out += "\\\""
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+            out += "\""
+            return out
+        }
+        let script = "display notification \(asLit(message)) with title \(asLit(title))\n"
+        guard let data = script.data(using: .utf8) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-"]
+            let inPipe = Pipe()
+            p.standardInput = inPipe
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            do {
+                try p.run()
+                try inPipe.fileHandleForWriting.write(contentsOf: data)
+                try? inPipe.fileHandleForWriting.close()
+                p.waitUntilExit()
+            } catch {
+                try? inPipe.fileHandleForWriting.close()
+            }
+        }
+    }
+
+    /// Execute a GUI-confirmed file send directly over a private stdin pipe to `agent_hover.bus`
+    /// (never via the shared requests/ folder, which other local processes can write to).
+    func dispatchConfirmedFileSend(_ payload: [String: Any]) {
+        // Several sends can run at the same time: each message names its own (bus.py does it for its messages).
+        let sentPaths = payload["paths"] as? [String] ?? []
+        let clock = DateFormatter()
+        clock.dateFormat = "HH:mm:ss"
+        let first = URL(fileURLWithPath: sentPaths.first ?? "?", isDirectory: false)
+            .pathComponents
+            .filter { $0 != "/" }
+            .suffix(2)
+            .map { escapeDisplayPath($0) }
+        let more = sentPaths.count > 1 ? " + \(sentPaths.count - 1) more" : ""
+        let to = escapeDisplayPath(payload["to"] as? String ?? "?")
+        let sendLabel = "[\(clock.string(from: Date()))] \(first.joined(separator: "/"))\(more) → \(to)"
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            let msg = "\(sendLabel): failed to encode the file-send request."
+            setLocalNotice(msg)
+            postMacNotification(title: "agent-bus file send failed", message: msg)
+            layout()
+            return
+        }
+        let py = searchPython
+        let cwd = projectRoot
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let p = Process()
+            p.executableURL = py
+            p.arguments = ["-m", "agent_hover.bus", "--send-file-stdin"]
+            p.currentDirectoryURL = cwd
+            // Strip inherited agent-session env vars (in case the panel was started by an agent shell)
+            // while keeping kernel parent-process verification inside agent-bus intact.
+            var childEnv = ProcessInfo.processInfo.environment
+            for k in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "CODEX_SANDBOX",
+                      "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS"] {
+                childEnv.removeValue(forKey: k)
+            }
+            p.environment = childEnv
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            p.standardInput = inPipe
+            p.standardOutput = outPipe
+            p.standardError = FileHandle.nullDevice
+            do {
+                try p.run()
+            } catch {
+                let msg = "\(sendLabel): could not start the agent-bus file sender: \(error.localizedDescription)"
+                self?.postMacNotification(title: "agent-bus file send failed", message: msg)
+                DispatchQueue.main.async {
+                    self?.setLocalNotice(msg)
+                    self?.layout()
+                }
+                return
+            }
+            // Bound outer helper lifetime (including stdin write and stdout read; inner Python timeout is 60 s)
+            // so a wedged AGENT_BUS_DIR mount or stuck startup cannot block pipe I/O without user feedback.
+            let doneSem = DispatchSemaphore(value: 0)
+            var outData = Data()
+            var writeErr: Error?
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ioGroup = DispatchGroup()
+                var localWriteErr: Error?
+                ioGroup.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try inPipe.fileHandleForWriting.write(contentsOf: body)
+                    } catch {
+                        localWriteErr = error
+                    }
+                    try? inPipe.fileHandleForWriting.close()
+                    ioGroup.leave()
+                }
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                ioGroup.wait()
+                outData = data
+                writeErr = localWriteErr
+                doneSem.signal()
+            }
+            if doneSem.wait(timeout: .now() + 70.0) == .timedOut {
+                let pid = p.processIdentifier
+                if pid > 1 {
+                    if kill(-pid, SIGTERM) != 0 && p.isRunning {
+                        p.terminate()
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+                        if kill(-pid, 0) == 0 {
+                            _ = kill(-pid, SIGKILL)
+                        } else if p.isRunning {
+                            _ = kill(pid, SIGKILL)
+                        }
+                    }
+                }
+                let msg = "\(sendLabel): timed out waiting for the file sender; check `bus file ls` before retrying"
+                self?.postMacNotification(title: "agent-bus file send uncertain", message: msg)
+                DispatchQueue.main.async {
+                    self?.setLocalNotice(msg, ok: false)
+                    self?.layout()
+                }
+                return
+            }
+            var noticeText = "\(sendLabel): uncertain send outcome; check `bus file ls` before retrying"
+            var noticeOk = false
+            var pythonNotified = false
+            var noticeTitle = "agent-bus file send uncertain"
+            if let obj = try? JSONSerialization.jsonObject(with: outData) as? [String: Any],
+               let msg = obj["message"] as? String, !msg.isEmpty {
+                let status = obj["status"] as? String ?? ""
+                let okFlag = obj["ok"] as? Bool ?? false
+                noticeText = msg
+                noticeOk = okFlag && status != "queued_warning"
+                noticeTitle = okFlag ? "agent-bus file sent or queued" : status == "error" ? "agent-bus file send failed" : noticeTitle
+                pythonNotified = obj["notified"] as? Bool ?? false
+            } else if let err = writeErr {
+                noticeText = "\(sendLabel): file sender closed pipe early (\(err.localizedDescription)); check `bus file ls` before retrying"
+            }
+            if !pythonNotified {
+                self?.postMacNotification(title: noticeTitle, message: noticeText)
+            }
+            DispatchQueue.main.async {
+                self?.setLocalNotice(noticeText, ok: noticeOk)
+                self?.layout()
+            }
+        }
+    }
+
+    func endFileDrag(restore: Bool) {
+        fileDragMode = false
+        draggingOverPanel = false
+        dragDropAllowed = false
+        dragReleaseGraceSince = nil
+        clearDropHighlight()
+        root.layer?.borderWidth = 0
+        if (NSEvent.pressedMouseButtons & 1) == 0 {
+            idleDragChangeCount = NSPasteboard(name: .drag).changeCount
+        }
+        lastCheckedDragChangeCount = -1
+        lastCheckedDragValid = false
+        var restoreSearchFocus = false
+        if restore, let initState = dragInitialState {
+            docked = initState.docked
+            foldOpen = initState.foldOpen
+            if !initState.expanded && !alwaysExpanded {
+                if searchMode && !initState.searchMode { endSearch() }
+                expanded = false
+                order = [:]
+                watchTimer?.invalidate()
+                watchTimer = nil
+            } else {
+                expanded = initState.expanded || alwaysExpanded
+                if initState.searchMode {
+                    searchMode = true
+                    panel.allowKey = true
+                    restoreSearchFocus = true
+                }
+                if expanded && watchTimer == nil {
+                    watchTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+                        self?.checkOutside()
+                    }
+                }
+            }
+        }
+        dragInitialState = nil
+        refresh()
+        if restoreSearchFocus && searchMode {
+            panel.makeKey()
+            panel.makeFirstResponder(searchField)
+        }
+        if !expanded {
+            hoverBlocked = panel.frame.contains(NSEvent.mouseLocation)
+        }
     }
 }
 
+signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let controller = Controller()
