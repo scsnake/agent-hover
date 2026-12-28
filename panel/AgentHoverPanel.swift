@@ -23,6 +23,8 @@
 // Hover a row: a pin icon (pin / unpin), an eye-slash icon (hide now: buried until its state
 // changes), and a close icon (×) on local done/idle/ended rows (with confirm dialog) at the end of
 // the row; right-click shows the same as a menu, and the header has a bulk close-idle icon.
+// Drag a local row to another row (agent-bus): that session becomes a worker of the other row's team. A
+// target with no team becomes its lead first. A label at the cursor tells the result before the release.
 // Hotkey (panel.hotkey, default ctrl+opt+space): open the list in search mode from anywhere.
 // Stale tabs (done or idle for more than panel.fold_idle_h hours) fold into one line at the end.
 //
@@ -106,6 +108,7 @@ struct Row: Decodable {
     let focused: Bool
     let question: String?  // what a waiting agent asks (older daemons do not send it)
     let cwd: String?       // the agent's folder (older daemons do not send it)
+    let agent_session: String?  // the agent's own session ID (local rows): a row drop names it
     var pinned: Bool?      // pinned in the panel: never parked
     let hidden: Bool?      // hidden by hand in the panel: buried until its state changes
     let model: String?     // the model from the agent's transcript, e.g. "gpt-5.6-sol (openai)"
@@ -143,6 +146,7 @@ struct BusInfo: Decodable {
     let session_verified: Bool? // true only when matched by (agent, agent_session), not term_slot fallback
     let device: String?    // remote host's agent-bus device_id (for SSH remote rows)
     let scope: String?     // "windows": the bus of a Windows PC, not the one in its WSL
+    let join_lead: String? // SSH remote rows: the lead that a local session gets by a drop on this row
     let remote_presence: RemotePresence?  // matching local bus.db remote_sessions metadata
     let label: String?
     let tasks: Int?        // total open bus tasks naming this node
@@ -219,6 +223,7 @@ struct BusRemoteSession: Decodable {
     let cwd: String?
     let state: String?
     let updated_at: Double?
+    let join_lead: String?  // the lead that a local session gets by a drop on this row
 
     var acceptsDrop: Bool { !kind.isEmpty && !role.isEmpty }  // bus.py refuses a send without them
 }
@@ -241,6 +246,7 @@ struct Snapshot: Decodable {
     let rows: [Row]
     let reopen: ReopenOffer?
     let bus_leads: [String]?           // live agent-bus orchestrator names (bus.py)
+    let bus_lead_bindings: [String: [String]]?  // live local lead name -> [agent, session ID]
     let bus_team_names: [String: String]?  // live orchestrator name -> custom team name
     let bus_available: Bool?           // true when the local `bus` CLI is installed
     let bus_root: String?              // the agent-bus folder that the daemon reads; a file send must use the same one
@@ -260,6 +266,7 @@ var dockPx: CGFloat = 4  // the dock zone: the drag pushes the panel this far pa
 var dockDelayMs: Double = 500  // a drag must stay in the dock zone this long before a release docks
 var magnetPx: CGFloat = 24  // a dragged panel this close to a screen edge snaps flush to it; 0: off
 var dragExpandPx: CGFloat = 120  // proximity around collapsed pill/bar that expands panel during a file drag
+var rowDragMode = false  // true while a row is dragged to another row: freezes rows, disables hover
 var fileDragMode = false  // true during an active file drag: freezes rows, disables hover/click/menus
 func fs(_ base: CGFloat) -> CGFloat { (base * fontSize / 12).rounded() }
 var pillHeight: CGFloat { fs(26) }
@@ -552,7 +559,7 @@ final class ReopenLineView: NSView {
 
     /// As in RowView: read at draw time, since the views are rebuilt each second.
     private var cursor: NSPoint? {
-        if fileDragMode { return nil }
+        if fileDragMode || rowDragMode { return nil }
         guard let w = window else { return nil }
         let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
         return bounds.contains(p) ? p : nil
@@ -972,6 +979,7 @@ final class RowView: NSView {
     var onBusRemove: ((Row) -> Void)?
     var onBusLead: ((Row) -> Void)?
     var onBusJoin: ((Row, String) -> Void)?
+    var onRowDrag: ((RowView, NSPoint) -> Bool)?  // tracks the mouse until its release; false: it was a click
     weak var menuDelegate: NSMenuDelegate?
     var busLeads: [String] = []
     var busTeamNames: [String: String] = [:]
@@ -982,6 +990,7 @@ final class RowView: NSView {
     var blinkOff = false  // the limit-over blink, off phase: the agent mark is not drawn
     var teamRole: TeamRole = .none
     var dropHighlight = false
+    var rowDropDisabled = false  // during a row drag: this row is not a target
     var dropTargetAddress: String? {
         guard let b = row.bus else { return nil }
         return b.dropAddress(host: row.host)
@@ -1007,7 +1016,7 @@ final class RowView: NSView {
     /// The cursor in this view, or nil. Read at draw time: the rows are rebuilt each second, and
     /// a new view gets no mouseEntered for a cursor that is already on it.
     private var cursor: NSPoint? {
-        if fileDragMode { return nil }
+        if fileDragMode || rowDragMode { return nil }
         guard let w = window else { return nil }
         let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
         return bounds.contains(p) ? p : nil
@@ -1023,7 +1032,7 @@ final class RowView: NSView {
             onHide?(row)
         } else if let close = icons.close, close.contains(p) {
             onClose?(row)
-        } else {
+        } else if onRowDrag?(self, event.locationInWindow) != true {
             onClick(row)
         }
     }
@@ -1218,7 +1227,7 @@ final class RowView: NSView {
             let radius: CGFloat = inTeam ? 4 : 5
             NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: 1), xRadius: radius, yRadius: radius).fill()
         }
-        let nonDroppable = fileDragMode && dropTargetAddress == nil
+        let nonDroppable = rowDragMode ? rowDropDisabled : fileDragMode && dropTargetAddress == nil
         let dim: NSColor = nonDroppable ? NSColor.labelColor.withAlphaComponent(0.32) : (row.buried ? dimColor : .labelColor)
         let y = (bounds.height - fs(15)) / 2
         if row.pinned == true, let pin = pinIcon() {
@@ -1445,7 +1454,7 @@ final class FoldView: NSView {
 
     /// As in RowView: read at draw time, since the views are rebuilt each second.
     private var cursor: NSPoint? {
-        if fileDragMode { return nil }
+        if fileDragMode || rowDragMode { return nil }
         guard let w = window else { return nil }
         let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
         return bounds.contains(p) ? p : nil
@@ -1571,7 +1580,7 @@ final class TeamOverlayView: FlippedView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if fileDragMode { return }
+        if fileDragMode || rowDragMode { return }
         guard let p = cursorPoint else { return }
         for box in teamBoxes {
             guard let name = box.teamName, !name.isEmpty, box.rect.contains(p) else { continue }
@@ -1644,6 +1653,16 @@ struct DropTarget {
     let remoteMeta: [String: String]?
     let isLocal: Bool
     let busRoot: String?  // the daemon's agent-bus folder when the rows were laid out
+    let rowView: RowView?
+    let remoteView: RemoteBusRowView?
+}
+
+/// What a drop of a row on another row does: the dragged session joins `lead`, or (lead nil) the local
+/// session of the target row becomes a lead first.
+struct JoinTarget {
+    let lead: String?
+    let leadBinding: [String]?  // [agent, session ID] of a local lead
+    let teamName: String?
     let rowView: RowView?
     let remoteView: RemoteBusRowView?
 }
@@ -1821,6 +1840,10 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     var highlightedRowView: RowView?
     var highlightedRemoteView: RemoteBusRowView?
     var lastAutoScrollHighlightAt: Double = 0
+    // The label at the cursor during a row drag.
+    let dragLabel = Panel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless],
+                          backing: .buffered, defer: true)
+    let dragLabelText = NSTextField(labelWithString: "")
 
     var anchor = NSPoint.zero  // top-right corner of the panel, in screen coordinates
     var docked = false         // edge bar mode: at the right edge of the screen
@@ -2237,6 +2260,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         setUpFrame(preview, previewText, lines: 20)
         setUpFrame(subFrame, subText, lines: 34)
         preview.ignoresMouseEvents = true
+        setUpFrame(dragLabel, dragLabelText, lines: 1)
+        dragLabel.ignoresMouseEvents = true
     }
 
     func setUpFrame(_ frame: Panel, _ label: NSTextField, lines: Int) {
@@ -2701,7 +2726,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         if let data = try? Data(contentsOf: panelFile) {
             snapshot = try? JSONDecoder().decode(Snapshot.self, from: data)
         }
-        if fileDragMode || dropInFlight || modalOpen { return }  // freeze rows while dragging or confirming drop
+        if fileDragMode || rowDragMode || dropInFlight || modalOpen { return }  // freeze rows while dragging or confirming drop
         reloadAgentMarks()
         let layoutChanged = reloadPanelConfig()
         if hotkeySpec != hotkeyRegistered {
@@ -2723,7 +2748,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     /// On the first desktop Space: order the panel in (it joins that Space). Elsewhere: order it
     /// out, so a panel started on another Space, or left on one, never shows there.
     func syncSpace() {
-        if fileDragMode || dropInFlight { return }
+        if fileDragMode || rowDragMode || dropInFlight { return }
         let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) }
         let show = onFirstSpace(of: screen) ?? true
         if show && (!panel.isVisible || !panel.isOnActiveSpace) {
@@ -2811,7 +2836,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     }
 
     func layout() {
-        if fileDragMode || dropInFlight { return }  // freeze rows while a file drag or drop dialog is active
+        if fileDragMode || rowDragMode || dropInFlight { return }  // freeze rows while a drag or drop dialog is active
         layoutBusRoot = snapshot?.bus_root
         ageKeptNotices()
         if docked && !expanded && !searchMode {
@@ -3016,6 +3041,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             v.onBusRemove = { [weak self] row in self?.confirmBusRemove(row) }
             v.onBusLead = { [weak self] row in self?.sendRequest("bus_lead", row.session) }
             v.onBusJoin = { [weak self] row, lead in self?.sendRequest("bus_join", row.session, extra: ["lead": lead]) }
+            v.onRowDrag = { [weak self] v, press in self?.trackRowDrag(v, from: press) ?? false }
             v.menuDelegate = self
             v.canHide = r.host == nil && !r.buried && snapshot?.apply == true
             v.canClose = isClosableIdle(r)
@@ -3213,7 +3239,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
 
     /// The hotkey: open the list in search mode, also on another Space; again: close it.
     func hotkeyPressed() {
-        if fileDragMode || dropInFlight { return }
+        if fileDragMode || rowDragMode || dropInFlight { return }
         if searchMode { collapse(); return }
         if !panel.isVisible || !panel.isOnActiveSpace {
             panel.collectionBehavior = [.ignoresCycle, .moveToActiveSpace]
@@ -3535,6 +3561,170 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Row drag (agent-bus: join a team)
+
+    static let busAgents: Set<String> = ["claude", "codex", "agy"]
+    static let rowDragStart: CGFloat = 8  // points from the press; a row is about 22 high
+
+    /// A local session that agent-bus can move: the daemon runs the bus commands of this Mac only. Not a row
+    /// that got its bus node only from its terminal slot: the node can be of the tab's previous session.
+    func canDragRow(_ row: Row) -> Bool {
+        row.host == nil && fresh && snapshot?.bus_available == true && Self.busAgents.contains(row.agent)
+            && row.agent_session?.isEmpty == false && (row.bus == nil || row.bus?.session_verified == true)
+    }
+
+    /// What a drop of `source` on this row does, or nil when it would change nothing or cannot work.
+    func joinTarget(_ source: Row, on rv: RowView) -> JoinTarget? {
+        let r = rv.row
+        guard r.session != source.session else { return nil }
+        if r.host == nil, let b = r.bus, b.session_verified != true { return nil }
+        let lead = r.host == nil ? r.bus?.team : r.bus?.join_lead
+        if let l = lead, !l.isEmpty { return joinTarget(source, lead: l, rowView: rv, remoteView: nil) }
+        guard canDragRow(r) else { return nil }  // it becomes a lead: the same conditions as for the source
+        return JoinTarget(lead: nil, leadBinding: nil, teamName: nil, rowView: rv, remoteView: nil)
+    }
+
+    func joinTarget(_ source: Row, lead: String, rowView: RowView?, remoteView: RemoteBusRowView?) -> JoinTarget? {
+        if let b = source.bus, b.name == lead || (b.role != "orchestrator" && b.lead == lead) { return nil }
+        let binding = snapshot?.bus_lead_bindings?[lead]
+        guard lead.contains("/") || binding?.count == 2 else { return nil }  // a local lead that is gone
+        return JoinTarget(lead: lead, leadBinding: lead.contains("/") ? nil : binding,
+                          teamName: snapshot?.bus_team_names?[lead], rowView: rowView, remoteView: remoteView)
+    }
+
+    func joinTarget(_ source: Row, at windowPoint: NSPoint) -> JoinTarget? {
+        guard !scroll.isHidden, scroll.bounds.contains(scroll.convert(windowPoint, from: nil)) else { return nil }
+        let p = listView.convert(windowPoint, from: nil)
+        if let rv = rowViews.first(where: { $0.frame.contains(p) }) { return joinTarget(source, on: rv) }
+        if let v = remoteBusViews.first(where: { $0.frame.contains(p) }), let l = v.item.join_lead {
+            return joinTarget(source, lead: l, rowView: nil, remoteView: v)
+        }
+        return nil
+    }
+
+    /// Own mouse loop, as dragLoop: the 1 s refresh does not run in it, so the rows stay in place. The drag
+    /// starts when the cursor is out of the row and some points from the press, so a click with a small move
+    /// (also at the row's edge) still raises the tab. A release that is not on a target does nothing.
+    func trackRowDrag(_ source: RowView, from press: NSPoint) -> Bool {
+        guard canDragRow(source.row) else { return false }
+        var target: JoinTarget?
+        var scrolledAt = -Double.infinity  // when a scroll put another row under the cursor
+        while true {
+            let e = panel.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: Date(timeIntervalSinceNow: 0.05),
+                                    inMode: .eventTracking, dequeue: true)
+            // The place of the release itself: the cursor can be on another row by the time this runs.
+            let win = e.map { $0.locationInWindow } ?? panel.convertPoint(fromScreen: NSEvent.mouseLocation)
+            let up = e?.type == .leftMouseUp || (e == nil && (NSEvent.pressedMouseButtons & 1) == 0)
+            if !rowDragMode {
+                if up { return false }
+                if source.bounds.contains(source.convert(win, from: nil))
+                    || hypot(win.x - press.x, win.y - press.y) < Self.rowDragStart { continue }
+                beginRowDrag(source)
+            }
+            let old = (highlightedRowView, highlightedRemoteView)
+            let scrolled = !up && Date().timeIntervalSince(lastDragAutoScrollAt) >= 0.06 && scrollListAtEdge(win)
+            if scrolled { lastDragAutoScrollAt = Date() }
+            target = joinTarget(source.row, at: win)
+            highlightDrop(target?.rowView, target?.remoteView)
+            if scrolled && (highlightedRowView !== old.0 || highlightedRemoteView !== old.1) {
+                scrolledAt = continuousSeconds()
+            }
+            if up { break }
+            showDragLabel(source.row, target)
+        }
+        endRowDrag()
+        if let t = target {
+            if continuousSeconds() - scrolledAt >= 0.12 {
+                dropRow(source.row, t)
+            } else {
+                setLocalNotice("Nothing changed: the list moved under the cursor. Drag the row again.")
+            }
+        }
+        refresh()
+        return true
+    }
+
+    func beginRowDrag(_ source: RowView) {
+        rowDragMode = true
+        stopBlinks()
+        hidePreview()
+        for v in rowViews { v.rowDropDisabled = joinTarget(source.row, on: v) == nil }
+        source.rowDropDisabled = false
+        redrawForFileDrag()
+    }
+
+    func endRowDrag() {
+        rowDragMode = false
+        clearDropHighlight()
+        dragLabel.orderOut(nil)
+        outsideSince = nil
+        for v in rowViews { v.rowDropDisabled = false }
+        redrawForFileDrag()
+    }
+
+    func shortName(_ s: String) -> String { s.count > 32 ? String(s.prefix(31)) + "…" : s }
+
+    func showDragLabel(_ source: Row, _ target: JoinTarget?) {
+        let s = NSMutableAttributedString()
+        s.append(text(shortName(source.name), .labelColor, bold: true))
+        if let t = target {
+            if let l = t.lead {
+                s.append(text(" → join \(formatLead(l))", .controlAccentColor))
+                if let tn = t.teamName { s.append(text(" (\(shortName(tn)))", infoColor)) }
+            } else if let r = t.rowView?.row {
+                s.append(text(" → join \(shortName(r.name))", .controlAccentColor))
+                s.append(text(" (becomes a lead)", infoColor))
+            }
+        } else {
+            s.append(text("  drop on a session to join its team", infoColor))
+        }
+        dragLabelText.attributedStringValue = s
+        let fit = dragLabelText.fittingSize
+        let size = NSSize(width: ceil(fit.width) + pad * 2, height: ceil(fit.height) + 8)
+        let mouse = NSEvent.mouseLocation
+        let vis = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? panel.screen ?? NSScreen.screens[0]).visibleFrame
+        // Below the cursor, and inside the screen: the panel is often at the right edge.
+        let x = max(vis.minX, min(mouse.x + 12, vis.maxX - size.width))
+        let below = mouse.y - 18 - size.height
+        dragLabel.setFrame(NSRect(x: x, y: below < vis.minY ? mouse.y + 14 : below, width: size.width, height: size.height),
+                           display: true)
+        dragLabelText.frame = NSRect(x: pad, y: 4, width: size.width - pad * 2, height: size.height - 8)
+        dragLabel.orderFrontRegardless()
+    }
+
+    /// The daemon does the steps (daemon.py _exec_bus_drop) and shows the result in the notice line.
+    func dropRow(_ source: Row, _ target: JoinTarget) {
+        if let b = source.bus, b.role == "orchestrator" {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            let to = target.lead.map(formatLead) ?? "“\(shortName(target.rowView?.row.name ?? "?"))”"
+            alert.messageText = "Make @\(b.name) a worker of \(to)?"
+            alert.informativeText = "@\(b.name) is a lead now. Its own team ends: its workers become unassigned."
+            alert.addButton(withTitle: "Join")
+            alert.addButton(withTitle: "Cancel")
+            guard runAlert(alert) == .alertFirstButtonReturn else { return }
+        }
+        var body: [String: Any] = ["agent": source.agent, "agent_session": source.agent_session ?? ""]
+        if let b = source.bus {
+            body["node"] = b.name
+            body["role"] = b.role
+            body["current_lead"] = b.lead ?? ""
+        }
+        if let l = target.lead {
+            body["lead"] = l
+            if let b = target.leadBinding {
+                body["lead_agent"] = b[0]
+                body["lead_native_id"] = b[1]
+            }
+        } else if let r = target.rowView?.row {
+            body["target_session"] = r.session
+            body["target_agent"] = r.agent
+            body["target_agent_session"] = r.agent_session ?? ""
+            if let b = r.bus { body["target_node"] = b.name }
+        }
+        sendRequest("bus_drop", source.session, extra: body)
+    }
+
     // MARK: - File Drag & Drop (agent-bus)
 
     func hasBusTargets() -> Bool {
@@ -3617,7 +3807,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         dragReleaseGraceSince = nil
         wasMouseDown = true
         polledDragChangeCount = NSPasteboard(name: .drag).changeCount
-        if modalOpen || dropInFlight || animating { return }
+        if modalOpen || dropInFlight || animating || rowDragMode { return }
         if !fileDragMode {
             // Check panel visibility and proximity halo BEFORE touching the drag pasteboard.
             guard panel.isVisible else { return }
@@ -3637,13 +3827,26 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         guard fileDragMode, draggingOverPanel, dragDropAllowed, expanded, !scroll.isHidden else { return }
         let now = Date()
         guard now.timeIntervalSince(lastDragAutoScrollAt) >= 0.06 else { return }
+        let winPt = windowPoint ?? panel.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let prevRow = highlightedRowView
+        let prevRem = highlightedRemoteView
+        guard scrollListAtEdge(winPt) else { return }
+        lastDragAutoScrollAt = now
+        _ = updateDropHighlight(at: winPt)
+        if highlightedRowView !== prevRow || highlightedRemoteView !== prevRem {
+            lastAutoScrollHighlightAt = continuousSeconds()
+            panel.displayIfNeeded()
+        }
+    }
+
+    /// One scroll step when the cursor is near the top or the bottom of the list. True when the list moved.
+    func scrollListAtEdge(_ winPt: NSPoint) -> Bool {
         let docH = listView.bounds.height
         let visRect = scroll.documentVisibleRect
         let maxY = max(0, docH - visRect.height)
-        guard maxY > 0.5 else { return }
-        let winPt = windowPoint ?? panel.convertPoint(fromScreen: NSEvent.mouseLocation)
+        guard maxY > 0.5 else { return false }
         let inScroll = scroll.convert(winPt, from: nil)
-        guard scroll.bounds.contains(inScroll) else { return }
+        guard scroll.bounds.contains(inScroll) else { return false }
         let edgeZone = min(max(rowHeight * 1.5, 28), scroll.bounds.height * 0.25)
         let distFromTop = scroll.isFlipped ? inScroll.y : (scroll.bounds.height - inScroll.y)
         let distFromBottom = scroll.isFlipped ? (scroll.bounds.height - inScroll.y) : inScroll.y
@@ -3656,20 +3859,13 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             let factor = max(0.35, (edgeZone - distFromTop) / edgeZone)
             delta = -sign * rowHeight * 0.9 * factor
         }
-        guard delta != 0 else { return }
+        guard delta != 0 else { return false }
         let curY = visRect.origin.y
         let nextY = min(maxY, max(0, curY + delta))
-        guard abs(nextY - curY) > 0.5 else { return }
-        lastDragAutoScrollAt = now
-        let prevRow = highlightedRowView
-        let prevRem = highlightedRemoteView
+        guard abs(nextY - curY) > 0.5 else { return false }
         scroll.contentView.scroll(to: NSPoint(x: visRect.origin.x, y: nextY))
         scroll.reflectScrolledClipView(scroll.contentView)
-        _ = updateDropHighlight(at: winPt)
-        if highlightedRowView !== prevRow || highlightedRemoteView !== prevRem {
-            lastAutoScrollHighlightAt = continuousSeconds()
-            panel.displayIfNeeded()
-        }
+        return true
     }
 
     func hasFoldedBusTargets() -> Bool {
@@ -3782,20 +3978,23 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         return nil
     }
 
+    func highlightDrop(_ rowView: RowView?, _ remoteView: RemoteBusRowView?) {
+        guard rowView !== highlightedRowView || remoteView !== highlightedRemoteView else { return }
+        clearDropHighlight()
+        if let rv = rowView {
+            rv.dropHighlight = true
+            rv.needsDisplay = true
+            highlightedRowView = rv
+        } else if let rbv = remoteView {
+            rbv.dropHighlight = true
+            rbv.needsDisplay = true
+            highlightedRemoteView = rbv
+        }
+    }
+
     func updateDropHighlight(at windowPoint: NSPoint) -> NSDragOperation {
         let target = dropTarget(at: windowPoint)
-        if target?.rowView !== highlightedRowView || target?.remoteView !== highlightedRemoteView {
-            clearDropHighlight()
-            if let rv = target?.rowView {
-                rv.dropHighlight = true
-                rv.needsDisplay = true
-                highlightedRowView = rv
-            } else if let rbv = target?.remoteView {
-                rbv.dropHighlight = true
-                rbv.needsDisplay = true
-                highlightedRemoteView = rbv
-            }
-        }
+        highlightDrop(target?.rowView, target?.remoteView)
         return target != nil ? .copy : []
     }
 
@@ -4247,7 +4446,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         dispatchConfirmedFileSend(payload)
     }
 
-    /// The result line of a file send (keptNotices).
+    /// The result line of a file send, or of a row drop that the panel refused (keptNotices).
     func setLocalNotice(_ text: String, ok: Bool = false) {
         keptNotices.append((BusNotice(text: text, ok: ok, ts: Date().timeIntervalSince1970), nil))
     }

@@ -1341,3 +1341,256 @@ def test_send_label_and_notifications_escape_control_and_bidi_chars(monkeypatch)
     res = bus._run_send_file_stdin(io.StringIO(json.dumps({"to": "@lead", "paths": [tricky_path]})), notify=True)
     assert "\n" not in res["message"] and "\u202e" not in res["message"]
     assert len(captured_scripts) == 1 and "\u202e" not in captured_scripts[0]
+
+
+def test_attach_join_leads(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"settings": {"device_id": "macbook", "cross_device": True}}))
+    leads = ["home", "gpubox/@boss"]
+
+    def far(name, role, lead=None, presence=True):
+        b = {"name": name, "role": role, "device": "gpubox", "lead": lead, "join_lead": "from-the-host"}
+        if presence:
+            b["remote_presence"] = {"kind": "claude", "role": role, "lead": lead or "", "cwd": ""}
+        return {"host": "gpubox", "bus": b}
+
+    rows = [far("boss", "orchestrator"), far("w1", "worker", "boss"), far("w2", "worker", "gpubox/@boss"),
+            far("w3", "worker", "macbook/@home"), far("w4", "worker"), far("w5", "worker", "gone"),
+            far("w6", "worker", "boss", presence=False), {"host": "gpubox", "bus": None}]
+    remote = [{"device": "gpubox", "address": "@boss", "role": "orchestrator", "lead": None},
+              {"device": "gpubox", "address": "@w1", "role": "worker", "lead": "gpubox/@boss"},
+              {"device": "gpubox", "address": "@w3", "role": "worker", "lead": "macbook/@home"},
+              {"device": "gpubox", "address": "@w4", "role": "worker", "lead": None}]
+    bus.attach_join_leads(rows, remote, leads, tmp_path / "bus.db")
+    # Only a verified row with a live lead takes a drop; a value from the SSH host itself never counts.
+    assert [r["bus"].get("join_lead") for r in rows[:-1]] == [
+        "gpubox/@boss", "gpubox/@boss", "gpubox/@boss", "home", None, None, None]
+    assert [s.get("join_lead") for s in remote] == ["gpubox/@boss", "gpubox/@boss", "home", None]
+
+
+_DROP = {"action": "bus_drop", "session": "S1", "agent": "codex", "agent_session": "t-1"}
+_DROP_NODE = {**_DROP, "node": "w1", "role": "worker", "current_lead": ""}
+_TO_BOSS = {"lead": "boss", "lead_agent": "claude", "lead_native_id": "c-9"}
+_TO_S2 = {"target_session": "S2", "target_agent": "claude", "target_agent_session": "c-2"}
+
+
+def test_plan_drop():
+    rec = {"agent": "codex", "agent_session": "t-1", "cwd": "/tmp"}
+    other = {"agent": "claude", "agent_session": "c-2", "cwd": "/tmp"}
+
+    plan, err = bus.plan_drop({**_DROP, **_TO_BOSS}, rec)
+    assert err is None and plan == {"lead": "boss", "promote": None, "join": {"action": "bus_join", "session": "S1"}}
+    plan, _ = bus.plan_drop({**_DROP_NODE, "lead": "gpubox/@boss"}, rec)
+    assert plan["lead"] == "gpubox/@boss"
+    assert plan["join"] == {"action": "bus_move", "node": "w1", "agent": "codex", "native_id": "t-1"}
+    plan, _ = bus.plan_drop({**_DROP_NODE, "role": "orchestrator", **_TO_BOSS}, rec)
+    assert plan["join"]["action"] == "bus_role" and plan["join"]["role"] == "worker"
+
+    # A target with no team: an unjoined session registers as a lead, an unassigned worker changes its role.
+    plan, _ = bus.plan_drop({**_DROP, **_TO_S2}, rec, other)
+    assert plan["lead"] is None and plan["promote"] == {"action": "bus_lead", "session": "S2"}
+    plan, _ = bus.plan_drop({**_DROP, **_TO_S2, "target_node": "w2"}, rec, other)
+    assert plan["promote"] == {"action": "bus_role", "role": "orchestrator", "node": "w2", "agent": "claude",
+                               "native_id": "c-2"}
+
+    for req, r, t in (
+        ({**_DROP, "lead": "--bad"}, rec, None),
+        ({**_DROP, "lead": "none"}, rec, None),
+        ({**_DROP, "lead": "boss"}, rec, None),                      # a local lead that nothing identifies
+        ({**_DROP_NODE, **_TO_BOSS, "lead": "w1"}, rec, None),       # its own team
+        ({**_DROP, **_TO_BOSS}, other, None),                        # another agent runs in the tab now
+        ({**_DROP, **_TO_BOSS}, None, None),                         # the tab is closed
+        (_DROP, rec, None),
+        ({**_DROP, **_TO_S2, "target_session": "S1"}, rec, rec),
+        ({**_DROP, **_TO_S2}, rec, None),
+    ):
+        plan, err = bus.plan_drop(req, r, t)
+        assert plan is None and err, req
+
+
+def test_plan_drop_needs_the_conversation_that_the_row_showed():
+    rec = {"agent": "codex", "agent_session": "t-1"}
+    new = {"agent": "codex", "agent_session": "t-NEW"}  # same tab, same agent, another conversation
+    other = {"agent": "claude", "agent_session": "c-2"}
+    for req, r, t in (
+        ({**_DROP, **_TO_BOSS}, new, None),
+        ({**_DROP_NODE, **_TO_BOSS}, new, None),  # the node of the tab's previous conversation
+        ({**_DROP, "agent_session": "", **_TO_BOSS}, rec, None),
+        ({**_DROP, **_TO_S2}, rec, {**other, "agent_session": "c-NEW"}),
+        ({**_DROP, **_TO_S2, "target_node": "w2"}, rec, {**other, "agent_session": "c-NEW"}),
+    ):
+        plan, err = bus.plan_drop(req, r, t)
+        assert plan is None and err, req
+
+
+class _DropBench:
+    """The daemon's row drop with a real bus.db and state files; only the bus commands are fakes."""
+
+    def __init__(self, tmp_path, monkeypatch, nodes=()):
+        self.db = tmp_path / "bus" / "bus.db"
+        self.db.parent.mkdir()
+        _make_bus_db(self.db, nodes=nodes)
+        monkeypatch.setenv("AGENT_BUS_DIR", str(self.db.parent))
+        monkeypatch.setattr(daemon, "REQUEST_DIR", tmp_path / "requests")
+        monkeypatch.setattr(daemon.states, "HOME", tmp_path)
+        monkeypatch.setattr(daemon, "notify", lambda title, text: self.notes.append(text))
+        monkeypatch.setattr(daemon.states, "read_state", lambda sid: self.recs.get(sid))
+        monkeypatch.setattr(bus, "register_session", self._register)
+        monkeypatch.setattr(bus, "run_action", self._action)
+        (tmp_path / "requests").mkdir()
+        self.dir = tmp_path / "requests"
+        self.calls, self.notes, self.notice = [], [], [None]
+        self.after = {}  # call index -> what happens right after that bus command
+        self.fail = {}   # call index -> its error
+        self.recs = {"S1": {"agent": "codex", "agent_session": "t-1", "cwd": "/tmp", "state": "idle"},
+                     "S2": {"agent": "claude", "agent_session": "c-2", "cwd": "/tmp", "state": "idle"}}
+        bench = self
+
+        class App:
+            buried_sessions = []
+
+            def get_session_by_id(self, sid):
+                return object() if sid in bench.recs else None
+
+        self.term = ITerm2Backend(App())
+
+    def sql(self, *args):
+        con = sqlite3.connect(self.db)
+        with con:
+            con.execute(*args)
+        con.close()
+        bus.clear_cache()
+
+    def _called(self, *call):
+        i = len(self.calls)
+        self.calls.append(call)
+        return self.fail.get(i), self.after.get(i)
+
+    def _register(self, req, rec):
+        err, then = self._called(req["action"], req["session"], req.get("lead"))
+        if err:
+            return False, "", err
+        if req["action"] == "bus_lead":
+            self.sql("INSERT INTO nodes (name, kind, native_id, role) VALUES ('app', ?, ?, 'orchestrator')",
+                     (rec["agent"], rec["agent_session"]))
+        if then:
+            then()
+        return True, "", "@app"
+
+    def _action(self, req):
+        err, then = self._called(req["action"], req["node"], req.get("role"), req.get("lead"))
+        if err:
+            return False, err
+        if req.get("role") == "orchestrator":
+            self.sql("UPDATE nodes SET role='orchestrator' WHERE name=?", (req["node"],))
+        if then:
+            then()
+        return True, ""
+
+    def run(self, *reqs, tasks=None):
+        import asyncio
+
+        for i, req in enumerate(reqs):
+            (self.dir / f"{i}.json").write_text(json.dumps(req))
+
+        async def go():
+            await daemon.handle_requests(self.term, {}, {}, recs=self.recs, bus_notice=self.notice, bus_tasks=tasks)
+            if tasks:
+                await asyncio.gather(*tasks)
+
+        asyncio.run(go())
+        assert not daemon._drop_busy
+        return self.calls
+
+
+_BOSS = {"name": "boss", "kind": "claude", "native_id": "c-9", "role": "orchestrator"}
+_W1 = {"name": "w1", "kind": "codex", "native_id": "t-1", "role": "worker"}
+_W2 = {"name": "w2", "kind": "claude", "native_id": "c-2", "role": "worker"}
+
+
+def test_daemon_drop_on_a_team_row(tmp_path, monkeypatch):
+    b = _DropBench(tmp_path, monkeypatch, [_BOSS, _W1])
+    assert b.run({**_DROP_NODE, **_TO_BOSS}) == [("bus_move", "w1", None, "boss")]
+    assert b.notice[0]["ok"] and b.notice[0]["text"] == "@w1 joined @boss"
+
+
+def test_daemon_drop_makes_the_target_a_lead_first(tmp_path, monkeypatch):
+    b = _DropBench(tmp_path, monkeypatch)
+    assert b.run({**_DROP, **_TO_S2}) == [("bus_lead", "S2", None), ("bus_join", "S1", "app")]
+    assert b.notice[0]["ok"]
+
+
+def test_daemon_drop_promotes_an_unassigned_worker(tmp_path, monkeypatch):
+    b = _DropBench(tmp_path, monkeypatch, [_W2])
+    assert b.run({**_DROP, **_TO_S2, "target_node": "w2"}) == [
+        ("bus_role", "w2", "orchestrator", None), ("bus_join", "S1", "w2")]
+
+
+def test_daemon_drop_stops_when_the_target_is_no_lead(tmp_path, monkeypatch):
+    b = _DropBench(tmp_path, monkeypatch)
+    b.fail[0] = "Claude session socket not found"
+    assert b.run({**_DROP, **_TO_S2}) == [("bus_lead", "S2", None)]
+    assert not b.notice[0]["ok"] and b.notice[0]["text"] == "Claude session socket not found"
+
+
+def test_daemon_drop_refuses_a_lead_name_of_another_session(tmp_path, monkeypatch):
+    b = _DropBench(tmp_path, monkeypatch, [{**_BOSS, "native_id": "c-OTHER"}, _W1])
+    assert b.run({**_DROP_NODE, **_TO_BOSS}) == []
+    assert "@boss now belongs to another session" in b.notice[0]["text"]
+
+
+def test_daemon_drop_checks_the_source_before_the_target_becomes_a_lead(tmp_path, monkeypatch):
+    # The panel showed @w1 with no lead; since then it was renamed, or it got a lead, or it left the bus.
+    for i, nodes in enumerate(([{**_W1, "name": "renamed"}], [_BOSS, {**_W1, "lead": "boss"}], [])):
+        d = tmp_path / str(i)
+        d.mkdir()
+        b = _DropBench(d, monkeypatch, nodes)
+        assert b.run({**_DROP_NODE, **_TO_S2}) == []
+        assert not b.notice[0]["ok"] and "is now a lead" not in b.notice[0]["text"]
+
+
+def test_daemon_drop_checks_the_source_again_before_the_join(tmp_path, monkeypatch):
+    # While the target became a lead: another conversation in the tab, a closed tab, a join by hand.
+    changes = (lambda b: b.recs["S1"].update(agent_session="t-NEW"), lambda b: b.recs.pop("S1"),
+               lambda b: b.sql("INSERT INTO nodes (name, kind, native_id, role) VALUES ('w1', 'codex', 't-1', 'worker')"))
+    for i, change in enumerate(changes):
+        d = tmp_path / str(i)
+        d.mkdir()
+        b = _DropBench(d, monkeypatch)
+        b.after[0] = lambda b=b, change=change: change(b)
+        assert b.run({**_DROP, **_TO_S2}) == [("bus_lead", "S2", None)]
+        assert not b.notice[0]["ok"] and b.notice[0]["text"].startswith("@app is now a lead, but")
+
+
+def test_daemon_drop_reports_a_target_that_became_a_lead_for_nothing(tmp_path, monkeypatch):
+    for i, (nodes, req) in enumerate((([], _DROP), ([_W1], _DROP_NODE))):  # both ways to join
+        d = tmp_path / str(i)
+        d.mkdir()
+        b = _DropBench(d, monkeypatch, nodes)
+        b.fail[1] = "bus is locked"
+        assert len(b.run({**req, **_TO_S2})) == 2
+        assert not b.notice[0]["ok"] and b.notes[-1] == b.notice[0]["text"]
+        assert b.notice[0]["text"] == "@app is now a lead, but the dragged session did not join: bus is locked"
+
+
+def test_daemon_drop_refuses_a_second_drop_of_a_busy_session(tmp_path, monkeypatch):
+    b = _DropBench(tmp_path, monkeypatch, [_BOSS])
+    calls = b.run({**_DROP, **_TO_S2}, {**_DROP, **_TO_BOSS}, tasks=set())
+    assert sorted(calls) == [("bus_join", "S1", "app"), ("bus_lead", "S2", None)]
+    assert any("still joining a team" in n for n in b.notes)
+
+
+def test_live_lead_bindings():
+    assert bus.live_lead_bindings([_BOSS, _W1, {**_BOSS, "name": "old", "gone_at": 5.0},
+                                   {**_BOSS, "name": "odd", "native_id": None}]) == {"boss": ["claude", "c-9"]}
+
+
+def test_lead_of_session(tmp_path):
+    db = tmp_path / "bus.db"
+    _make_bus_db(db, nodes=[
+        {"name": "boss", "kind": "claude", "native_id": "c1", "role": "orchestrator"},
+        {"name": "old", "kind": "claude", "native_id": "c2", "role": "orchestrator", "gone_at": 5.0},
+        {"name": "w1", "kind": "codex", "native_id": "x1", "role": "worker", "lead": "boss"},
+    ])
+    assert bus.lead_of_session("claude", "c1", db) == "boss"
+    assert bus.lead_of_session("claude", "c2", db) is None
+    assert bus.lead_of_session("codex", "x1", db) is None

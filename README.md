@@ -34,7 +34,7 @@ Keep only a few AI coding agent tabs visible in **iTerm2**. The other agent tabs
 | Model | Hover a row to see the agent and its model (also a custom provider, for example Codex with a local model) |
 | Safe typing | An automatic unbury waits until you stop typing for 3 s, so your keys never go to the wrong agent |
 | Remote hosts | Agents in tmux panes on other machines (SSH) show in the same panel, with a server mark. Read-only: nothing is installed on the host. See [Remote hosts](#remote-hosts-tmux-over-ssh) |
-| Agent teams (`agent-bus`, optional) | Optional integration with [agent-bus](https://github.com/scsnake/agent-bus). When `~/.agent-bus/bus.db` is present (read-only; ignored when absent), teamed tabs are grouped in a thin frame with the lead at the top and tree connectors (`├─` / `└─`) for workers, kept out of the stale fold while any teammate is active, and matched on remote tmux hosts too. Custom team names appear on team hover, right-clicking local rows adds team actions (make lead, join team, rename, name team, move worker, switch role, end group, remove), and optional [cross-device](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md) remote sessions appear in a read-only **Remote** section. For `agent-bus` setup and details, see [agent-bus](https://github.com/scsnake/agent-bus) |
+| Agent teams (`agent-bus`, optional) | Optional integration with [agent-bus](https://github.com/scsnake/agent-bus). When `~/.agent-bus/bus.db` is present (read-only; ignored when absent), teamed tabs are grouped in a thin frame with the lead at the top and tree connectors (`├─` / `└─`) for workers, kept out of the stale fold while any teammate is active, and matched on remote tmux hosts too. Custom team names appear on team hover, right-clicking local rows adds team actions (make lead, join team, rename, name team, move worker, switch role, end group, remove), dragging a local row to another row joins that row's team, and optional [cross-device](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md) remote sessions appear in a read-only **Remote** section. For `agent-bus` setup and details, see [agent-bus](https://github.com/scsnake/agent-bus) |
 | Settings | `~/.agent-hover/config.json`: font size, panel width, N, idle time |
 
 ## Requirements
@@ -92,6 +92,7 @@ Start the daemon from a plain shell tab, not from inside an agent session.
 | Hover a row | Pin icon: **Pin** / **Unpin**. Eye-slash icon: **Hide now** (local visible tabs) |
 | Right-click a row | **Pin** / **Unpin**, **Hide now** |
 | Click the magnifier | Search mode: type to filter. Turn on **chat** to search the chat text. **Enter** raises the first tab; **Esc** ends the search |
+| Drag a local row to another row (`agent-bus`) | That session joins the other row's team as a worker. If the other session has no team, it becomes the lead first. A label at the cursor shows the result before you release. Release outside a target to cancel. A dialog asks first when the dragged session is itself a lead, because its own team ends |
 | Drag the pill | Move the panel. Drop it at the right screen edge to get the edge bar |
 
 The panel shows only on the first desktop Space. It is hidden on other Spaces and on full-screen apps.

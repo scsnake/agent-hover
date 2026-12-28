@@ -347,7 +347,7 @@ def remote_order(host_rank, rows):
     return {k: [REMOTE_RANK + host_rank, i] for i, k in enumerate(keys)}
 
 
-def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None,
+def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None, bus_lead_bindings=None,
                 bus_team_names=None, bus_available=None, bus_remote=None, bus_notice=None, bus_root=None):
     """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
     too, and keeps a row in place while the list is open). reopen_offer:
@@ -366,6 +366,8 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
     payload = {"ts": time.time(), "apply": apply, "update": update, "rows": rows, "reopen": reopen_offer}
     if bus_leads is not None:
         payload["bus_leads"] = list(bus_leads)
+    if bus_lead_bindings is not None:
+        payload["bus_lead_bindings"] = dict(bus_lead_bindings)
     if bus_team_names is not None:
         payload["bus_team_names"] = dict(bus_team_names)
     if bus_available is not None:
@@ -525,6 +527,7 @@ def write_peek_lines(sid, lines):
 
 
 BUS_NOTICE_S = 6.0
+BUS_DROP_AGY_S = 60.0  # a drop on an unjoined agy tab: how long its agent has to run the "bus lead" command
 
 
 def _set_notice(notice_ref, text, ok):
@@ -569,7 +572,9 @@ async def _send_agy_prompt(term, sid, text, vim_mode=False):
     await term.send_text(sid, "\r", broadcast=False)
 
 
-async def _exec_bus_register(term, sid, req, rec, notice_ref=None):
+async def _exec_bus_register(term, sid, req, rec, notice_ref=None, fail_prefix=""):
+    """Join an unjoined tab to agent-bus. Returns "joined", "sent" (an agy tab got the command to run) or "".
+    fail_prefix: what a row drop changed already, for the error message."""
     ok, code, msg = await asyncio.to_thread(bus.register_session, req, rec)
     if ok:
         if code == "guide_undelivered":
@@ -579,7 +584,7 @@ async def _exec_bus_register(term, sid, req, rec, notice_ref=None):
         else:
             log("bus_register", action=req.get("action"), session=sid, address=msg, ok=True)
             _set_notice(notice_ref, f"Joined agent-bus as {msg}", ok=True)
-        return
+        return "joined"
     if code == "no_agy_token":
         latest = states.read_state(sid)
         expected_conv = (rec or {}).get("agent_session")
@@ -594,17 +599,94 @@ async def _exec_bus_register(term, sid, req, rec, notice_ref=None):
                     verb = "lead" if payload["action"] == "bus_lead" else "join"
                     _set_notice(notice_ref, f"Sent agent-bus {verb} command to agy tab…", ok=True)
                     log("bus_register", action=req.get("action"), session=sid, ok=True, via="agy_prompt", vim=vim_mode)
-                    return
+                    return "sent"
                 except Exception as e:  # noqa: BLE001 - closed or unreachable session
                     msg = f"could not send join prompt to agy tab: {str(e)[:120]}"
             else:
                 msg = "agy session is no longer active in this tab; run /bus lead or /bus join in the agy tab."
         else:
             msg = "agy tab is busy or waiting; try again when idle (or run /bus lead in that tab)."
+    msg = fail_prefix + (msg or "unknown error") if fail_prefix else msg
     log("bus_register", action=req.get("action"), session=sid, ok=False, error=msg)
     if msg:
         _set_notice(notice_ref, msg, ok=False)
         notify("agent-bus join failed", msg)
+    return ""
+
+
+_drop_busy = set()  # the tabs of the row drops that run now: a slow one must not undo a newer choice
+
+
+async def _exec_bus_drop(term, req, notice_ref=None):
+    """A row dropped on another row: the target becomes a lead first when it has no team, then the
+    dragged session joins. Each step goes the same way as its right-click action."""
+    sid, target = req["session"], req.get("target_session")
+    target = target if isinstance(target, str) and target and not remote.split_sid(target) else None
+    done = ""  # what changed already, for a later error
+
+    def fail(text):
+        log("bus_drop", session=sid, target=target, ok=False, error=done + text)
+        _set_notice(notice_ref, done + text, ok=False)
+        notify("agent-bus join failed", done + text)
+
+    def tab_state(s):
+        return states.read_state(s) if s and term.exists(s) else None
+
+    async def check():
+        """(plan, rec, target_rec, error) from the tabs and agent-bus as they are now."""
+        rec, target_rec = tab_state(sid), tab_state(target)
+        plan, err = bus.plan_drop(req, rec, target_rec)
+        return plan, rec, target_rec, err or await asyncio.to_thread(bus.verify_drop, req)
+
+    busy = {s for s in (sid, target) if s}
+    if busy & _drop_busy:
+        fail("one of these sessions is still joining a team; try again when that ends")
+        return
+    _drop_busy.update(busy)
+    try:
+        plan, rec, target_rec, err = await check()
+        if err:
+            fail(err)
+            return
+        lead, promote = plan["lead"], plan["promote"]
+        if promote:
+            agent, native = req["target_agent"], req["target_agent_session"]
+            if promote["action"] == "bus_lead":
+                how = await _exec_bus_register(term, target, promote, target_rec, notice_ref=notice_ref)
+                if not how:
+                    return  # it showed its own error
+            else:
+                ok, err = await asyncio.to_thread(bus.run_action, promote)
+                if not ok:
+                    fail(f"could not make @{promote['node']} a lead: {err}")
+                    return
+                how = "joined"
+            until = time.monotonic() + (BUS_DROP_AGY_S if how == "sent" else 0)
+            while not (lead := await asyncio.to_thread(bus.lead_of_session, agent, native)):
+                if time.monotonic() >= until:
+                    fail("the target did not become a lead; the dragged session did not join")
+                    return
+                await asyncio.sleep(1)
+            done = f"@{lead} is now a lead, but the dragged session did not join: "
+            # The source can be another session by now. The target counts only by its node (lead above).
+            rec = tab_state(sid)
+            _, err = bus.plan_drop({**req, "lead": lead, "lead_agent": agent, "lead_native_id": native}, rec)
+            err = err or await asyncio.to_thread(bus.verify_drop, req)
+            if err:
+                fail(err)
+                return
+        join = {**plan["join"], "lead": lead}
+        if join["action"] == "bus_join":
+            await _exec_bus_register(term, sid, join, rec, notice_ref=notice_ref, fail_prefix=done)
+            return
+        ok, err = await asyncio.to_thread(bus.run_action, join)
+        if not ok:
+            fail(err)
+            return
+        log("bus_drop", session=sid, node=join["node"], lead=lead, promoted=bool(promote), ok=True)
+        _set_notice(notice_ref, f"@{join['node']} joined {lead if '/' in lead else '@' + lead}", ok=True)
+    finally:
+        _drop_busy.difference_update(busy)
 
 
 async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
@@ -707,6 +789,15 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
                 task.add_done_callback(bus_tasks.discard)
             else:
                 await _exec_bus_action(req, notice_ref=bus_notice)
+            continue
+        if req.get("action") == bus.BUS_DROP_ACTION and sid and not far:
+            job = _exec_bus_drop(term, req, notice_ref=bus_notice)
+            if bus_tasks is not None:
+                task = asyncio.create_task(job)
+                bus_tasks.add(task)
+                task.add_done_callback(bus_tasks.discard)
+            else:
+                await job
             continue
         if req.get("action") in bus.BUS_REGISTER_ACTIONS and sid and not far:
             rec = (recs or {}).get(sid) or states.read_state(sid)
@@ -1765,9 +1856,12 @@ async def run(conn, args, remote_rt=None):
             bus_info = bus.match_rows(listed, recs, bus_nodes)
             bus.attach_remote_presence(far_rows, bus_remote_raw)
             bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
+            bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
+            bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
             write_panel([{"session": sid, "name": names.get(sid) or Path(recs[sid].get("cwd") or "?").name,
                           "agent": recs[sid].get("agent", ""), "state": recs[sid]["state"],
                           "cwd": recs[sid].get("cwd") or "",
+                          "agent_session": recs[sid].get("agent_session") or None,
                           "detail": recs[sid].get("detail", ""),
                           "question": recs[sid].get("question") if recs[sid]["state"] == states.WAITING else None,
                           "resets_at": recs[sid].get("resets_at") if recs[sid]["state"] == states.WAITING else None,
@@ -1784,7 +1878,7 @@ async def run(conn, args, remote_rt=None):
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),
                         reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep,
-                        bus_leads=bus.live_leads(bus_nodes, bus_remote_raw),
+                        bus_leads=bus_leads, bus_lead_bindings=bus.live_lead_bindings(bus_nodes),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
                         bus_remote=bus_remote, bus_root=bus_root,
@@ -2006,9 +2100,11 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
             bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
             bus.attach_remote_presence(far_rows, bus_remote_raw)
             bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
+            bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
+            bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
             write_panel(far_rows, args.apply, update=bool(update_on and update.get("available")),
                         asleep=slept.asleep,
-                        bus_leads=bus.live_leads(bus_nodes, bus_remote_raw),
+                        bus_leads=bus_leads, bus_lead_bindings=bus.live_lead_bindings(bus_nodes),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
                         bus_remote=bus_remote, bus_root=bus_root,

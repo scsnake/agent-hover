@@ -22,6 +22,7 @@ NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 REMOTE_LEAD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}/@[a-z0-9][a-z0-9_-]{0,31}$")
 BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm", "bus_team")
 BUS_REGISTER_ACTIONS = ("bus_lead", "bus_join")
+BUS_DROP_ACTION = "bus_drop"
 BUS_SEND_FILE_ACTION = "bus_send_file"
 BUS_AGENTS = ("claude", "codex", "agy")
 MAX_TEAM_NAME_CHARS = 64
@@ -368,6 +369,44 @@ def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()
     return out
 
 
+def attach_join_leads(far_rows: list[dict], remote_rows: list[dict], leads: list[str],
+                      db_path: Path | None = None) -> None:
+    """Set `join_lead` on each remote row whose team a local session can join by a drop on that row.
+
+    The value is a lead as `bus move` takes it: `<device>/@<name>`, or a bare name when a remote worker
+    has a lead on this computer. No live lead: no `join_lead`, and the panel refuses the drop.
+    """
+    raw = Path(db_path) if db_path is not None else bus_db_path()
+    local_device, _ = _read_settings(raw.parent)
+    live = set(leads or ())
+
+    def resolve(device, address, role, lead):
+        if role == "orchestrator":
+            full = f"{device}/{address}"
+        elif role == "worker" and lead:
+            full = lead if "/" in lead else f"{device}/@{lead.lstrip('@')}"
+        else:
+            return None
+        own = f"{local_device}/@"
+        found = full[len(own):] if full.startswith(own) else full
+        return found if found in live else None
+
+    for r in far_rows or ():
+        b = r.get("bus")
+        if not isinstance(b, dict):
+            continue
+        b.pop("join_lead", None)
+        rp = b.get("remote_presence")
+        if isinstance(rp, dict):
+            lead = resolve(b.get("device"), f"@{b['name']}", rp.get("role"), rp.get("lead"))
+            if lead:
+                b["join_lead"] = lead
+    for s in remote_rows or ():
+        lead = resolve(s["device"], s["address"], s.get("role"), s.get("lead"))
+        if lead:
+            s["join_lead"] = lead
+
+
 def _open_task_counts(con, device_id: str = "local") -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
     """(total, worker_only, created_only) open task counts per local @name address.
 
@@ -418,6 +457,13 @@ def live_leads(nodes: list[dict], remote_sessions: list[dict] = ()) -> list[str]
     local = sorted({n["name"] for n in nodes if n.get("role") == "orchestrator"
                     and n.get("gone_at") is None and isinstance(n.get("name"), str) and n["name"]})
     return local + live_remote_leads(remote_sessions)
+
+
+def live_lead_bindings(nodes: list[dict]) -> dict[str, list[str]]:
+    """Live local orchestrator name -> [kind, native_id]: a row drop names the lead that the panel showed."""
+    return {n["name"]: [n["kind"], n["native_id"]] for n in nodes
+            if n.get("role") == "orchestrator" and n.get("gone_at") is None
+            and all(isinstance(n.get(k), str) and n[k] for k in ("name", "kind", "native_id"))}
 
 
 def live_team_names(nodes: list[dict]) -> dict[str, str]:
@@ -825,6 +871,84 @@ def register_session(req: dict, rec: dict | None, py: str | None = None) -> tupl
         err_detail = str(data.get("deliver_error") or "guide message queued").strip()[:160]
         return True, "guide_undelivered", f"{addr}: {err_detail}" if addr else err_detail
     return True, "", addr
+
+
+def plan_drop(req: dict, rec: dict | None, target_rec: dict | None = None) -> tuple[dict | None, str | None]:
+    """The steps of a row drop in the panel: the dragged session becomes a worker of the target's lead.
+
+    Returns ({"lead", "promote", "join"}, None) or (None, error). `lead` is the lead that exists already;
+    when it is None, `promote` is the request that first makes the target session a lead. `join` is the
+    request for the dragged session, without its lead. rec and target_rec are the states of the two tabs
+    now: each must still have the conversation (agent, agent_session) that the panel showed.
+    """
+    def session_request(prefix, sid, state, joined, fresh):
+        """The request for a session that is on the bus (joined) or not yet (fresh)."""
+        agent, native = req.get(f"{prefix}agent"), req.get(f"{prefix}agent_session")
+        if not isinstance(native, str) or not native:
+            return None, "session ID not detected yet; try again in a few seconds"
+        if not isinstance(state, dict):
+            return None, "that tab is closed"
+        if (state.get("agent"), state.get("agent_session")) != (agent, native):
+            return None, "another session runs in that tab now; try again"
+        if req.get(f"{prefix}node"):
+            node = _clean_name(req.get(f"{prefix}node"))
+            if not node:
+                return None, "invalid node name"
+            return {**joined, "node": node, "agent": agent, "native_id": native}, None
+        out = {**fresh, "session": sid}
+        _, err = validate_register(out, state)
+        return (None, err) if err else (out, None)
+
+    sid, target = req.get("session"), req.get("target_session")
+    if not isinstance(sid, str) or not sid:
+        return None, "invalid session in the drop"
+    was_lead = req.get("role") == "orchestrator"
+    join, err = session_request(
+        "", sid, rec, {"action": "bus_role", "role": "worker"} if was_lead else {"action": "bus_move"},
+        {"action": "bus_join"})
+    if err:
+        return None, err
+    if req.get("lead") is not None:
+        lead = _clean_lead(req.get("lead"))
+        if not lead or lead == "none":
+            return None, "invalid lead name"
+        if lead == join.get("node"):
+            return None, f"@{lead} cannot join its own team"
+        if "/" not in lead and not all(isinstance(req.get(k), str) and req[k] for k in ("lead_agent", "lead_native_id")):
+            return None, f"cannot verify the lead @{lead}"
+        return {"lead": lead, "promote": None, "join": join}, None
+    if not isinstance(target, str) or not target or target == sid:
+        return None, "invalid target session in the drop"
+    promote, err = session_request("target_", target, target_rec, {"action": "bus_role", "role": "orchestrator"},
+                                   {"action": "bus_lead"})
+    if err:
+        return None, f"cannot make the target a lead: {err}"
+    return {"lead": None, "promote": promote, "join": join}, None
+
+
+def verify_drop(req: dict, db_path: Path | None = None) -> str | None:
+    """Why a row drop does not match agent-bus any more, or None. The dragged session must have the node,
+    role and lead that the panel showed (or no node), and a local lead must still be the same session.
+    Checked before the first change and again just before the join: the target can take a minute."""
+    clear_cache()
+    nodes = load_nodes(db_path)
+    me = next((n for n in nodes if (n.get("kind"), n.get("native_id")) == (req.get("agent"), req.get("agent_session"))),
+              None)
+    shown = (_clean_name(req.get("node")), req.get("role"), req.get("current_lead") or None) if req.get("node") else None
+    if (me and (me["name"], me.get("role"), me.get("lead") or None)) != shown:
+        return "the dragged session changed on agent-bus; try again"
+    lead = _clean_lead(req.get("lead"))
+    if lead and "/" not in lead:  # a remote lead has no session ID here: bus checks that it is a live lead
+        return verify_binding({"node": lead, "agent": req.get("lead_agent"), "native_id": req.get("lead_native_id")},
+                              db_path=db_path)
+    return None
+
+
+def lead_of_session(agent: str, native_id: str, db_path: Path | None = None) -> str | None:
+    """The node name of this session when it is a live lead now, else None."""
+    clear_cache()
+    return next((n["name"] for n in load_nodes(db_path) if n.get("kind") == agent and n.get("native_id") == native_id
+                 and n.get("role") == "orchestrator" and n.get("gone_at") is None), None)
 
 
 _SEND_FILE_SCRIPT = """
