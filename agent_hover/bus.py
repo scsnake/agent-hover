@@ -702,9 +702,14 @@ def verify_binding(req: dict, db_path: Path | None = None) -> str | None:
     node_name = _clean_name(req.get("node"))
     if not node_name:
         return "invalid node name"
-    expected_agent = req.get("agent")
     clear_cache()
-    node = next((n for n in load_nodes(db_path) if n.get("name") == node_name), None)
+    return node_error(req, load_nodes(db_path))
+
+
+def node_error(req: dict, nodes: list[dict]) -> str | None:
+    """Why the node of a request is not the session (agent, native_id) that it names, or None."""
+    node_name, expected_native, expected_agent = _clean_name(req.get("node")), req.get("native_id"), req.get("agent")
+    node = next((n for n in nodes if n.get("name") == node_name), None)
     if node is None:
         return f"@{node_name} is no longer on agent-bus"
     if node.get("native_id") != expected_native or (expected_agent and node.get("kind") != expected_agent):
@@ -718,6 +723,9 @@ def run_action(req: dict, cli: str | None = None, db_path: Path | None = None) -
     if err or not cmd:
         return False, err or "invalid request"
     bind_err = verify_binding(req, db_path=db_path)
+    if not bind_err and req.get("lead_native_id") and "/" not in (req.get("lead") or ""):
+        bind_err = verify_binding({"node": req.get("lead"), "agent": req.get("lead_agent"),
+                                   "native_id": req["lead_native_id"]}, db_path=db_path)
     if bind_err:
         return False, bind_err
     try:
@@ -731,7 +739,7 @@ def run_action(req: dict, cli: str | None = None, db_path: Path | None = None) -
     return True, ""
 
 
-_REGISTER_SCRIPT = """
+REGISTER_SCRIPT = """
 import asyncio
 import json, sys
 from agent_bus import adapters, delivery, ops
@@ -748,6 +756,13 @@ try:
     if existing is not None:
         print(json.dumps({"ok": False, "error": f"session is already @{existing['name']} ({existing['role']})"}))
         raise SystemExit(0)
+    if req.get("lead_session"):
+        n = b.node(lead)
+        why = ("another session" if n is None or [n["kind"], n["native_id"]] != req["lead_session"]
+               else "not a live lead" if n["role"] != "orchestrator" or n["gone_at"] is not None else "")
+        if why:
+            print(json.dumps({"ok": False, "error": f"@{lead} is {why} now; try again"}))
+            raise SystemExit(0)
     if kind == "agy":
         tf = adapters.agy.agy_token_file(b.root, native_id)
         if not tf.is_file() or not adapters.agy.token_alive(adapters.agy.read_env_file(tf)):
@@ -814,6 +829,9 @@ def validate_register(req: dict, rec: dict | None) -> tuple[dict | None, str | N
         "name": name,
         "lead": lead,
     }
+    boss = [req.get("lead_agent"), req.get("lead_native_id")]
+    if lead and lead != "none" and "/" not in lead and all(isinstance(x, str) and x for x in boss):
+        payload["lead_session"] = boss  # the lead must still be this session
     return payload, None
 
 
@@ -847,7 +865,7 @@ def register_session(req: dict, rec: dict | None, py: str | None = None) -> tupl
         return False, "", "agent-bus CLI not found in PATH or ~/.local/bin"
     try:
         r = subprocess.run(
-            [exe, "-c", _REGISTER_SCRIPT],
+            [exe, "-c", REGISTER_SCRIPT],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
@@ -859,13 +877,18 @@ def register_session(req: dict, rec: dict | None, py: str | None = None) -> tupl
     if r.returncode != 0:
         msg = (r.stderr or out_text or f"agent-bus exited {r.returncode}").strip()
         return False, "", msg.splitlines()[-1][:200]
+    clear_cache()
+    return parse_register(out_text)
+
+
+def parse_register(out_text: str) -> tuple[bool, str, str]:
+    """The (ok, code, message) of register_session from the output of REGISTER_SCRIPT."""
     try:
         data = json.loads(out_text.splitlines()[-1]) if out_text else {}
     except ValueError:
         return False, "", "unexpected response from agent-bus"
     if not data.get("ok"):
         return False, str(data.get("code") or ""), str(data.get("error") or "agent-bus join failed")[:200]
-    clear_cache()
     addr = str(data.get("address") or "")
     if not data.get("delivered"):
         err_detail = str(data.get("deliver_error") or "guide message queued").strip()[:160]
@@ -887,7 +910,7 @@ def plan_drop(req: dict, rec: dict | None, target_rec: dict | None = None) -> tu
         if not isinstance(native, str) or not native:
             return None, "session ID not detected yet; try again in a few seconds"
         if not isinstance(state, dict):
-            return None, "that tab is closed"
+            return None, "that session is gone, or its device did not answer"
         if (state.get("agent"), state.get("agent_session")) != (agent, native):
             return None, "another session runs in that tab now; try again"
         if req.get(f"{prefix}node"):
@@ -912,7 +935,8 @@ def plan_drop(req: dict, rec: dict | None, target_rec: dict | None = None) -> tu
         lead = _clean_lead(req.get("lead"))
         if not lead or lead == "none":
             return None, "invalid lead name"
-        if lead == join.get("node"):
+        # A bare lead is on this Mac, or on lead_host. A node of another device can have the same name.
+        if "/" not in lead and lead == join.get("node") and (":" not in sid or req.get("lead_host")):
             return None, f"@{lead} cannot join its own team"
         if "/" not in lead and not all(isinstance(req.get(k), str) and req[k] for k in ("lead_agent", "lead_native_id")):
             return None, f"cannot verify the lead @{lead}"
@@ -926,28 +950,70 @@ def plan_drop(req: dict, rec: dict | None, target_rec: dict | None = None) -> tu
     return {"lead": None, "promote": promote, "join": join}, None
 
 
-def verify_drop(req: dict, db_path: Path | None = None) -> str | None:
+def verify_drop(req: dict, db_path: Path | None = None, nodes: list[dict] | None = None) -> str | None:
     """Why a row drop does not match agent-bus any more, or None. The dragged session must have the node,
     role and lead that the panel showed (or no node), and a local lead must still be the same session.
-    Checked before the first change and again just before the join: the target can take a minute."""
+    Checked before the first change and again just before the join: the target can take a minute.
+    nodes: the nodes of the dragged session's own device, when it is not this Mac."""
     clear_cache()
-    nodes = load_nodes(db_path)
+    nodes = load_nodes(db_path) if nodes is None else nodes
     me = next((n for n in nodes if (n.get("kind"), n.get("native_id")) == (req.get("agent"), req.get("agent_session"))),
               None)
     shown = (_clean_name(req.get("node")), req.get("role"), req.get("current_lead") or None) if req.get("node") else None
     if (me and (me["name"], me.get("role"), me.get("lead") or None)) != shown:
         return "the dragged session changed on agent-bus; try again"
     lead = _clean_lead(req.get("lead"))
-    if lead and "/" not in lead:  # a remote lead has no session ID here: bus checks that it is a live lead
-        return verify_binding({"node": lead, "agent": req.get("lead_agent"), "native_id": req.get("lead_native_id")},
-                              db_path=db_path)
+    if lead and "/" not in lead:  # a lead on another device: daemon._lead_error
+        return lead_error(lead, req, nodes if req.get("lead_host") else load_nodes(db_path))
     return None
 
 
-def lead_of_session(agent: str, native_id: str, db_path: Path | None = None) -> str | None:
-    """The node name of this session when it is a live lead now, else None."""
+def verify_target(req: dict, nodes: list[dict]) -> str | None:
+    """Why the target of a row drop must not become a lead, or None: on its device's agent-bus, it must still
+    have the node that the panel showed (or none), and no team."""
+    me = next((n for n in nodes if (n.get("kind"), n.get("native_id"))
+               == (req.get("target_agent"), req.get("target_agent_session"))), None)
+    if (me and me["name"]) != (_clean_name(req.get("target_node")) if req.get("target_node") else None):
+        return "the target session changed on agent-bus; try again"
+    if me and (me.get("role") == "orchestrator" or me.get("lead")):
+        return "the target session has a team now; try again"
+    return None
+
+
+def device_settings() -> tuple[str, bool]:
+    """(agent-bus device name, cross-device mode on) of this Mac."""
+    return _read_settings(bus_db_path().parent)
+
+
+def knows_lead(lead: str) -> bool:
+    """Does agent-bus on this Mac know this live lead of another device (`<device>/@<name>`)?"""
     clear_cache()
-    return next((n["name"] for n in load_nodes(db_path) if n.get("kind") == agent and n.get("native_id") == native_id
+    return lead in live_remote_leads(load_snapshot()[1])
+
+
+def lead_ids(name: str, nodes: list[dict]) -> dict:
+    """The session of a live lead, as the fields of a request, or {}."""
+    n = next((n for n in nodes if n.get("name") == name and n.get("role") == "orchestrator"
+              and n.get("gone_at") is None), None)
+    return {"lead_agent": n.get("kind"), "lead_native_id": n.get("native_id")} if n else {}
+
+
+def lead_error(name: str, req: dict, nodes: list[dict]) -> str | None:
+    """Why this name is not the live lead that the request means (lead_agent, lead_native_id), or None."""
+    ids = (req.get("lead_agent"), req.get("lead_native_id"))
+    if not all(isinstance(x, str) and x for x in ids):
+        return f"cannot verify the lead @{name}"
+    n = next((n for n in nodes if n.get("name") == name), None)
+    if n is None or (n.get("kind"), n.get("native_id")) != ids:
+        return f"@{name} now belongs to another session; try again"
+    if n.get("role") != "orchestrator" or n.get("gone_at") is not None:
+        return f"@{name} is not a live lead now; try again"
+    return None
+
+
+def lead_of_session(agent: str, native_id: str, nodes: list[dict]) -> str | None:
+    """The node name of this session when it is a live lead, else None."""
+    return next((n["name"] for n in nodes if n.get("kind") == agent and n.get("native_id") == native_id
                  and n.get("role") == "orchestrator" and n.get("gone_at") is None), None)
 
 

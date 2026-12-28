@@ -33,7 +33,7 @@ Keep only a few AI coding agent tabs visible in **iTerm2**. The other agent tabs
 | Edge bar | Drag the pill against the right edge of the screen, push a little past it and hold for a moment (a blue border appears), then release. It becomes a thin bar in the color of the most urgent state. Hover it to see the panel; drag it away from the edge to undock |
 | Model | Hover a row to see the agent and its model (also a custom provider, for example Codex with a local model) |
 | Safe typing | An automatic unbury waits until you stop typing for 3 s, so your keys never go to the wrong agent |
-| Remote hosts | Agents in tmux panes on other machines (SSH) show in the same panel, with a server mark. Read-only: nothing is installed on the host. See [Remote hosts](#remote-hosts-tmux-over-ssh) |
+| Remote hosts | Agents in tmux panes on other machines (SSH) show in the same panel, with a server mark. Nothing is installed on the host. Read-only, except on a [trusted device](#trusted-devices). See [Remote hosts](#remote-hosts-tmux-over-ssh) |
 | Agent teams (`agent-bus`, optional) | Optional integration with [agent-bus](https://github.com/scsnake/agent-bus). When `~/.agent-bus/bus.db` is present (read-only; ignored when absent), teamed tabs are grouped in a thin frame with the lead at the top and tree connectors (`├─` / `└─`) for workers, kept out of the stale fold while any teammate is active, and matched on remote tmux hosts too. Custom team names appear on team hover, right-clicking local rows adds team actions (make lead, join team, rename, name team, move worker, switch role, end group, remove), dragging a local row to another row joins that row's team, and optional [cross-device](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md) remote sessions appear in a read-only **Remote** section. For `agent-bus` setup and details, see [agent-bus](https://github.com/scsnake/agent-bus) |
 | Settings | `~/.agent-hover/config.json`: font size, panel width, N, idle time |
 
@@ -92,7 +92,7 @@ Start the daemon from a plain shell tab, not from inside an agent session.
 | Hover a row | Pin icon: **Pin** / **Unpin**. Eye-slash icon: **Hide now** (local visible tabs) |
 | Right-click a row | **Pin** / **Unpin**, **Hide now** |
 | Click the magnifier | Search mode: type to filter. Turn on **chat** to search the chat text. **Enter** raises the first tab; **Esc** ends the search |
-| Drag a local row to another row (`agent-bus`) | That session joins the other row's team as a worker. If the other session has no team, it becomes the lead first. A label at the cursor shows the result before you release. Release outside a target to cancel. A dialog asks first when the dragged session is itself a lead, because its own team ends |
+| Drag a local row, or a row of a [trusted device](#trusted-devices), to another row (`agent-bus`) | That session joins the other row's team as a worker. If the other session has no team, it becomes the lead first. A label at the cursor shows the result before you release. Release outside a target to cancel. A dialog asks first when the dragged session is itself a lead, because its own team ends |
 | Drag the pill | Move the panel. Drop it at the right screen edge to get the edge bar |
 
 The panel shows only on the first desktop Space. It is hidden on other Spaces and on full-screen apps.
@@ -202,6 +202,44 @@ Hover Peek runs `tmux capture-pane -p`. Only a click changes something. If a loc
 - Only agents in tmux panes show (on a Windows PC, also Claude outside tmux). A Codex session file is found through `/proc` (Linux) or `lsof`.
 - Remote rows are not hidden or moved: there is no local tab to bury.
 
+### Trusted devices
+
+By default, the panel only reads a remote host. On a trusted device, its rows also have these actions:
+
+- **Teams (`agent-bus`):** drag the row, or right-click it: join, move, make a lead, rename, name or end a team, leave. This works between this Mac and the device, and between two trusted devices.
+- **Close on HOST…:** closes the tmux pane of an idle session, and its agent stops. A dialog asks first.
+
+Set `"trusted"` for one host, or in `"remote"` for all hosts. The value of a host has priority.
+
+| `"trusted"` | The host is trusted |
+|---|---|
+| `false` (default) | Never |
+| `true` | Always |
+| `"tailscale"` | While its ssh address is a device of your own tailnet. Not through a jump host or a proxy command, and not a device that another tailnet shares with you |
+
+```json
+"remote": {
+  "trusted": "tailscale",
+  "hosts": [
+    {"name": "gpu-box", "connect": ["ssh", "gpu-box"]},
+    {"name": "lab", "connect": ["ssh", "lab"], "trusted": false}
+  ]
+}
+```
+
+`./run.sh remote check gpu-box` shows if the host is trusted. Restart the daemon after a change.
+
+- **WARNING:** any program that runs as you on this Mac can write a panel request, also an agent. On a trusted device, such a request can change teams and close idle sessions. It cannot run other commands.
+- A tailnet device that is not in `remote.hosts` is never trusted and never contacted.
+- Trust goes one way: this Mac acts on the host. The host gets no new access to this Mac.
+- The daemon checks the trust again before each change, also between the steps of a drop. It reads the host again and refuses the action when another session runs in that pane now.
+- The last check runs on the host, in the same script as the change: a bus name must still be the session that the panel showed, and a pane must still be the pane of that agent. A lead on another device is checked on its own device, just before the join: on this Mac or on a trusted host. For a lead on a host that is not trusted, agent-bus checks only that the name is a live lead.
+- `"tailscale"` checks the name in your ssh config, not the address that ssh connects to. A wrong `/etc/hosts` or DNS entry can send that name to another machine. Only the ssh host key check then stops the connection, so do not turn off `StrictHostKeyChecking` for these hosts.
+- A team on one host needs no cross-device mode, and no agent-bus on this Mac. A team between two trusted hosts also needs no agent-bus on this Mac. A team across two devices needs the cross-device mode of agent-bus (`bus remote init`) on both, each with its own device name. A new lead can take up to 90 seconds to reach the other device. The notice line shows the wait.
+- Close does not check for subagents or background tasks on the host. It refuses a Codex or agy session when its screen cannot be read, or when the host cannot tell which conversation the process has open.
+- An agy session on the host must run `/bus` once itself before the panel can add it to a team.
+- A Windows PC cannot be a trusted device yet, also not its WSL.
+
 ### A Windows PC
 
 The Claude Code sessions of a Windows PC can show too, in tmux inside WSL or not. Nothing is installed on the PC. Codex and agy show only when they run in WSL itself, in tmux.
@@ -245,7 +283,7 @@ Then add `bind W new-window '~/.local/bin/win-pwsh'` to `~/.tmux.conf`, and star
 | `./run.sh panel` / `panel-stop` | Start / stop the panel |
 | `./run.sh search [--chat] [--closed] WORD` | Find agent tabs by name, folder, chat text; `--closed` adds recently closed agents with their resume command |
 | `./run.sh reopen [--all\|--discard]` | Agents open before a restart: list them, reopen all, or forget them |
-| `./run.sh remote script` / `remote check NAME` | Print the read-only script for remote hosts / run one scan on a host and list its agent panes |
+| `./run.sh remote script` / `remote check NAME` | Print the read-only script for remote hosts / run one scan on a host, list its agent panes and show if it is trusted |
 
 ## What it changes, and how to undo it
 
@@ -271,7 +309,7 @@ To undo:
 Everything stays on your Mac. There are no network calls, except:
 
 - the update check if you turn it on (`"update_check": true`): once a day, `git ls-remote` asks GitHub for the newest commit ID. It only shows a mark; it never downloads or installs.
-- the remote hosts that you add (`"remote"`): the read-only scan through your own `connect` command (see [Remote hosts](#remote-hosts-tmux-over-ssh)). Its result stays in memory and in `~/.agent-hover/panel.json`.
+- the remote hosts that you add (`"remote"`): the read-only scan through your own `connect` command (see [Remote hosts](#remote-hosts-tmux-over-ssh)). Its result stays in memory and in `~/.agent-hover/panel.json`. On a [trusted device](#trusted-devices), also the team and close actions that you start.
 
 - The hooks store each agent's state, its folder, and the text of a pending question.
 - The chat search and the model name in the hover frame read the agents' own transcript files (`~/.claude/projects`, `~/.codex/sessions`), only when you search or for the open tabs.

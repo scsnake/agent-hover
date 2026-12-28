@@ -40,7 +40,7 @@ import threading
 import time
 from pathlib import Path
 
-from agent_hover import agents, bus, quota, states
+from agent_hover import agents, bus, quota, states, trusted
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 PANE_RE = re.compile(r"%\d+")
@@ -52,6 +52,7 @@ FIELDS = ["pid", "pane_id", "session_name", "window_index", "pane_pid", "pane_ac
           "session_attached", "pane_current_path", "window_name", "pane_index", "pane_title"]
 SEP = "|~|"  # tmux prints control characters as \ooo, so not \x1f
 CODEX_TAIL = 65536  # bytes of each Codex session file per scan: the last turn record and limits
+TRUST_EVERY_S = 60.0
 MODEL_EVERY_S = 60.0
 ATTACH_TMUX = "tmux attach -t {pane} \\; select-window -t {pane} \\; select-pane -t {pane}"
 SCREEN_LINES = 30  # last non-empty screen lines of a Codex or agy pane per scan
@@ -462,6 +463,7 @@ def collect_script(models=(), screens=()):
              CODEX_PART.replace("TAIL", str(CODEX_TAIL)),
              CODEX_INDEX_PART,
              AGY_PART,
+             '[ -n "$(PATH="$HOME/.local/bin:$PATH" command -v bus)" ] && echo "$S hasbus"',
              BUS_PART]
     for agent, sid, path in models:
         if not states.UUID_RE.fullmatch(str(sid)):
@@ -480,10 +482,10 @@ def collect_script(models=(), screens=()):
 
 
 def parse_output(text):
-    """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "win", "wsl", "complete"}.
+    """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "has_bus", "win", "wsl", "complete"}.
     "win" and "wsl" come only from a Windows PC (windows_host.py)."""
     out = {"host": "", "panes": [], "ps": {}, "claude": [], "codex": [], "codex_titles": {}, "agy": [],
-           "models": {}, "screens": {}, "bus": [], "win": {}, "wsl": "", "complete": False}
+           "models": {}, "screens": {}, "bus": [], "has_bus": False, "win": {}, "wsl": "", "complete": False}
     section, body = None, []
 
     def close():
@@ -549,6 +551,8 @@ def parse_output(text):
         elif kind == "screen":
             if PANE_RE.fullmatch(args.strip()):
                 out["screens"][args.strip()] = body[-SCREEN_LINES:]
+        elif kind == "hasbus":
+            out["has_bus"] = True
         elif kind == "bus":
             try:
                 data = json.loads("\n".join(body))
@@ -727,7 +731,7 @@ def build_rows(parsed, now):
                 desc = [a for a in agy_items if is_self_or_descendant(a["pid"], f["pid"])]
                 pick = desc[0] if len(desc) == 1 else None
             if pick:
-                f["agent_session"] = pick["conversation"]
+                f["agent_session"], f["session_pid"] = pick["conversation"], pick["pid"]
                 if pick["title"]:
                     f["name"] = pick["title"]
         if f["agent"] == "codex" and f["state"] in (states.WORKING, states.IDLE):
@@ -762,6 +766,10 @@ def build_rows(parsed, now):
                      "question": f.get("question") if waiting else None,
                      "resets_at": f.get("resets_at") if waiting else None,
                      "since": f["since"], "agent_session": f.get("agent_session"), "path": f.get("path"),
+                     "session_pid": f.get("session_pid", f["pid"]), "pane_pid": p["pane_pid"], "tmux_pid": p["pid"],
+                     "blocked": f["agent"] == "codex" and bool(  # a prompt, also after a finished turn (done)
+                         codex_blocker(p["pane_title"], parsed["screens"].get(pane))),
+                     "screen_read": bool(parsed["screens"].get(pane)),
                      "screen_state": bool(f.get("screen")), "quota": f.get("quota"), "status": f.get("status"),
                      "cpu": cpu, "mem_mb": mem,
                      "active": p["pane_active"] == "1" and p["window_active"] == "1"
@@ -803,9 +811,11 @@ def _norm_terminal(value, default="auto"):
 
 
 class Host:
-    """One remote host: a thread scans it each interval; peek and select run on request."""
+    """One remote host: a thread scans it each interval; peek and select run on request. On a trusted host
+    (trusted.py), the panel's agent-bus actions and close run too."""
+    can_act = True
 
-    def __init__(self, cfg, log=None, default_terminal="auto"):
+    def __init__(self, cfg, log=None, default_terminal="auto", default_trust=False):
         self.name = cfg["name"]
         self.user_connect = list(cfg["connect"])
         self.connect = with_ssh_options(self.user_connect, cfg.get("share_connection", True) is not False)
@@ -815,6 +825,13 @@ class Host:
         interval = cfg.get("interval_s", 5)
         self.interval = float(interval) if isinstance(interval, (int, float)) and interval >= 1 else 5.0
         self.log = log or (lambda kind, **kw: None)
+        self.trust_rule = cfg.get("trusted", default_trust)
+        if not trusted.valid_rule(self.trust_rule):
+            self.log("remote_trust", host=self.name, why='"trusted" must be true, false or "tailscale"')
+            self.trust_rule = False
+        self.trusted, self.trust_ts = False, 0.0  # the last check_trust, for the panel
+        self.has_bus = False  # the bus command is installed there
+        self.nodes = []  # its agent-bus nodes in the last scan, also those of sessions with no row
         self.rows, self.ts, self.online = {}, 0.0, False
         self.direct = False  # the host sees our ssh connections with their local address and port
         self.models, self.models_ts = {}, 0.0  # agent session -> model
@@ -845,6 +862,7 @@ class Host:
         parsed = parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
             return None, {}, code, out
+        self.has_bus, self.nodes = parsed["has_bus"], parsed["bus"]
         return build_rows(parsed, now), parsed["models"], code, out
 
     def scan(self, now=None):
@@ -882,6 +900,22 @@ class Host:
             self.log("remote_up", host=self.name, rows=len(rows))
         return True
 
+    def check_trust(self):
+        """Is the host trusted now? The scan thread asks each minute, and each action asks again."""
+        now = bool(self.can_act and self.trust_rule and (self.trust_rule is True or trusted.in_tailnet(self.user_connect)))
+        if now != self.trusted:
+            self.log("remote_trust", host=self.name, trusted=now, rule=self.trust_rule)
+        self.trusted, self.trust_ts = now, time.time()
+        return now
+
+    def look(self, screens=()):
+        """(rows, agent-bus nodes) of the host right now, for a check before an action; None: no answer."""
+        code, out = self.run(collect_script((), screens))
+        parsed = parse_output(out) if code == 0 else None
+        if not parsed or not parsed["complete"]:
+            return None
+        return build_rows(parsed, time.time()), parsed["bus"]
+
     def script(self):
         return collect_script()
 
@@ -893,6 +927,8 @@ class Host:
         fails = 0
         while not self.stopped.is_set():
             try:
+                if time.time() - self.trust_ts > TRUST_EVERY_S:
+                    self.check_trust()
                 ok = self.scan()
             except Exception as e:  # noqa: BLE001 - a parse bug must not end the scans
                 self.log("remote_error", host=self.name, error=f"{type(e).__name__}: {e}"[:300])
@@ -908,6 +944,11 @@ class Host:
         now = time.time() if now is None else now
         with self.lock:
             return dict(self.rows) if now - self.ts <= max(3 * self.interval, 30.0) else {}
+
+    def fresh_nodes(self, now=None):
+        """The last scan's agent-bus nodes, or [] when it is too old."""
+        now = time.time() if now is None else now
+        return list(self.nodes) if now - self.ts <= max(3 * self.interval, 30.0) else []
 
     def peek(self, pane):
         """The last screen lines of a pane (tmux capture-pane), or []."""
@@ -982,7 +1023,7 @@ def load_hosts(config, log=None):
             continue
         names.add(name)
         kind = windows_host.WindowsHost if windows else Host
-        hosts.append(kind(cfg, log=log, default_terminal=default_terminal))
+        hosts.append(kind(cfg, log=log, default_terminal=default_terminal, default_trust=remote.get("trusted", False)))
     return hosts
 
 
@@ -1004,6 +1045,7 @@ def main():
         print(f"  {r['tmux_session']}:{r['window']} {r['pane'] or '-':<5} {r['agent']:<7} {r['state']:<8} "
               f"{r['name'][:40]:<40} {r.get('model') or ''}")
     first = next((r for r in host.rows.values() if r["pane"]), None)
+    print(f"trusted: {'yes' if host.check_trust() else 'no'} (rule: {json.dumps(host.trust_rule)})")
     print(f"attach: {host.attach_command(first) if first else host.attach}")
 
 

@@ -120,6 +120,7 @@ def test_remote_done_until_seen(monkeypatch):
 
     class FakeHost:
         name = "gpu"
+        trusted = has_bus = False
         rows = {}
 
         def fresh_rows(self, now):

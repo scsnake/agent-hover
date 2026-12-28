@@ -426,12 +426,16 @@ def test_run_remote_only_and_reconnecting_fallback_when_iterm_api_off(tmp_path, 
     class FakeHost:
         name = "gpubox"
         terminal = "wezterm"
+        trusted = has_bus = False
 
         def start(self):
             self.started = True
 
         def stop(self):
             self.stopped = True
+
+        def fresh_nodes(self, now=None):
+            return []
 
         def fresh_rows(self, now=None):
             return {"tmux-1-4": {"key": "tmux-1-4", "pane": "%4", "tmux_session": "a", "window": "1",
@@ -574,12 +578,16 @@ def test_pass2_same_ssh_pid_expiry_and_remote_runtime_handoff(tmp_path, monkeypa
     class ResetHost:
         name = "gpubox"
         terminal = "wezterm"
+        trusted = has_bus = False
 
         def start(self):
             pass
 
         def stop(self):
             pass
+
+        def fresh_nodes(self, now=None):
+            return []
 
         def fresh_rows(self, now=None):
             return {"tmux-1-4": {"key": "tmux-1-4", "pane": "%4", "tmux_session": "a", "window": "1",
@@ -783,6 +791,9 @@ def test_pass4_nat_preservation_mosh_focus_shared_scanners_and_startup_pane(tmp_
 
         def stop(self):
             SharedHost.stops += 1
+
+        def fresh_nodes(self, now=None):
+            return []
 
         def fresh_rows(self, now=None):
             return {}

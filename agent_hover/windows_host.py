@@ -150,9 +150,12 @@ def build_rows(parsed, linux, now, cpu=None):
 
 
 class WindowsHost(remote.Host):
-    def __init__(self, cfg, log=None, default_terminal="auto"):
+    can_act = False  # trusted.py runs sh scripts; a Windows PC has its bus in PowerShell
+
+    def __init__(self, cfg, log=None, default_terminal="auto", default_trust=False):
         self.wsl = cfg.get("wsl")
-        super().__init__({"interval_s": INTERVAL_S, **cfg}, log=log, default_terminal=default_terminal)
+        super().__init__({"interval_s": INTERVAL_S, **cfg}, log=log, default_terminal=default_terminal,
+                         default_trust=default_trust)
         self.wsl_running = False
         self.linux, self.linux_ts = None, 0.0  # the last good scan in WSL
         self.cpu_ms = {}  # pid -> (time, CPU ms used so far) of the last scan

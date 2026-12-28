@@ -27,6 +27,7 @@
   },
   "remote": {
     "terminal": "auto",
+    "trusted": false,
     "hosts": []
   },
   "update_check": false

@@ -256,11 +256,12 @@ def test_daemon_handles_bus_action_requests(tmp_path, monkeypatch):
 
     (tmp_path / "requests" / "1.json").write_text(json.dumps({"action": "bus_rename", "session": "S1", "node": "ok", "new_name": "n2"}))
     (tmp_path / "requests" / "2.json").write_text(json.dumps({"action": "bus_rename", "session": "S1", "node": "bad", "new_name": "n2"}))
-    # Remote bus actions are ignored (remote hosts are read-only).
+    # A bus action on a host that is not a trusted device does not run.
     (tmp_path / "requests" / "3.json").write_text(json.dumps({"action": "bus_rm", "session": "gpu:tmux-1-1", "node": "ok"}))
     asyncio.run(daemon.handle_requests(ITerm2Backend(EmptyApp()), {}, {}))
     assert len(ran) == 1 and ran[0]["new_name"] == "n2"
-    assert notices == [("agent-bus action failed", "name taken")]
+    assert sorted(notices) == [("Remote action failed", "this host is not a trusted device"),
+                               ("agent-bus action failed", "name taken")]
 
 
 def test_verify_binding_rejects_taken_over_node(tmp_path):
@@ -1591,6 +1592,6 @@ def test_lead_of_session(tmp_path):
         {"name": "old", "kind": "claude", "native_id": "c2", "role": "orchestrator", "gone_at": 5.0},
         {"name": "w1", "kind": "codex", "native_id": "x1", "role": "worker", "lead": "boss"},
     ])
-    assert bus.lead_of_session("claude", "c1", db) == "boss"
-    assert bus.lead_of_session("claude", "c2", db) is None
-    assert bus.lead_of_session("codex", "x1", db) is None
+    assert bus.lead_of_session("claude", "c1", bus.load_nodes(db)) == "boss"
+    assert bus.lead_of_session("claude", "c2", bus.load_nodes(db)) is None
+    assert bus.lead_of_session("codex", "x1", bus.load_nodes(db)) is None

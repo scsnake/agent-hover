@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 
-from agent_hover import activity, agents, bus, commands, marks, quota, remote, reopen, search, sleeps, states, subagents, wezterm_cli
+from agent_hover import activity, agents, bus, commands, marks, quota, remote, reopen, search, sleeps, states, subagents, trusted, wezterm_cli
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, agy_process_info, detect_agent, process_table, seed_record, title_state,
@@ -348,7 +348,8 @@ def remote_order(host_rank, rows):
 
 
 def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None, bus_lead_bindings=None,
-                bus_team_names=None, bus_available=None, bus_remote=None, bus_notice=None, bus_root=None):
+                bus_team_names=None, bus_available=None, bus_remote=None, bus_notice=None, bus_root=None,
+                bus_host_leads=None):
     """Snapshot for the hover panel, in tab bar order (tab_order; the panel sorts by "order"
     too, and keeps a row in place while the list is open). reopen_offer:
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
@@ -368,6 +369,8 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
         payload["bus_leads"] = list(bus_leads)
     if bus_lead_bindings is not None:
         payload["bus_lead_bindings"] = dict(bus_lead_bindings)
+    if bus_host_leads is not None:
+        payload["bus_host_leads"] = list(bus_host_leads)
     if bus_team_names is not None:
         payload["bus_team_names"] = dict(bus_team_names)
     if bus_available is not None:
@@ -527,6 +530,7 @@ def write_peek_lines(sid, lines):
 
 
 BUS_NOTICE_S = 6.0
+BUS_DROP_SYNC_S = 90.0  # a new lead on another device: agent-bus tells its peers about every 30 s
 BUS_DROP_AGY_S = 60.0  # a drop on an unjoined agy tab: how long its agent has to run the "bus lead" command
 
 
@@ -535,8 +539,61 @@ def _set_notice(notice_ref, text, ok):
         notice_ref[0] = {"text": str(text)[:180], "ok": bool(ok), "ts": time.time()}
 
 
-async def _exec_bus_action(req, notice_ref=None):
-    ok, err = await asyncio.to_thread(bus.run_action, req)
+def _lead_route(req, hosts, host, device, cross):
+    """(the lead of a request as the changed session's device names it, None) or (None, why not). The panel
+    names a lead: bare = on this Mac, or on lead_host when that is the session's own host; else
+    <device>/@<name>, with lead_host when it knows the lead's host. host: the session's host, None = this Mac.
+    Two machines can have one device name ("local" is the default), so the hosts are compared, not only it."""
+    lead, lead_host = req.get("lead"), req.get("lead_host") or None
+    own = host.name if host else None
+    if lead in (None, "", "none"):
+        return "none", None
+    here, here_cross = bus.device_settings()
+    if "/" not in lead:
+        if lead_host:
+            return (lead, None) if lead_host == own else (None, "that team is on another host")
+        if own is None:
+            return lead, None
+        return (f"{here}/@{lead}", None) if trusted.can_cross(device, cross, here, here_cross) else (None, trusted.NO_CROSS)
+    lead_device = lead.partition("/@")[0]
+    named = trusted.named_by(hosts, lead_device) | ({lead_host} if lead_host else set())
+    if own and device == lead_device:
+        named.add(own)
+    if len(named) > 1:
+        return None, trusted.SAME_NAME.format(lead_device)
+    if own and device == lead_device:
+        return trusted.lead_for(lead, device, here), None
+    return (lead, None) if trusted.can_cross(device, cross, lead_device, True) else (None, trusted.NO_CROSS)
+
+
+async def _lead_error(req, hosts, own=None):
+    """Why the lead of a request is not the session that the panel showed, or None. Read on the lead's own
+    device, just before the change: the device of the changed session does not know the ID of a lead on another
+    one. A lead on `own`, the host of that session, is checked there with the change (trusted.py). On a host
+    that is not trusted, agent-bus checks only that the name is a live lead."""
+    lead, lead_host = req.get("lead"), req.get("lead_host") or None
+    if lead in (None, "", "none") or (lead_host and lead_host == own):
+        return None
+    device, _, name = lead.rpartition("/@")
+    if not lead_host:
+        if device:
+            return None
+        bus.clear_cache()
+        return bus.lead_error(name, req, await asyncio.to_thread(bus.load_nodes))
+    host = next((h for h in hosts if h.name == lead_host), None)
+    if host is None:
+        return f"{lead_host} is not in the panel now; try again"
+    if not await asyncio.to_thread(host.check_trust):
+        return None
+    if (await asyncio.to_thread(trusted.device_of, host))[0] != device:
+        return f"{lead_host} has another agent-bus device name now; try again"
+    seen = await asyncio.to_thread(host.look)
+    return bus.lead_error(name, req, seen[1]) if seen else f"{lead_host} did not answer"
+
+
+async def _exec_bus_action(req, notice_ref=None, hosts=()):
+    err = await _lead_error(req, hosts) if req.get("lead_host") else None
+    ok, err = (False, err) if err else await asyncio.to_thread(bus.run_action, req)
     log("bus_action", action=req.get("action"), node=req.get("node"), ok=ok,
         **({"error": err} if err else {}))
     if not ok and err:
@@ -572,10 +629,11 @@ async def _send_agy_prompt(term, sid, text, vim_mode=False):
     await term.send_text(sid, "\r", broadcast=False)
 
 
-async def _exec_bus_register(term, sid, req, rec, notice_ref=None, fail_prefix=""):
+async def _exec_bus_register(term, sid, req, rec, notice_ref=None, fail_prefix="", hosts=()):
     """Join an unjoined tab to agent-bus. Returns "joined", "sent" (an agy tab got the command to run) or "".
     fail_prefix: what a row drop changed already, for the error message."""
-    ok, code, msg = await asyncio.to_thread(bus.register_session, req, rec)
+    err = await _lead_error(req, hosts) if hosts and req.get("lead_host") else None
+    ok, code, msg = (False, "", err) if err else await asyncio.to_thread(bus.register_session, req, rec)
     if ok:
         if code == "guide_undelivered":
             log("bus_register", action=req.get("action"), session=sid, ok=True, delivered=False, warning=msg)
@@ -617,11 +675,56 @@ async def _exec_bus_register(term, sid, req, rec, notice_ref=None, fail_prefix="
 _drop_busy = set()  # the tabs of the row drops that run now: a slow one must not undo a newer choice
 
 
-async def _exec_bus_drop(term, req, notice_ref=None):
+class _Side:
+    """One session of a row drop: its tab on this Mac, or its row on a remote host."""
+
+    def __init__(self, term, sid, hosts):
+        far = remote.split_sid(sid)
+        self.term, self.sid, self.key, self.far = term, sid, far[1] if far else sid, bool(far)
+        self.host = next((h for h in hosts if far and h.name == far[0]), None)
+        self.rec, self.nodes, self.device, self.cross = None, [], "local", False
+
+    async def error(self):
+        """Why the panel may not change this session's device, or None. Reads the device name once."""
+        if not self.far:
+            self.device, self.cross = bus.device_settings()
+            return None
+        if self.host is None or not await asyncio.to_thread(self.host.check_trust):
+            return f"{self.sid.partition(':')[0]} is not a trusted device"
+        self.device, self.cross = await asyncio.to_thread(trusted.device_of, self.host)
+        return None
+
+    async def look(self):
+        """Read the session's state (rec) and its device's agent-bus nodes as they are now."""
+        if self.far:
+            rows, self.nodes = await asyncio.to_thread(self.host.look) or ({}, [])
+            self.rec = rows.get(self.key)
+        else:
+            self.rec = states.read_state(self.sid) if self.term is not None and self.term.exists(self.sid) else None
+            bus.clear_cache()
+            self.nodes = await asyncio.to_thread(bus.load_nodes)
+
+    async def run(self, req, notice_ref=None, fail_prefix=""):
+        """A bus action or a registration for this session: ("joined" | "sent" | "", error, shown already)."""
+        if req["action"] in bus.BUS_REGISTER_ACTIONS:
+            if not self.far:
+                how = await _exec_bus_register(self.term, self.sid, req, self.rec, notice_ref=notice_ref,
+                                               fail_prefix=fail_prefix)
+                return how, "", True
+            ok, _, msg = await asyncio.to_thread(trusted.register, self.host, req, self.rec)
+        elif self.far:
+            ok, msg = await asyncio.to_thread(trusted.run_action, self.host, req)
+        else:
+            ok, msg = await asyncio.to_thread(bus.run_action, req)
+        return "joined" if ok else "", "" if ok else msg, False
+
+
+async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
     """A row dropped on another row: the target becomes a lead first when it has no team, then the
-    dragged session joins. Each step goes the same way as its right-click action."""
+    dragged session joins. Each step goes the same way as its right-click action. A step for a session
+    on another device runs there, and only on a trusted one (trusted.py)."""
     sid, target = req["session"], req.get("target_session")
-    target = target if isinstance(target, str) and target and not remote.split_sid(target) else None
+    target = target if isinstance(target, str) and target else None
     done = ""  # what changed already, for a later error
 
     def fail(text):
@@ -629,64 +732,167 @@ async def _exec_bus_drop(term, req, notice_ref=None):
         _set_notice(notice_ref, done + text, ok=False)
         notify("agent-bus join failed", done + text)
 
-    def tab_state(s):
-        return states.read_state(s) if s and term.exists(s) else None
-
-    async def check():
-        """(plan, rec, target_rec, error) from the tabs and agent-bus as they are now."""
-        rec, target_rec = tab_state(sid), tab_state(target)
-        plan, err = bus.plan_drop(req, rec, target_rec)
-        return plan, rec, target_rec, err or await asyncio.to_thread(bus.verify_drop, req)
-
     busy = {s for s in (sid, target) if s}
     if busy & _drop_busy:
         fail("one of these sessions is still joining a team; try again when that ends")
         return
     _drop_busy.update(busy)
     try:
-        plan, rec, target_rec, err = await check()
-        if err:
-            fail(err)
-            return
-        lead, promote = plan["lead"], plan["promote"]
-        if promote:
-            agent, native = req["target_agent"], req["target_agent_session"]
-            if promote["action"] == "bus_lead":
-                how = await _exec_bus_register(term, target, promote, target_rec, notice_ref=notice_ref)
-                if not how:
-                    return  # it showed its own error
-            else:
-                ok, err = await asyncio.to_thread(bus.run_action, promote)
-                if not ok:
-                    fail(f"could not make @{promote['node']} a lead: {err}")
-                    return
-                how = "joined"
-            until = time.monotonic() + (BUS_DROP_AGY_S if how == "sent" else 0)
-            while not (lead := await asyncio.to_thread(bus.lead_of_session, agent, native)):
-                if time.monotonic() >= until:
-                    fail("the target did not become a lead; the dragged session did not join")
-                    return
-                await asyncio.sleep(1)
-            done = f"@{lead} is now a lead, but the dragged session did not join: "
-            # The source can be another session by now. The target counts only by its node (lead above).
-            rec = tab_state(sid)
-            _, err = bus.plan_drop({**req, "lead": lead, "lead_agent": agent, "lead_native_id": native}, rec)
-            err = err or await asyncio.to_thread(bus.verify_drop, req)
+        source, dest = _Side(term, sid, hosts), _Side(term, target, hosts) if target else None
+        sides = [s for s in (source, dest) if s]
+        for s in sides:
+            err = await s.error()
             if err:
                 fail(err)
                 return
-        join = {**plan["join"], "lead": lead}
-        if join["action"] == "bus_join":
-            await _exec_bus_register(term, sid, join, rec, notice_ref=notice_ref, fail_prefix=done)
-            return
-        ok, err = await asyncio.to_thread(bus.run_action, join)
-        if not ok:
+        for s in sides:
+            await s.look()
+        plan, err = bus.plan_drop(req, source.rec, dest.rec if dest else None)
+        err = err or await asyncio.to_thread(bus.verify_drop, req, None, source.nodes)
+        lead, promote = (plan or {}).get("lead"), (plan or {}).get("promote")
+        boss = {k: req.get(k) for k in ("lead_host", "lead_agent", "lead_native_id")}  # who must be the lead
+        if promote and not err:
+            err = bus.verify_target(req, dest.nodes)
+            if not err and dest.host is not source.host and not trusted.can_cross(
+                    source.device, source.cross, dest.device, dest.cross):
+                err = trusted.NO_CROSS
+        elif not err:
+            named, err = _lead_route(req, hosts, source.host, source.device, source.cross)
+        if err:
             fail(err)
             return
-        log("bus_drop", session=sid, node=join["node"], lead=lead, promoted=bool(promote), ok=True)
-        _set_notice(notice_ref, f"@{join['node']} joined {lead if '/' in lead else '@' + lead}", ok=True)
+        if promote:
+            how, err, shown = await dest.run(promote, notice_ref=notice_ref)
+            if not how:
+                if not shown:
+                    fail(f"could not make the target a lead: {err}")
+                return
+            boss = {"lead_agent": req["target_agent"], "lead_native_id": req["target_agent_session"]}
+            until = time.monotonic() + (BUS_DROP_AGY_S if how == "sent" else 0)
+            while True:
+                await dest.look()
+                name = bus.lead_of_session(req["target_agent"], req["target_agent_session"], dest.nodes)
+                if name or time.monotonic() >= until:
+                    break
+                await asyncio.sleep(1)
+            if not name:
+                fail("the target did not become a lead; the dragged session did not join")
+                return
+            lead = f"{dest.device}/@{name}"
+            named = name if dest.host is source.host else lead
+            done = f"@{name} is now a lead, but the dragged session did not join: "
+        join = {**plan["join"], **boss, "lead": named}
+        if source.far and "/" not in join["lead"] and not join.get("lead_native_id"):  # a lead with no row
+            join.update(bus.lead_ids(join["lead"], source.nodes))
+        until = time.monotonic() + BUS_DROP_SYNC_S
+        waited = False
+        while True:
+            # agent-bus on the source's device must know a lead of another device before the join.
+            synced = source.far or "/" not in join["lead"] or await asyncio.to_thread(bus.knows_lead, join["lead"])
+            if promote or waited:  # that took time: the source can be another session by now
+                await source.look()
+                _, err = bus.plan_drop({**req, "lead": lead}, source.rec)
+                err = err or await asyncio.to_thread(bus.verify_drop, req, None, source.nodes)
+                if promote and not err:
+                    await dest.look()  # the lead's own device: the source's device has no session ID of it
+                    if bus.lead_of_session(req["target_agent"], req["target_agent_session"], dest.nodes) != name:
+                        err = f"@{name} is not that session any more"
+                if err:
+                    fail(err)
+                    return
+            if not promote:
+                err = await _lead_error(req, hosts, source.host.name if source.far else None)
+                if err:
+                    fail(err)
+                    return
+            how, err, shown = (await source.run(join, notice_ref=notice_ref, fail_prefix=done) if synced
+                               else ("", f"{join['lead']} {trusted.NOT_SYNCED}", False))
+            if how or shown or trusted.NOT_SYNCED not in err or time.monotonic() >= until:
+                break
+            if not waited:
+                _set_notice(notice_ref, f"Waiting until {source.device} knows {join['lead']}…", ok=True)
+            waited = True
+            await asyncio.sleep(3)
+        if shown:
+            return
+        if not how:
+            fail(err)
+            return
+        who = f"@{join['node']}" if join.get("node") else "the session"
+        where = f" on {source.host.name}" if source.far else ""
+        to = join["lead"] if "/" in join["lead"] else f"@{join['lead']}"
+        log("bus_drop", session=sid, node=join.get("node"), lead=lead, promoted=bool(promote), ok=True)
+        _set_notice(notice_ref, f"{who}{where} joined {to}", ok=True)
     finally:
         _drop_busy.difference_update(busy)
+
+
+async def _exec_far_action(host, key, req, hosts=(), notice_ref=None):
+    """A right-click action or a close on a row of a trusted device. It reads the host again first: the
+    row must still be the session that the panel showed."""
+    action = req["action"]
+
+    async def act():
+        """(error or None, message)"""
+        if host is None or not await asyncio.to_thread(host.check_trust):
+            return f"{host.name if host else 'this host'} is not a trusted device", ""
+        old = host.fresh_rows().get(key) or {}
+        seen = await asyncio.to_thread(host.look, [old["pane"]] if old.get("pane") else ())
+        if seen is None:
+            return f"{host.name} did not answer", ""
+        rows, nodes = seen
+        row = rows.get(key)
+        on_node = action in bus.BUS_ACTIONS
+        shown = (req.get("row_agent" if on_node else "agent"), req.get("row_agent_session" if on_node else "agent_session"))
+        if not row or not row.get("agent_session"):
+            err = "the session is gone"
+        elif (row["agent"], row["agent_session"]) != shown:
+            err = "another session runs in that pane now; try again"
+        elif not on_node:
+            err = None
+        elif action != "bus_team" and (req.get("agent"), req.get("native_id")) != shown:  # bus_team: the lead's node
+            err = "cannot verify the session"
+        else:
+            err = bus.node_error(req, nodes)
+        if err:
+            return err, ""
+        if action == "close":
+            if not old.get("pane"):  # its screen was not read: a prompt or a running turn would not show
+                return "the session is gone", ""
+            if row["agent"] in ("codex", "agy") and not row.get("screen_read"):
+                return f"cannot read the screen of {row['name']}", ""
+            if row.get("blocked"):
+                return f"{row['name']} waits for you (see the pane)", ""
+            if row["state"] not in (states.IDLE, states.DONE):  # done: the last turn of a Codex session ended
+                return f"{row['name']} works or waits now", ""
+            last = req.get("last")
+            if row["agent"] != "agy" and not (isinstance(last, (int, float)) and abs(row["since"] - last) <= 1):
+                return f"{row['name']} ran again since the list; try again", ""  # agy: its row has no time
+            why = await asyncio.to_thread(trusted.close_pane, host, row)
+            return why, "" if why else f"Closed {row['name']} on {host.name}"
+        there = dict(req)
+        if req.get("lead") not in (None, "", "none"):
+            device, cross = await asyncio.to_thread(trusted.device_of, host)
+            there["lead"], err = _lead_route(req, hosts, host, device, cross)
+            if err:
+                return err, ""
+            if "/" not in there["lead"] and not req.get("lead_native_id"):
+                there.update(bus.lead_ids(there["lead"], nodes))  # the panel did not see the lead's session
+            err = await _lead_error(req, hosts, host.name)
+            if err:
+                return err, ""
+        if action in bus.BUS_REGISTER_ACTIONS:
+            ok, _, msg = await asyncio.to_thread(trusted.register, host, there, row)
+            return (None, f"Joined agent-bus on {host.name} as {msg}") if ok else (msg, "")
+        ok, msg = await asyncio.to_thread(trusted.run_action, host, there)
+        return (None, f"Done on {host.name}: {action[4:]} @{req['node']}") if ok else (msg, "")
+
+    err, msg = await act()
+    log("far_action", host=host.name if host else None, action=action, session=req.get("session"),
+        node=req.get("node"), ok=err is None, **({"error": err} if err else {}))
+    _set_notice(notice_ref, err or msg, ok=err is None)
+    if err:
+        notify("Remote action failed", err)
 
 
 async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
@@ -705,7 +911,8 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
     "reopen" / "reopen_discard" (the panel's reopen line): reopen or forget the sessions open
     before a restart ("sessions": their agent session IDs; none: all). See reopen_tabs.
     "reopen_dismiss" (the reopen line's x): hide the line, but keep the sessions.
-    A remote row (session "host:tmux-..."): "peek" reads its tmux pane, "raise" see raise_remote."""
+    A remote row (session "host:tmux-..."): "peek" reads its tmux pane, "raise" see raise_remote. On a
+    trusted host (trusted.py) also the agent-bus actions, bus_drop and "close"."""
     buried_now = set(term.buried()) if term is not None else set()
     hidden = {} if hidden is None else hidden
     pins = load_pins() if pins is None else pins
@@ -727,6 +934,18 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
             else:
                 if await raise_remote(term, host, row, {} if remote_tabs is None else remote_tabs):
                     last_focus[sid] = time.time()
+            continue
+        if far and req.get("action") in (*bus.BUS_ACTIONS, *bus.BUS_REGISTER_ACTIONS, bus.BUS_DROP_ACTION, "close"):
+            if req["action"] == bus.BUS_DROP_ACTION:
+                job = _exec_bus_drop(term, req, hosts, notice_ref=bus_notice)
+            else:
+                job = _exec_far_action(host, far[1], req, hosts, notice_ref=bus_notice)
+            if bus_tasks is not None:
+                task = asyncio.create_task(job)
+                bus_tasks.add(task)
+                task.add_done_callback(bus_tasks.discard)
+            else:
+                await job
             continue
         if req.get("action") in ("pin", "unpin") and sid:
             (pins.add if req["action"] == "pin" else pins.discard)(sid)
@@ -784,14 +1003,14 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
             continue
         if req.get("action") in bus.BUS_ACTIONS and not far:
             if bus_tasks is not None:
-                task = asyncio.create_task(_exec_bus_action(req, notice_ref=bus_notice))
+                task = asyncio.create_task(_exec_bus_action(req, notice_ref=bus_notice, hosts=hosts))
                 bus_tasks.add(task)
                 task.add_done_callback(bus_tasks.discard)
             else:
-                await _exec_bus_action(req, notice_ref=bus_notice)
+                await _exec_bus_action(req, notice_ref=bus_notice, hosts=hosts)
             continue
         if req.get("action") == bus.BUS_DROP_ACTION and sid and not far:
-            job = _exec_bus_drop(term, req, notice_ref=bus_notice)
+            job = _exec_bus_drop(term, req, hosts, notice_ref=bus_notice)
             if bus_tasks is not None:
                 task = asyncio.create_task(job)
                 bus_tasks.add(task)
@@ -802,11 +1021,11 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
         if req.get("action") in bus.BUS_REGISTER_ACTIONS and sid and not far:
             rec = (recs or {}).get(sid) or states.read_state(sid)
             if bus_tasks is not None:
-                task = asyncio.create_task(_exec_bus_register(term, sid, req, rec, notice_ref=bus_notice))
+                task = asyncio.create_task(_exec_bus_register(term, sid, req, rec, notice_ref=bus_notice, hosts=hosts))
                 bus_tasks.add(task)
                 task.add_done_callback(bus_tasks.discard)
             else:
-                await _exec_bus_register(term, sid, req, rec, notice_ref=bus_notice)
+                await _exec_bus_register(term, sid, req, rec, notice_ref=bus_notice, hosts=hosts)
             continue
         if req.get("action") != "raise" or not sid:
             continue
@@ -1394,7 +1613,7 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                         "since": r["since"], "last": r["since"], "buried": False, "focused": focused,
                         "pinned": sid in pins, "model": r.get("model"), "cpu": r.get("cpu"),
                         "mem_mb": r.get("mem_mb"), "hot": False, "quota": r.get("quota"), "status": r.get("status"),
-                        "bus": r.get("bus"),
+                        "bus": r.get("bus"), "trusted": h.trusted, "bus_ok": h.has_bus, "agent_session": r.get("agent_session"),
                         "unseen": state == states.DONE and not focused and lf < r["since"],
                         "host": h.name, "place": f"{r['tmux_session']}:{r['window']}" if r["pane"] else None, "order": order[key]})
     return out
@@ -1879,6 +2098,7 @@ async def run(conn, args, remote_rt=None):
                         args.apply, update=bool(update_on and update.get("available")),
                         reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep,
                         bus_leads=bus_leads, bus_lead_bindings=bus.live_lead_bindings(bus_nodes),
+                        bus_host_leads=trusted.host_leads(hosts or ()),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
                         bus_remote=bus_remote, bus_root=bus_root,
@@ -2074,7 +2294,7 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
     update = load_update() if update_on else {}
     remote_tabs = wezterm_cli.load_remote_tabs()
     wz_focus = new_wz_focus_state()
-    bus_notice = [None]
+    bus_notice, bus_tasks = [None], set()
     log("start_remote_only", apply=args.apply, remote=[h.name for h in hosts])
     try:
         while not stop.is_set():
@@ -2085,7 +2305,7 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
             slept.observe(now)
             if pending_requests():
                 await handle_requests(None, {}, last_focus, hosts, remote_tabs, apply=args.apply, pins=pins,
-                                      bus_notice=bus_notice)
+                                      bus_notice=bus_notice, bus_tasks=bus_tasks)
             focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
@@ -2105,6 +2325,7 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
             write_panel(far_rows, args.apply, update=bool(update_on and update.get("available")),
                         asleep=slept.asleep,
                         bus_leads=bus_leads, bus_lead_bindings=bus.live_lead_bindings(bus_nodes),
+                        bus_host_leads=trusted.host_leads(hosts or ()),
                         bus_team_names=bus.live_team_names(bus_nodes),
                         bus_available=bool(bus.bus_cli()),
                         bus_remote=bus_remote, bus_root=bus_root,

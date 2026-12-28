@@ -25,6 +25,7 @@
 // the row; right-click shows the same as a menu, and the header has a bulk close-idle icon.
 // Drag a local row to another row (agent-bus): that session becomes a worker of the other row's team. A
 // target with no team becomes its lead first. A label at the cursor tells the result before the release.
+// Remote rows of a trusted device (config.json "trusted") have the same team actions, drag and close.
 // Hotkey (panel.hotkey, default ctrl+opt+space): open the list in search mode from anywhere.
 // Stale tabs (done or idle for more than panel.fold_idle_h hours) fold into one line at the end.
 //
@@ -108,7 +109,7 @@ struct Row: Decodable {
     let focused: Bool
     let question: String?  // what a waiting agent asks (older daemons do not send it)
     let cwd: String?       // the agent's folder (older daemons do not send it)
-    let agent_session: String?  // the agent's own session ID (local rows): a row drop names it
+    let agent_session: String?  // the agent's own session ID: a row drop names it
     var pinned: Bool?      // pinned in the panel: never parked
     let hidden: Bool?      // hidden by hand in the panel: buried until its state changes
     let model: String?     // the model from the agent's transcript, e.g. "gpt-5.6-sol (openai)"
@@ -118,6 +119,8 @@ struct Row: Decodable {
     let hot: Bool?         // not working, but high CPU for minutes (daemon cpu_hot_pct / cpu_hot_min)
     let resets_at: Double? // waiting on a Codex usage limit: when it resets (Unix time)
     let host: String?      // an agent in a tmux pane of a remote host (config.json "remote"): the host
+    let bus_ok: Bool?      // remote rows: the bus command is installed on that host
+    let trusted: Bool?     // remote rows: a trusted device, the panel can act on it (trusted.py)
     let place: String?     // that pane's tmux session and window, e.g. "a:3"
     let quota: Quota?      // the agent's usage limits (daemon quota.py), as of quota.ts
     let status: AgentStatus?  // model, effort and context use of the agent session (quota.py)
@@ -125,7 +128,8 @@ struct Row: Decodable {
     let bus: BusInfo?      // agent-bus node and team membership (bus.py)
     let asleep_s: Double?  // time the Mac slept since `last` (lid closed): not idle time (sleeps.py)
     let order: [Double]?   // place in the tab bars (daemon tab_order), compared as a list; older daemons: none
-}
+
+    var canAct: Bool { host == nil || trusted == true }}
 
 struct RemotePresence: Decodable {
     let kind: String
@@ -229,6 +233,35 @@ struct BusRemoteSession: Decodable {
 }
 
 /// Format an agent-bus lead address: bare local `lead` -> `@lead`, remote `dev/@lead` -> `dev/@lead`.
+struct HostLead: Decodable {
+    let host: String
+    let trusted: Bool
+    let device: String?    // nil: that host has no own agent-bus device name
+    let name: String
+    let agent: String
+    let native_id: String
+    let team_name: String?
+}
+
+/// A live lead: where it is and which session it is, so that the daemon can check that it is still the same.
+struct LeadRef {
+    let name: String       // on this Mac or on `host`: bare. No known host: "<device>/@<name>"
+    let host: String?      // the remote host, when the panel knows it
+    let address: String?   // as this Mac names it (bus_leads); nil: only for sessions on the same host
+    let binding: [String]? // [agent, session ID]
+    let teamName: String?
+    var key: String { host.map { "\($0):\(name)" } ?? name }
+}
+
+/// One choice in a menu of leads: the fields of the request that name it.
+struct LeadChoice {
+    let ref: LeadRef
+    let title: String
+    let remote: Bool
+    let fields: [String: Any]
+    let current: Bool
+}
+
 func formatLead(_ lead: String) -> String {
     lead.contains("/") ? lead : "@\(lead)"
 }
@@ -247,6 +280,7 @@ struct Snapshot: Decodable {
     let reopen: ReopenOffer?
     let bus_leads: [String]?           // live agent-bus orchestrator names (bus.py)
     let bus_lead_bindings: [String: [String]]?  // live local lead name -> [agent, session ID]
+    let bus_host_leads: [HostLead]?    // live leads on the remote hosts, also those with no row (trusted.py)
     let bus_team_names: [String: String]?  // live orchestrator name -> custom team name
     let bus_available: Bool?           // true when the local `bus` CLI is installed
     let bus_root: String?              // the agent-bus folder that the daemon reads; a file send must use the same one
@@ -973,16 +1007,15 @@ final class RowView: NSView {
     var onHoverChange: (() -> Void)?
     var onBusRename: ((Row) -> Void)?
     var onBusTeamName: ((Row) -> Void)?
-    var onBusMove: ((Row, String) -> Void)?
-    var onBusRole: ((Row, String, String?) -> Void)?
+    var onBusMove: ((Row, [String: Any]) -> Void)?
+    var onBusRole: ((Row, String, [String: Any]) -> Void)?
     var onBusEnd: ((Row) -> Void)?
     var onBusRemove: ((Row) -> Void)?
     var onBusLead: ((Row) -> Void)?
-    var onBusJoin: ((Row, String) -> Void)?
+    var onBusJoin: ((Row, [String: Any]) -> Void)?
     var onRowDrag: ((RowView, NSPoint) -> Bool)?  // tracks the mouse until its release; false: it was a click
     weak var menuDelegate: NSMenuDelegate?
-    var busLeads: [String] = []
-    var busTeamNames: [String: String] = [:]
+    var leadChoices: (Row) -> [LeadChoice] = { _ in [] }
     var busAvailable = false
     var canHide = false
     var canClose = false
@@ -1037,37 +1070,22 @@ final class RowView: NSView {
         }
     }
 
-    private func leadLabel(_ lead: String) -> String {
-        let addr = formatLead(lead)
-        if !lead.contains("/"), let tn = busTeamNames[lead], !tn.isEmpty { return "\(addr) — \(tn)" }
-        return addr
-    }
-
-    private func appendLeadItems(to sub: NSMenu, prefix: String, action: Selector,
-                                 currentLead: String? = nil, excludeLocal: String? = nil) {
-        let localLeads = busLeads.filter { !$0.contains("/") && $0 != excludeLocal }
-        let remoteLeads = busLeads.filter { $0.contains("/") }
-        for lead in localLeads {
-            let li = NSMenuItem(title: "\(prefix)\(leadLabel(lead))", action: action, keyEquivalent: "")
+    private func appendLeadItems(to sub: NSMenu, prefix: String, action: Selector) {
+        let all = leadChoices(row)
+        for (i, c) in all.enumerated() {
+            if c.remote && (i == 0 || !all[i - 1].remote) {
+                if i > 0 { sub.addItem(.separator()) }
+                let rh = NSMenuItem(title: "Remote leads", action: nil, keyEquivalent: "")
+                rh.isEnabled = false
+                sub.addItem(rh)
+            }
+            let li = NSMenuItem(title: prefix + c.title, action: action, keyEquivalent: "")
             li.target = self
-            li.representedObject = lead
-            if currentLead == lead { li.state = .on; li.isEnabled = false }
+            li.representedObject = c.fields
+            if c.current { li.state = .on; li.isEnabled = false }
             sub.addItem(li)
         }
-        if !remoteLeads.isEmpty {
-            if !localLeads.isEmpty { sub.addItem(.separator()) }
-            let rh = NSMenuItem(title: "Remote leads", action: nil, keyEquivalent: "")
-            rh.isEnabled = false
-            sub.addItem(rh)
-            for lead in remoteLeads {
-                let li = NSMenuItem(title: "\(prefix)\(leadLabel(lead))", action: action, keyEquivalent: "")
-                li.target = self
-                li.representedObject = lead
-                if currentLead == lead { li.state = .on; li.isEnabled = false }
-                sub.addItem(li)
-            }
-        }
-        if !localLeads.isEmpty || !remoteLeads.isEmpty { sub.addItem(.separator()) }
+        if !all.isEmpty { sub.addItem(.separator()) }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {  // right-click or control-click
@@ -1088,12 +1106,12 @@ final class RowView: NSView {
             m.addItem(hide)
         }
         if canClose {
-            let close = NSMenuItem(title: "Close tab…", action: #selector(closeNow), keyEquivalent: "")
+            let close = NSMenuItem(title: row.host == nil ? "Close tab…" : "Close on \(row.host ?? "")…", action: #selector(closeNow), keyEquivalent: "")
             close.target = self
             close.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
             m.addItem(close)
         }
-        if row.host == nil, let b = row.bus {
+        if row.canAct, row.host == nil || row.bus?.session_verified == true, let b = row.bus {
             m.addItem(.separator())
             let roleTag = b.role == "orchestrator" ? "lead" : (b.lead.map { "worker of \(formatLead($0))" } ?? "unassigned")
             let header = NSMenuItem(title: "agent-bus: @\(b.name) (\(roleTag))", action: nil, keyEquivalent: "")
@@ -1116,10 +1134,10 @@ final class RowView: NSView {
                 let moveRoot = NSMenuItem(title: "Move to lead", action: nil, keyEquivalent: "")
                 moveRoot.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: nil)
                 let sub = NSMenu()
-                appendLeadItems(to: sub, prefix: "", action: #selector(busMoveTo(_:)), currentLead: b.lead)
+                appendLeadItems(to: sub, prefix: "", action: #selector(busMoveTo(_:)))
                 let unassign = NSMenuItem(title: "Unassigned (no lead)", action: #selector(busMoveTo(_:)), keyEquivalent: "")
                 unassign.target = self
-                unassign.representedObject = "none"
+                unassign.representedObject = ["lead": "none"]
                 if b.lead == nil { unassign.state = .on; unassign.isEnabled = false }
                 sub.addItem(unassign)
                 moveRoot.submenu = sub
@@ -1138,10 +1156,10 @@ final class RowView: NSView {
                 let demoteRoot = NSMenuItem(title: "Convert to worker", action: nil, keyEquivalent: "")
                 demoteRoot.image = NSImage(systemSymbolName: "person", accessibilityDescription: nil)
                 let sub = NSMenu()
-                appendLeadItems(to: sub, prefix: "Under ", action: #selector(busMakeWorker(_:)), excludeLocal: b.name)
+                appendLeadItems(to: sub, prefix: "Under ", action: #selector(busMakeWorker(_:)))
                 let unassign = NSMenuItem(title: "Unassigned worker", action: #selector(busMakeWorker(_:)), keyEquivalent: "")
                 unassign.target = self
-                unassign.representedObject = "none"
+                unassign.representedObject = ["lead": "none"]
                 sub.addItem(unassign)
                 demoteRoot.submenu = sub
                 m.addItem(demoteRoot)
@@ -1151,7 +1169,7 @@ final class RowView: NSView {
             rm.target = self
             rm.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
             m.addItem(rm)
-        } else if row.host == nil && busAvailable && ["claude", "codex", "agy"].contains(row.agent) {
+        } else if row.canAct && row.bus == nil && busAvailable && ["claude", "codex", "agy"].contains(row.agent) {
             m.addItem(.separator())
             let header = NSMenuItem(title: "agent-bus", action: nil, keyEquivalent: "")
             header.isEnabled = false
@@ -1168,7 +1186,7 @@ final class RowView: NSView {
             appendLeadItems(to: sub, prefix: "Join ", action: #selector(busRegisterJoin(_:)))
             let unassign = NSMenuItem(title: "Join unassigned (no lead)", action: #selector(busRegisterJoin(_:)), keyEquivalent: "")
             unassign.target = self
-            unassign.representedObject = "none"
+            unassign.representedObject = ["lead": "none"]
             sub.addItem(unassign)
             joinRoot.submenu = sub
             m.addItem(joinRoot)
@@ -1181,13 +1199,13 @@ final class RowView: NSView {
     @objc func closeNow() { onClose?(row) }
     @objc func busRename() { onBusRename?(row) }
     @objc func busNameTeam() { onBusTeamName?(row) }
-    @objc func busMoveTo(_ sender: NSMenuItem) { if let lead = sender.representedObject as? String { onBusMove?(row, lead) } }
-    @objc func busMakeLead() { onBusRole?(row, "orchestrator", nil) }
-    @objc func busMakeWorker(_ sender: NSMenuItem) { onBusRole?(row, "worker", sender.representedObject as? String ?? "none") }
+    @objc func busMoveTo(_ sender: NSMenuItem) { if let lead = sender.representedObject as? [String: Any] { onBusMove?(row, lead) } }
+    @objc func busMakeLead() { onBusRole?(row, "orchestrator", [:]) }
+    @objc func busMakeWorker(_ sender: NSMenuItem) { onBusRole?(row, "worker", sender.representedObject as? [String: Any] ?? ["lead": "none"]) }
     @objc func busEndGroup() { onBusEnd?(row) }
     @objc func busRemove() { onBusRemove?(row) }
     @objc func busRegisterLead() { onBusLead?(row) }
-    @objc func busRegisterJoin(_ sender: NSMenuItem) { onBusJoin?(row, sender.representedObject as? String ?? "none") }
+    @objc func busRegisterJoin(_ sender: NSMenuItem) { onBusJoin?(row, sender.representedObject as? [String: Any] ?? ["lead": "none"]) }
 
     /// Width of the marks at the right end: age, agent mark, and the flame and host icons.
     func rightWidth() -> CGFloat {
@@ -1661,7 +1679,8 @@ struct DropTarget {
 /// session of the target row becomes a lead first.
 struct JoinTarget {
     let lead: String?
-    let leadBinding: [String]?  // [agent, session ID] of a local lead
+    let leadBinding: [String]?  // [agent, session ID] of a lead on this Mac or on leadHost
+    var leadHost: String? = nil  // the remote host of the lead (not of the row under the cursor)
     let teamName: String?
     let rowView: RowView?
     let remoteView: RemoteBusRowView?
@@ -2996,11 +3015,6 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             foldView = f
             y += rowHeight
         }
-        let busLeads = snapshot?.bus_leads ?? Array(Set((snapshot?.rows ?? []).compactMap {
-            $0.host == nil && $0.bus?.role == "orchestrator" ? $0.bus?.name : nil
-        })).sorted()
-        let busTeamNames = snapshot?.bus_team_names ?? [:]
-        let busAvailable = snapshot?.bus_available ?? false
         var teamBoxes: [TeamBox] = []
         var currentTeamTop: CGFloat = 0
         var currentTeamTopRow: NSRect = .zero
@@ -3026,25 +3040,24 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                 self?.listView.needsDisplay = true
                 self?.teamOverlay.needsDisplay = true
             }
-            v.busLeads = busLeads
-            v.busTeamNames = busTeamNames
-            v.busAvailable = busAvailable
+            v.leadChoices = { [weak self] row in self?.leadChoices(row) ?? [] }
+            v.busAvailable = busReady(r)
             v.onBusRename = { [weak self] row in self?.promptBusRename(row) }
             v.onBusTeamName = { [weak self] row in self?.promptBusTeamName(row) }
-            v.onBusMove = { [weak self] row, lead in self?.sendBusAction("bus_move", row, extra: ["lead": lead]) }
+            v.onBusMove = { [weak self] row, lead in self?.sendBusAction("bus_move", row, extra: lead) }
             v.onBusRole = { [weak self] row, role, lead in
-                var extra: [String: Any] = ["role": role]
-                if let l = lead { extra["lead"] = l }
-                self?.sendBusAction("bus_role", row, extra: extra)
+                self?.sendBusAction("bus_role", row, extra: lead.merging(["role": role]) { $1 })
             }
             v.onBusEnd = { [weak self] row in self?.confirmBusEnd(row) }
             v.onBusRemove = { [weak self] row in self?.confirmBusRemove(row) }
-            v.onBusLead = { [weak self] row in self?.sendRequest("bus_lead", row.session) }
-            v.onBusJoin = { [weak self] row, lead in self?.sendRequest("bus_join", row.session, extra: ["lead": lead]) }
+            v.onBusLead = { [weak self] row in self?.sendRequest("bus_lead", row.session, extra: self?.identity(row) ?? [:]) }
+            v.onBusJoin = { [weak self] row, lead in
+                self?.sendRequest("bus_join", row.session, extra: (self?.identity(row) ?? [:]).merging(lead) { $1 })
+            }
             v.onRowDrag = { [weak self] v, press in self?.trackRowDrag(v, from: press) ?? false }
             v.menuDelegate = self
             v.canHide = r.host == nil && !r.buried && snapshot?.apply == true
-            v.canClose = isClosableIdle(r)
+            v.canClose = isClosableIdle(r) || isClosableFar(r)
             v.blinkOff = blinking.contains(r.session) && !blinkPhase  // rows are rebuilt each second
             if let range = teamOfIndex[i] {
                 if r.bus?.role == "orchestrator" {
@@ -3266,6 +3279,17 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         r.host == nil && ["done", "idle", "ended"].contains(r.state)
     }
 
+    /// An idle session in a tmux pane of a trusted device. Not in the bulk close: that is for this Mac only.
+    func isClosableFar(_ r: Row) -> Bool {
+        r.host != nil && r.trusted == true && r.place != nil && r.agent_session != nil && ["done", "idle"].contains(r.state)
+    }
+
+    /// The bus command is there for this row: on this Mac, or on the row's own host.
+    func busReady(_ row: Row) -> Bool { row.host == nil ? snapshot?.bus_available == true : row.bus_ok == true }
+
+    /// What the daemon checks before it changes a session: the conversation that the row showed.
+    func identity(_ row: Row) -> [String: Any] { ["agent": row.agent, "agent_session": row.agent_session ?? ""] }
+
     func closableIdleRows() -> [Row] {
         guard fresh else { return [] }
         return sorted(rowsWithPendingPins(snapshot?.rows ?? [])).filter { isClosableIdle($0) }
@@ -3274,24 +3298,25 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     /// Close one local done/idle/ended tab after a confirm dialog. The daemon closes it only if
     /// no hook event came since this list ("last") and it is not working (including subagents/tasks).
     func confirmCloseRow(_ row: Row) {
-        guard isClosableIdle(row) else { return }
+        guard isClosableIdle(row) || isClosableFar(row) else { return }
         let folder = (row.cwd ?? "").isEmpty ? "" : " · " + ((row.cwd ?? "") as NSString).lastPathComponent
         let resumeNote = row.agent == "agy"
             ? "You can resume this conversation later with agy --resume."
             : "Claude Code and Codex sessions can be resumed later from the search."
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Close “\(row.name)”?"
-        alert.informativeText = "The agent in this tab stops. \(resumeNote)\n\n"
+        alert.messageText = "Close “\(row.name)”" + (row.host.map { " on \($0)?" } ?? "?")
+        alert.informativeText = (row.host.map { "The agent stops, and its tmux pane on \($0) closes. Its subagents and background tasks are not checked. Resume it there later." }
+                                 ?? "The agent in this tab stops. \(resumeNote)") + "\n\n"
             + "• \(row.name)\(folder) (\(row.agent), \(row.state) \(shortAge(row.last ?? row.since)))"
-        let close = alert.addButton(withTitle: "Close Tab")
+        let close = alert.addButton(withTitle: row.host == nil ? "Close Tab" : "Close Pane")
         let cancel = alert.addButton(withTitle: "Cancel")
         close.hasDestructiveAction = true
         close.keyEquivalent = ""
         cancel.keyEquivalent = "\r"  // Return cancels: closing must be a click
         guard runAlert(alert) == .alertFirstButtonReturn else { return }
         let last = row.last ?? row.since
-        sendRequest("close", row.session, extra: ["last": last])
+        sendRequest("close", row.session, extra: identity(row).merging(["last": last]) { $1 })
         pendingCloses[row.session] = (last, Date())
         layout()
     }
@@ -3406,8 +3431,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         body["node"] = b.name
         body["agent"] = row.agent
         if let nid = b.native_id { body["native_id"] = nid }
-        sendRequest(action, row.session, extra: body)
+        sendRequest(action, row.session, extra: body.merging(shownIn(row)) { $1 })
     }
+
+    /// The conversation in the row, apart from the node that the action changes ("agent", "native_id").
+    func shownIn(_ row: Row) -> [String: Any] { ["row_agent": row.agent, "row_agent_session": row.agent_session ?? ""] }
 
     func promptBusRename(_ row: Row) {
         guard let b = row.bus else { return }
@@ -3451,11 +3479,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         } else if let nid = b.lead_native_id {
             if let kind = b.lead_kind { extra["agent"] = kind }
             extra["native_id"] = nid
-        } else if let leadRow = snapshot?.rows.first(where: { $0.host == nil && $0.bus?.name == leadName }) {
+        } else if let leadRow = snapshot?.rows.first(where: { $0.host == row.host && $0.bus?.name == leadName }) {
             extra["agent"] = leadRow.agent
             if let nid = leadRow.bus?.native_id { extra["native_id"] = nid }
         }
-        sendRequest("bus_team", row.session, extra: extra)
+        sendRequest("bus_team", row.session, extra: extra.merging(shownIn(row)) { $1 })
     }
 
     func confirmBusEnd(_ row: Row) {
@@ -3566,30 +3594,101 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     static let busAgents: Set<String> = ["claude", "codex", "agy"]
     static let rowDragStart: CGFloat = 8  // points from the press; a row is about 22 high
 
-    /// A local session that agent-bus can move: the daemon runs the bus commands of this Mac only. Not a row
-    /// that got its bus node only from its terminal slot: the node can be of the tab's previous session.
+    /// A session that agent-bus can move: on this Mac or on a trusted device. Not a row that got its bus
+    /// node only from its terminal slot: the node can be of the tab's previous session.
     func canDragRow(_ row: Row) -> Bool {
-        row.host == nil && fresh && snapshot?.bus_available == true && Self.busAgents.contains(row.agent)
+        row.canAct && fresh && busReady(row) && Self.busAgents.contains(row.agent)
             && row.agent_session?.isEmpty == false && (row.bus == nil || row.bus?.session_verified == true)
+    }
+
+    func ref(_ l: HostLead) -> LeadRef {
+        LeadRef(name: l.name, host: l.host, address: l.device.map { "\($0)/@\(l.name)" }, binding: [l.agent, l.native_id],
+                teamName: l.team_name)
+    }
+
+    /// The lead that this Mac names `address`: bare, or "<device>/@<name>". Two hosts with the same device and
+    /// lead name: no host, and the daemon refuses it.
+    func leadRef(_ address: String) -> LeadRef {
+        let found = address.contains("/") ? (snapshot?.bus_host_leads ?? []).map(ref).filter { $0.address == address } : []
+        if found.count == 1 { return found[0] }
+        return LeadRef(name: address, host: nil, address: address, binding: snapshot?.bus_lead_bindings?[address],
+                       teamName: snapshot?.bus_team_names?[address])
+    }
+
+    /// The lead of the team that a row shows, or nil. A remote row names its team as its own host does.
+    func leadRef(of r: Row) -> LeadRef? {
+        guard let b = r.bus, b.session_verified == true, let team = b.team, !team.isEmpty else { return nil }
+        guard let h = r.host else { return leadRef(team) }
+        if !team.contains("/"), let l = snapshot?.bus_host_leads?.first(where: { $0.host == h && $0.name == team }) {
+            return ref(l)
+        }
+        if let l = b.join_lead { return leadRef(l) }
+        let found = leadRef(team)
+        return found.host != nil ? found : nil
+    }
+
+    /// The fields of a request that put `source` under this lead, or nil when that cannot work.
+    func leadFields(_ source: Row, _ l: LeadRef) -> [String: Any]? {
+        var out: [String: Any] = [:]
+        if let b = l.binding, b.count == 2 { out = ["lead_agent": b[0], "lead_native_id": b[1]] }
+        if let h = l.host {
+            out["lead_host"] = h
+            if h == source.host {  // one host: its own name for the lead, and no sync with other devices
+                out["lead"] = l.name
+                return out
+            }
+            // Another device: agent-bus on the source's device must know the lead. This Mac sees that only for
+            // itself; between two trusted hosts, the daemon asks the source's host.
+            guard let a = l.address else { return nil }
+            let far = source.host != nil && (snapshot?.bus_host_leads ?? []).contains { $0.host == h && $0.trusted }
+            guard far || snapshot?.bus_leads?.contains(a) == true else { return nil }
+            out["lead"] = a
+            return out
+        }
+        guard l.name.contains("/") ? snapshot?.bus_leads?.contains(l.name) == true : l.binding?.count == 2 else { return nil }
+        out["lead"] = l.name
+        return out
+    }
+
+    /// The leads for a row's menus: this Mac, the row's own host, then the other devices.
+    func leadChoices(_ row: Row) -> [LeadChoice] {
+        let hosts = snapshot?.bus_host_leads ?? []
+        let known = (snapshot?.bus_leads ?? []).map { leadRef($0) }
+        var refs = known.filter { !$0.name.contains("/") && $0.host == nil }
+        refs += hosts.filter { $0.host == row.host }.map(ref)
+        refs += known.filter { $0.name.contains("/") || $0.host != nil }
+        if row.host != nil { refs += hosts.filter { $0.trusted }.map(ref) }
+        let mine = leadRef(of: row)?.key
+        var seen = Set<String>()
+        return refs.compactMap { l in
+            let here = l.host != nil && l.host == row.host
+            // Two hosts with one device name: one line, and the daemon refuses it with the reason.
+            guard seen.insert(here ? l.key : l.address ?? l.key).inserted, let f = leadFields(row, l) else { return nil }
+            if row.bus?.role == "orchestrator" && l.key == mine { return nil }  // the row itself
+            let title = here ? "\(formatLead(l.name)) on \(l.host ?? "")" : formatLead(l.address ?? l.name)
+            let team = l.teamName.flatMap { $0.isEmpty ? nil : " — \($0)" } ?? ""
+            return LeadChoice(ref: l, title: title + team, remote: !here && (l.address ?? l.name).contains("/"), fields: f,
+                              current: l.key == mine)
+        }
     }
 
     /// What a drop of `source` on this row does, or nil when it would change nothing or cannot work.
     func joinTarget(_ source: Row, on rv: RowView) -> JoinTarget? {
         let r = rv.row
         guard r.session != source.session else { return nil }
-        if r.host == nil, let b = r.bus, b.session_verified != true { return nil }
-        let lead = r.host == nil ? r.bus?.team : r.bus?.join_lead
-        if let l = lead, !l.isEmpty { return joinTarget(source, lead: l, rowView: rv, remoteView: nil) }
+        if let b = r.bus, b.session_verified != true { return nil }
+        if r.bus?.team?.isEmpty == false {  // nil: a team that no one here can reach
+            return leadRef(of: r).flatMap { joinTarget(source, lead: $0, rowView: rv, remoteView: nil) }
+        }
         guard canDragRow(r) else { return nil }  // it becomes a lead: the same conditions as for the source
         return JoinTarget(lead: nil, leadBinding: nil, teamName: nil, rowView: rv, remoteView: nil)
     }
 
-    func joinTarget(_ source: Row, lead: String, rowView: RowView?, remoteView: RemoteBusRowView?) -> JoinTarget? {
-        if let b = source.bus, b.name == lead || (b.role != "orchestrator" && b.lead == lead) { return nil }
-        let binding = snapshot?.bus_lead_bindings?[lead]
-        guard lead.contains("/") || binding?.count == 2 else { return nil }  // a local lead that is gone
-        return JoinTarget(lead: lead, leadBinding: lead.contains("/") ? nil : binding,
-                          teamName: snapshot?.bus_team_names?[lead], rowView: rowView, remoteView: remoteView)
+    func joinTarget(_ source: Row, lead: LeadRef, rowView: RowView?, remoteView: RemoteBusRowView?) -> JoinTarget? {
+        guard leadRef(of: source)?.key != lead.key,  // it is that lead, or in that team already
+              let f = leadFields(source, lead), let name = f["lead"] as? String else { return nil }
+        return JoinTarget(lead: name, leadBinding: lead.binding, leadHost: lead.host, teamName: lead.teamName,
+                          rowView: rowView, remoteView: remoteView)
     }
 
     func joinTarget(_ source: Row, at windowPoint: NSPoint) -> JoinTarget? {
@@ -3597,7 +3696,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         let p = listView.convert(windowPoint, from: nil)
         if let rv = rowViews.first(where: { $0.frame.contains(p) }) { return joinTarget(source, on: rv) }
         if let v = remoteBusViews.first(where: { $0.frame.contains(p) }), let l = v.item.join_lead {
-            return joinTarget(source, lead: l, rowView: nil, remoteView: v)
+            return joinTarget(source, lead: leadRef(l), rowView: nil, remoteView: v)
         }
         return nil
     }
@@ -3669,7 +3768,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         s.append(text(shortName(source.name), .labelColor, bold: true))
         if let t = target {
             if let l = t.lead {
-                s.append(text(" → join \(formatLead(l))", .controlAccentColor))
+                let on = !l.contains("/") ? t.leadHost.map { " on \($0)" } ?? "" : ""
+                s.append(text(" → join \(formatLead(l))\(on)", .controlAccentColor))
                 if let tn = t.teamName { s.append(text(" (\(shortName(tn)))", infoColor)) }
             } else if let r = t.rowView?.row {
                 s.append(text(" → join \(shortName(r.name))", .controlAccentColor))
@@ -3704,7 +3804,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             alert.addButton(withTitle: "Cancel")
             guard runAlert(alert) == .alertFirstButtonReturn else { return }
         }
-        var body: [String: Any] = ["agent": source.agent, "agent_session": source.agent_session ?? ""]
+        var body = identity(source)
         if let b = source.bus {
             body["node"] = b.name
             body["role"] = b.role
@@ -3712,6 +3812,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
         if let l = target.lead {
             body["lead"] = l
+            if let h = target.leadHost { body["lead_host"] = h }
             if let b = target.leadBinding {
                 body["lead_agent"] = b[0]
                 body["lead_native_id"] = b[1]
