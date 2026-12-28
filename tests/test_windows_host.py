@@ -222,13 +222,14 @@ def test_windows_and_wsl_teams_with_the_same_lead_name_stay_apart(monkeypatch, d
     assert h.scan(NOW)
     rows = daemon.remote_panel_rows([h], NOW, NOW, "", {}, set(), {}, set(), False)
     assert len(rows) == 4 and all(r["bus"]["team"] == "lead" for r in rows)
+    by_id = {r["agent_session"]: r for r in rows}
+    mixed = [SIDS[3], SIDS[0], SIDS[2], SIDS[1]]  # WSL worker, Windows lead, WSL lead, Windows worker
+    for i, sid in enumerate(mixed):
+        by_id[sid]["order"] = [i]
     bus.group_rows(rows)
     rows.sort(key=lambda r: r["order"])
-    first, second = rows[:2], rows[2:]
-    for team in (first, second):
-        assert [r["bus"]["name"] for r in team] == ["lead", "w1"]
-        assert len({r["bus"].get("scope") for r in team}) == 1
-    assert first[0]["bus"].get("scope") != second[0]["bus"].get("scope")
+    assert [(r["agent_session"], r["bus"]["name"], r["bus"].get("scope")) for r in rows] == [
+        (SIDS[0], "lead", "windows"), (SIDS[1], "w1", "windows"), (SIDS[2], "lead", None), (SIDS[3], "w1", None)]
 
 
 def test_bus_session_shows_once_when_the_host_has_the_device_name(monkeypatch):

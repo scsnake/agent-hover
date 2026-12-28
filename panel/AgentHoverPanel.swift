@@ -2261,7 +2261,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
         let teamSig = Dictionary(uniqueKeysWithValues: rows.compactMap { r -> (String, String)? in
             guard let b = r.bus else { return nil }
-            return (r.session, "\(r.host ?? ""):\(b.team ?? ""):\(b.role)")
+            return (r.session, "\(r.host ?? ""):\(b.scope ?? ""):\(b.team ?? ""):\(b.role)")
         })
         if teamSig != lastTeamSig {
             lastTeamSig = teamSig
