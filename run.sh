@@ -27,6 +27,7 @@ PID="$HOME_DIR/daemon.pid"
 PANEL_PID="$HOME_DIR/panel.pid"
 PAUSED="$HOME_DIR/paused"  # written by "down": autostart's supervise loop then starts nothing
 PANEL_LOCK="$HOME_DIR/panel.lock"  # held while a panel is checked, built and started, or stopped
+DAEMON_LOCK="$HOME_DIR/daemon-ctl.lock"  # held by "start" and "stop" (the daemon itself holds daemon.lock)
 LABEL="local.agent-hover"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 mkdir -p "$HOME_DIR/log"
@@ -48,13 +49,23 @@ panel_alive() {
   [[ -f "$PANEL_PID" ]] && ps -p "$(cat "$PANEL_PID")" -o command= 2>/dev/null | grep -q agent-hover-panel
 }
 
-# Run this script again with the panel lock held. "panel" checks for a running panel, builds it
-# (some seconds after a change) and only then writes panel.pid: without the lock, "up" and the
-# autostart supervise loop could both start one. A second caller waits for the first one, then
-# sees its panel. lockf closes the lock file in the command, so the panel does not hold the lock.
-with_panel_lock() {
-  if [[ -n "${AGENT_HOVER_PANEL_LOCKED:-}" ]]; then return 0; fi
-  exec lockf -k -t 300 "$PANEL_LOCK" env AGENT_HOVER_PANEL_LOCKED=1 "$SELF" "$@"
+# Run this script again with a lock held: $1 the lock file, $2 the variable that marks it held, then the
+# arguments of this script. "start" and "panel" check, start (the panel: build first, some seconds after
+# a change) and only then write the PID file: without the lock, "up" and the autostart supervise loop
+# could both start one, and "stop" could miss one. A second caller waits for the first one (in turn),
+# then sees its result. lockf closes the lock file in the command, so the daemon and the panel do not
+# hold the lock.
+with_lock() {
+  local file=$1 var=$2; shift 2
+  if [[ -n "${!var:-}" ]]; then return 0; fi
+  exec lockf -k -t 300 "$file" env "$var=1" "$SELF" "$@"
+}
+
+# True for a start from the supervise loop (AGENT_HOVER_AUTOSTART) after "down". Call it with the lock
+# held: "down" writes the pause file before it takes a lock, so a start that gets the lock after "down"
+# sees it. A start that got the lock first finishes, and then "down" stops it.
+autostart_paused() {
+  [[ -n "${AGENT_HOVER_AUTOSTART:-}" && -f "$PAUSED" ]]
 }
 
 # True when config.json configures at least one enabled remote host (Stage 1 WezTerm autostart gate).
@@ -111,7 +122,9 @@ case "${1:-up}" in
     exit "$PANEL_RC"
     ;;
   start)
+    with_lock "$DAEMON_LOCK" AGENT_HOVER_DAEMON_LOCKED "$@"
     shift
+    if autostart_paused; then echo "autostart is paused (./run.sh down): daemon not started"; exit 0; fi
     if alive; then
       RUNNING="$(ps -p "$(cat "$PID")" -o command= | sed 's/.*agent_hover\.daemon *//')"
       if [[ "$RUNNING" == "$*" ]]; then
@@ -124,8 +137,11 @@ case "${1:-up}" in
     fi
     uv sync -q
     rotate "$HOME_DIR/log/daemon.out"
+    # Again just before the launch: "down" may have given up waiting for the lock during uv sync.
+    if autostart_paused; then echo "autostart is paused (./run.sh down): daemon not started"; exit 0; fi
     # The daemon holds an exclusive lock, so a second start exits at once (see daemon.py).
-    nohup .venv/bin/python -m agent_hover.daemon "$@" >> "$HOME_DIR/log/daemon.out" 2>&1 &
+    nohup env -u AGENT_HOVER_DAEMON_LOCKED -u AGENT_HOVER_AUTOSTART \
+        .venv/bin/python -m agent_hover.daemon "$@" >> "$HOME_DIR/log/daemon.out" 2>&1 &
     NEW=$!
     sleep 1
     if kill -0 "$NEW" 2>/dev/null; then
@@ -135,6 +151,7 @@ case "${1:-up}" in
     fi
     ;;
   stop)
+    with_lock "$DAEMON_LOCK" AGENT_HOVER_DAEMON_LOCKED "$@"
     if ! alive; then echo "not running"; rm -f "$PID"; exit 0; fi
     kill -TERM "$(cat "$PID")"
     # The daemon unburies each tab when the keyboard is quiet (up to 5 s wait per tab).
@@ -163,22 +180,33 @@ case "${1:-up}" in
     tail -f "$HOME_DIR/log/daemon.jsonl"
     ;;
   panel)
-    with_panel_lock panel
+    with_lock "$PANEL_LOCK" AGENT_HOVER_PANEL_LOCKED panel
+    if autostart_paused; then echo "autostart is paused (./run.sh down): panel not started"; exit 0; fi
     if panel_alive; then echo "panel already running (pid $(cat "$PANEL_PID"))"; exit 0; fi
     if [[ ! -x .build/agent-hover-panel || panel/AgentHoverPanel.swift -nt .build/agent-hover-panel ]]; then
       mkdir -p .build
       swiftc -O -swift-version 5 panel/AgentHoverPanel.swift -o .build/agent-hover-panel
     fi
     rotate "$HOME_DIR/log/panel.out"
+    # Again just before the launch: "down" may have given up waiting for the lock during swiftc.
+    if autostart_paused; then echo "autostart is paused (./run.sh down): panel not started"; exit 0; fi
     # Strip agent-session env vars so a panel started from an agent shell is not mistaken for an agent.
     env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CODEX_THREAD_ID -u CODEX_SANDBOX \
-        -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_LS_ADDRESS -u AGENT_HOVER_PANEL_LOCKED \
+        -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_LS_ADDRESS -u AGENT_HOVER_PANEL_LOCKED -u AGENT_HOVER_AUTOSTART \
         nohup .build/agent-hover-panel >> "$HOME_DIR/log/panel.out" 2>&1 &
-    echo $! > "$PANEL_PID"; echo "panel started (pid $!)"
+    NEW=$!
+    # Keep the lock until the panel itself runs (up to 2 s): before that, ps shows this script, and a
+    # "panel-stop" that came next would not find the panel to stop.
+    for _ in $(seq 20); do
+      ps -p "$NEW" -o command= 2>/dev/null | grep -q agent-hover-panel && break
+      kill -0 "$NEW" 2>/dev/null || break
+      sleep 0.1
+    done
+    echo "$NEW" > "$PANEL_PID"; echo "panel started (pid $NEW)"
     alive || echo "note: the daemon is not running; the panel shows 'daemon off'"
     ;;
   panel-stop)
-    with_panel_lock panel-stop
+    with_lock "$PANEL_LOCK" AGENT_HOVER_PANEL_LOCKED panel-stop
     if panel_alive; then
       kill -TERM "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"; echo "panel stopped"
     else
@@ -325,8 +353,9 @@ PY
         end_process "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"
       fi
       if [[ ! -f "$PAUSED" ]] && { pgrep -a -x iTerm2 >/dev/null || { pgrep -a -x wezterm-gui >/dev/null && has_remote_hosts; }; }; then
-        alive || "$SELF" start --apply || true
-        panel_alive || "$SELF" panel || true
+        # The pause check above is repeated with each lock held, in case "down" runs in between.
+        alive || AGENT_HOVER_AUTOSTART=1 "$SELF" start --apply || true
+        panel_alive || AGENT_HOVER_AUTOSTART=1 "$SELF" panel || true
       fi
       sleep 10
     done
