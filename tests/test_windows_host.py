@@ -247,6 +247,44 @@ def test_windows_and_wsl_teams_with_the_same_lead_name_stay_apart(monkeypatch, d
         (SIDS[0], "lead", "windows"), (SIDS[1], "w1", "windows"), (SIDS[2], "lead", None), (SIDS[3], "w1", None)]
 
 
+@pytest.mark.parametrize("wsl_device", ["office", "wsl-box"])
+def test_windows_and_wsl_rows_cannot_share_a_bus_address(monkeypatch, tmp_path, wsl_device):
+    linux = linux_scan((1, "x"), (3, "y"), nodes=[node("lead", 2, "orchestrator", device=wsl_device),
+                                                 node("w1", 3, lead="lead", device=wsl_device)])
+    claude = [line for pid, i in ((501, 2), (503, 3)) for line in (f"{M} claude", json.dumps(
+        {"pid": pid, "sessionId": SIDS[i], "cwd": "/home/me", "status": "idle", "statusUpdatedAt": NOW * 1000}))]
+    linux = linux.replace("502 1 0.0 4000 init /init", "\n".join(
+        ["501 1 0.0 4000 claude claude", "503 1 0.0 4000 claude claude", *claude]))
+    answers(monkeypatch, windows_scan(session(10, 0), session(20, 1), session(30, 4), nodes=[
+        node("lead", 0, "orchestrator"), node("w1", 1, lead="lead"), node("w2", 4, lead="lead")]), linux)
+    h = host()
+    assert h.scan(NOW)
+    rows = daemon.remote_panel_rows([h], NOW, NOW, "", {}, set(), {}, set(), False)
+    live = [{"device": "office", "address": "@w2", "kind": "claude", "role": "worker", "lead": "lead",
+             "cwd": "", "state": "idle", "updated_at": NOW},
+            {"device": "office", "address": "@lead", "kind": "claude", "role": "orchestrator", "lead": "",
+             "cwd": "", "state": "idle", "updated_at": NOW},
+            {"device": "office", "address": "@w1", "kind": "claude", "role": "worker", "lead": "lead",
+             "cwd": "", "state": "idle", "updated_at": NOW}]
+    bus.attach_remote_presence(rows, live)
+    bus.attach_join_leads(rows, [], ["office/@lead"], db_path=tmp_path / "bus.db")
+    by_id = {r["agent_session"]: r["bus"] for r in rows}
+    assert {by_id[s].get("scope") for s in (*SIDS[:2], SIDS[4])} == {"windows"} and {by_id[s].get("scope") for s in SIDS[2:4]} == {None}
+    linked = sorted(s for s, b in by_id.items() if "remote_presence" in b)
+    joins = sorted(s for s, b in by_id.items() if "join_lead" in b)
+    shown = [s["address"] for s in bus.panel_remote_sessions(live, rows)]
+    if wsl_device == "office":  # both buses claim office/@lead and office/@w1: no row may take them
+        assert all(by_id[s]["presence_conflict"] is True for s in SIDS[:4])
+        # w2 is only in the Windows bus: it keeps its link and its join, though its device is shared
+        assert linked == joins == [SIDS[4]] and by_id[SIDS[4]]["join_lead"] == "office/@lead"
+        assert "presence_conflict" not in by_id[SIDS[4]]
+        assert shown == ["@lead", "@w1"]  # the published sessions show once, in rows of their own
+    else:  # the WSL bus has its own device name: only the Windows rows are office/@...
+        assert linked == joins == sorted((*SIDS[:2], SIDS[4]))
+        assert {by_id[s]["join_lead"] for s in (*SIDS[:2], SIDS[4])} == {"office/@lead"}
+        assert shown == []
+
+
 def test_bus_session_shows_once_when_the_host_has_the_device_name(monkeypatch):
     answers(monkeypatch, windows_scan(session(10, 0), wsl="stopped", nodes=[node("w1", 0)]), None)
     h = host()

@@ -695,8 +695,9 @@ def test_remote_table_lead_column_and_live_remote_leads(tmp_path):
         {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": "hibike-lead"}},
         {"host": "gpubox", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker", "lead": 123, "session_verified": True}},
     ]
-    bus.attach_remote_presence(conflict_rows, rem)
-    assert all("remote_presence" not in r["bus"] and r["bus"].get("presence_conflict") is True for r in conflict_rows)
+    for r in conflict_rows:  # one at a time: rows that share an address are all refused for that alone
+        bus.attach_remote_presence([r], rem)
+        assert "remote_presence" not in r["bus"] and r["bus"].get("presence_conflict") is True, r
     # A host cannot speak for a device with another name: its row must not take that device's address.
     other = [{"host": "evil", "agent": "claude", "bus": {"name": "hibike-w1", "device": "gpubox", "role": "worker",
                                                          "lead": "hibike-lead", "session_verified": True}}]

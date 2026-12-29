@@ -266,12 +266,21 @@ def attach_remote_presence(far_rows: list[dict], remote_sessions: list[dict]) ->
     decode (the SSH data is from another host). A host can speak only for the device that has its name in
     config.json: else it could claim the address of another device, and a file drop on its row would go
     there. Rejects matches when kind, role,
-    or normalized lead conflicts between the SSH row and local bus.db presence.
+    or normalized lead conflicts between the SSH row and local bus.db presence. Rejects every row of an
+    address that more than one row claims: a Windows PC and its WSL can each have a bus with the PC's
+    device name and the same node names, and the published session is then only one of them.
     """
     if not far_rows:
         return
     by_key = {(s["device"], s["address"]): s for s in (remote_sessions or ())
               if s.get("device") and s.get("address")}
+    claims: dict[tuple[str, str], int] = {}
+    for r in far_rows:
+        ob = r.get("bus")
+        if r.get("host") and isinstance(ob, dict) and isinstance(ob.get("name"), str) \
+                and isinstance(ob.get("device"), str):
+            claim = (ob["device"], f"@{ob['name']}")
+            claims[claim] = claims.get(claim, 0) + 1
     for r in far_rows:
         host = r.get("host")
         orig_b = r.get("bus")
@@ -290,7 +299,7 @@ def attach_remote_presence(far_rows: list[dict], remote_sessions: list[dict]) ->
             b["presence_conflict"] = True
             continue
         dev = b.get("device")
-        if not dev or dev == "local" or dev != host:
+        if not dev or dev == "local" or dev != host or claims.get((dev, f"@{b['name']}"), 0) > 1:
             b["presence_conflict"] = True
             continue
         s = by_key.get((dev, f"@{b['name']}"))
