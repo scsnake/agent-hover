@@ -32,8 +32,11 @@ A Windows PC ("os": "windows"): see windows_host.py.
 """
 import argparse
 import json
+import os
 import re
 import shlex
+import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -44,7 +47,7 @@ from agent_hover import agents, bus, quota, states, trusted
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 PANE_RE = re.compile(r"%\d+")
-KEY_RE = re.compile(r"tmux-(\d+)-(\d+)|win-(\d+)")  # win: a Windows session outside tmux
+KEY_RE = re.compile(r"tmux-(\d+)-(\d+)|win-(?:(?:claude|codex|agy)-)?(\d+)")  # win-*: Windows session outside tmux
 REMOTE_TERMINALS = ("auto", "wezterm", "iterm2")
 MARK = "@@section"
 # The pane title is last: it is split off last, so it can hold any text (also the separator).
@@ -195,6 +198,7 @@ con.row_factory = sqlite3.Row
 cols = {r["name"] for r in con.execute("PRAGMA table_info(nodes)")}
 if {"name", "kind", "native_id", "role", "lead"} <= cols:
     sel = ["name", "kind", "native_id", "role", "lead",
+           "cwd" if "cwd" in cols else "'' AS cwd",
            "label" if "label" in cols else "'' AS label",
            "term_slot" if "term_slot" in cols else "NULL AS term_slot",
            "gone_at" if "gone_at" in cols else "NULL AS gone_at",
@@ -225,8 +229,22 @@ if {"name", "kind", "native_id", "role", "lead"} <= cols:
     print(json.dumps(nodes))
 con.close()
 """
-# The same on the remote host (no-op if bus.db is absent).
-BUS_PART = r"""db="${AGENT_BUS_DIR:-$HOME/.agent-bus}/bus.db"
+# The same on the remote host (no-op if bus.db is absent; emits bus_device from config.json even with 0 nodes).
+BUS_PART = r"""broot="${AGENT_BUS_DIR:-$HOME/.agent-bus}"
+if [ -f "$broot/config.json" ]; then
+  bdev=$(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    v = (d.get("settings") or {}).get("device_id") if isinstance(d, dict) else None
+    if isinstance(v, str) and v.strip():
+        print(v.strip())
+except Exception:
+    pass
+' "$broot/config.json" 2>/dev/null)
+  [ -n "$bdev" ] && echo "$S bus_device $bdev"
+fi
+db="$broot/bus.db"
 if [ -f "$db" ]; then
   echo "$S bus"
   python3 -c '
@@ -309,7 +327,7 @@ def ssh_owns_end(end):
     if not end:
         return False
     try:
-        out = subprocess.run(["lsof", "-nP", "-a", "-c", "ssh", f"-iTCP:{end[1]}", "-Fn"], capture_output=True,
+        out = subprocess.run(["lsof", "-b", "-nP", "-a", "-c", "ssh", f"-iTCP:{end[1]}", "-Fn"], capture_output=True,
                              text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -359,7 +377,7 @@ def local_ssh_ends(ttys=None):
     if not tabs:
         return {}
     try:
-        out = subprocess.run(["lsof", "-nP", "-p", ",".join(ssh), "-Fptdn"], capture_output=True, text=True,
+        out = subprocess.run(["lsof", "-b", "-nP", "-p", ",".join(ssh), "-Fptdn"], capture_output=True, text=True,
                              timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return {}
@@ -449,6 +467,284 @@ def match_tab(clients, local, tmux_session):
     return found[0] if found else None
 
 
+def _local_os_user() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:  # noqa: BLE001
+        return os.environ.get("USER") or ""
+
+
+def ssh_destination(connect: list[str]) -> tuple[str, str, str] | None:
+    """Resolved `(user, hostname, port)` from `ssh -G` (or `tailscale ssh`), or None."""
+    if not connect:
+        return None
+    prog = Path(connect[0]).name.lower()
+    if prog == "tailscale":
+        user, target = trusted.tailscale_ssh_user_and_target(connect)
+        if not target:
+            return None
+        return (user or _local_os_user(), target, "22")
+    if prog != "ssh":
+        return None
+    try:
+        proc = subprocess.Popen(
+            [connect[0], "-G", *connect[1:]],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return None
+    try:
+        out_b, _ = proc.communicate(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        _kill_and_reap(proc)
+        return None
+    if proc.returncode != 0:
+        return None
+    got = {}
+    for line in out_b.decode("utf-8", "replace").splitlines():
+        key, _, val = line.partition(" ")
+        got.setdefault(key.lower(), val.strip())
+    user = got.get("user", "").strip() or _local_os_user()
+    host = got.get("hostname", "").rstrip(".").lower()
+    port = got.get("port", "22").strip() or "22"
+    return (user, host, port) if host else None
+
+
+_TMUX_TARGET_RE = re.compile(r"\btmux\b.*?\b(?:attach(?:-session)?|new(?:-session)?|a)\b.*?-(?:t|s)\s+([^\s;\"'\\]+)")
+_TMUX_WORD_RE = re.compile(r"\btmux\b")
+
+
+def _parse_local_ssh_detail(args_str: str) -> tuple[list[str] | None, str | None, bool]:
+    """Parse a local TTY's foreground command into `(ssh_connect_argv, explicit_tmux_target, has_tmux)`."""
+    raw = (args_str or "").strip()
+    if not raw:
+        return None, None, False
+    try:
+        words = shlex.split(raw)
+    except ValueError:
+        words = raw.split()
+    if not words:
+        return None, None, False
+    idx = 0
+    if Path(words[0]).name == "env":
+        idx = 1
+        while idx < len(words) and (words[idx].startswith("-") or "=" in words[idx]):
+            if words[idx] == "--":
+                idx += 1
+                break
+            idx += 1
+        if idx >= len(words):
+            return None, None, False
+    first_base = Path(words[idx]).name.lstrip("-")
+    if first_base in SHELLS and idx + 1 < len(words) and not words[idx + 1].startswith("-"):
+        idx += 1
+        first_base = Path(words[idx]).name
+    if first_base == "wez-ssh":
+        # `wez-ssh [ssh-opts] <host> [tmux_session]` (tmux wrapper script)
+        ssh_args = ["ssh"]
+        pos = []
+        i = idx + 1
+        while i < len(words):
+            tok = words[i]
+            if tok == "--":
+                pos.extend(words[i + 1:])
+                break
+            if tok.startswith("-") and len(tok) > 1 and not pos:
+                ssh_args.append(tok)
+                if tok[-1] in _SSH_ARG_FLAGS and len(tok) == 2 and i + 1 < len(words):
+                    i += 1
+                    ssh_args.append(words[i])
+                i += 1
+                continue
+            pos.append(tok)
+            i += 1
+        if not pos:
+            return None, None, False
+        ssh_args.append(pos[0])
+        sess = pos[1] if len(pos) >= 2 and not pos[1].startswith("-") else None
+        return ssh_args, sess, True
+    if first_base == "tailscale" and idx + 2 < len(words) and words[idx + 1] == "ssh":
+        # `tailscale ssh [opts] [user@]host [remote_cmd...]`
+        i = idx + 2
+        while i < len(words):
+            tok = words[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in trusted._TS_SSH_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= len(words):
+            return None, None, False
+        rem_cmd = " ".join(words[i + 1:])
+        has_tmux = bool(_TMUX_WORD_RE.search(rem_cmd))
+        m = _TMUX_TARGET_RE.search(rem_cmd)
+        target_tok = m.group(1).strip("'\"") if m else None
+        if target_tok and ":" in target_tok and not target_tok.startswith("%"):
+            target_tok = target_tok.split(":", 1)[0]
+        return words[idx:i + 1], target_tok, has_tmux
+    if first_base in ("ssh", "autossh"):
+        if first_base == "autossh":
+            # Strip autossh's `-M port` monitor flag before passing to `ssh -G`.
+            cleaned = ["ssh"]
+            i = idx + 1
+            while i < len(words):
+                if words[i] == "-M" and i + 1 < len(words):
+                    i += 2
+                    continue
+                if words[i] in ("-f", "-N"):
+                    i += 1
+                    continue
+                cleaned.append(words[i])
+                i += 1
+            words_ssh = cleaned
+        else:
+            words_ssh = ["ssh", *words[idx + 1:]]
+        ssh_only = [words_ssh[0]]
+        dest_found = False
+        rem_tokens = []
+        i = 1
+        while i < len(words_ssh):
+            tok = words_ssh[i]
+            if dest_found:
+                rem_tokens.append(tok)
+                i += 1
+                continue
+            if tok == "--":
+                i += 1
+                if i < len(words_ssh):
+                    ssh_only.append(words_ssh[i])
+                    dest_found = True
+                    rem_tokens.extend(words_ssh[i + 1:])
+                break
+            if tok.startswith("-") and len(tok) > 1:
+                ssh_only.append(tok)
+                if len(tok) == 2 and tok[1] in _SSH_ARG_FLAGS and i + 1 < len(words_ssh):
+                    i += 1
+                    ssh_only.append(words_ssh[i])
+                i += 1
+                continue
+            ssh_only.append(tok)
+            dest_found = True
+            i += 1
+        if not dest_found:
+            return None, None, False
+        rem_cmd = " ".join(rem_tokens)
+        has_tmux = bool(_TMUX_WORD_RE.search(rem_cmd))
+        m = _TMUX_TARGET_RE.search(rem_cmd)
+        target_tok = m.group(1).strip("'\"") if m else None
+        if target_tok and ":" in target_tok and not target_tok.startswith("%"):
+            target_tok = target_tok.split(":", 1)[0]
+        return ssh_only, target_tok, has_tmux
+    return None, None, False
+
+
+def parse_local_ssh_command(args_str: str) -> tuple[list[str] | None, str | None]:
+    """Parse a local TTY's foreground command (`ssh ...`, `wez-ssh ...`, `autossh ...`) into
+    `(ssh_connect_argv, explicit_tmux_target_or_None)`."""
+    ssh_argv, target_tok, _ = _parse_local_ssh_detail(args_str)
+    return ssh_argv, target_tok
+
+
+def local_tty_commands(ttys: set[str]) -> dict[str, list[str]]:
+    """Map `{tty: [foreground_args, ...]}` for the given `/dev/ttys*` paths (one `ps` call)."""
+    shorts = {t.removeprefix("/dev/"): t for t in ttys if isinstance(t, str) and t.startswith("/dev/")}
+    if not shorts:
+        return {}
+    try:
+        out = subprocess.run(["ps", "-axo", "tty=,stat=,args="], check=False, capture_output=True,
+                             text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    by_tty: dict[str, list[str]] = {}
+    fallback: dict[str, list[str]] = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or parts[0] not in shorts or "Z" in parts[1]:
+            continue
+        full_tty = shorts[parts[0]]
+        if "+" in parts[1]:
+            by_tty.setdefault(full_tty, []).append(parts[2])
+        else:
+            fallback.setdefault(full_tty, []).append(parts[2])
+    for t, cmds in fallback.items():
+        by_tty.setdefault(t, cmds)
+    return by_tty
+
+
+def fallback_target_ttys(
+    host,
+    tmux_session: str,
+    tty_titles: dict[str, str],
+    all_attached: set[str] | None,
+    other_matched: set[str],
+    row_pane: str = "",
+    dest_resolver=ssh_destination,
+    tty_cmds_fn=local_tty_commands,
+    tagged_ttys: set[str] | None = None,
+) -> list[str]:
+    """Portproxy / NAT fallback when `SSH_CONNECTION` IP:port was rewritten (e.g. Windows `:2222`
+    `portproxy` into WSL2): match a single unambiguous local pane running `ssh`/`wez-ssh` whose
+    resolved `ssh -G` `(hostname, port)` and `tmux` invocation (or pane tag) match the clicked row."""
+    if not tmux_session or all_attached is None or tmux_session not in all_attached:
+        return []
+    host_dest = host.ssh_destination(dest_resolver=dest_resolver) if hasattr(host, "ssh_destination") else dest_resolver(getattr(host, "user_connect", []))
+    if not host_dest:
+        return []
+    candidates = {t for t in tty_titles if t and t not in (other_matched or set())}
+    if not candidates:
+        return []
+    cmds_by_tty = tty_cmds_fn(candidates)
+    dest_cache: dict[tuple[str, ...], tuple[str, str] | None] = {}
+    explicit_hits: list[str] = []
+    implicit_hits: list[str] = []
+    sess_pat = re.compile(rf"(?:^|[\s\[\(❐:])({re.escape(tmux_session)})(?:$|[\s\]\):])")
+    tagged_set = set(tagged_ttys or ())
+
+    for tty in sorted(candidates):
+        cmds = cmds_by_tty.get(tty) or []
+        matched_dest = False
+        has_tmux_evidence = tty in tagged_set
+        explicit_match = False
+        wrong_session = False
+        for cmd_str in cmds:
+            ssh_argv, target_tok, cmd_has_tmux = _parse_local_ssh_detail(cmd_str)
+            if not ssh_argv:
+                continue
+            key = tuple(ssh_argv)
+            if key not in dest_cache:
+                dest_cache[key] = dest_resolver(ssh_argv)
+            if dest_cache[key] != host_dest:
+                continue
+            matched_dest = True
+            if cmd_has_tmux:
+                has_tmux_evidence = True
+            if target_tok:
+                if target_tok == tmux_session or (row_pane and target_tok == row_pane):
+                    explicit_match = True
+                else:
+                    wrong_session = True
+        if not matched_dest or not has_tmux_evidence or wrong_session:
+            continue
+        title = tty_titles.get(tty) or ""
+        if explicit_match or tty in tagged_set or sess_pat.search(title):
+            explicit_hits.append(tty)
+        elif len(all_attached) == 1:
+            implicit_hits.append(tty)
+
+    if len(explicit_hits) == 1:
+        return explicit_hits
+    if not explicit_hits and len(implicit_hits) == 1:
+        return implicit_hits
+    return []
+
+
 def collect_script(models=(), screens=()):
     """The read-only script for one scan. models: ("claude" | "codex", session ID, file or None)
     whose model line to read this time (once a minute). screens: tmux panes whose last screen
@@ -482,10 +778,10 @@ def collect_script(models=(), screens=()):
 
 
 def parse_output(text):
-    """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "has_bus", "win", "wsl", "complete"}.
+    """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "bus_device", "has_bus", "win", "wsl", "complete"}.
     "win" and "wsl" come only from a Windows PC (windows_host.py)."""
     out = {"host": "", "panes": [], "ps": {}, "claude": [], "codex": [], "codex_titles": {}, "agy": [],
-           "models": {}, "screens": {}, "bus": [], "has_bus": False, "win": {}, "wsl": "", "complete": False}
+           "models": {}, "screens": {}, "bus": [], "bus_device": "", "has_bus": False, "win": {}, "wsl": "", "complete": False}
     section, body = None, []
 
     def close():
@@ -535,15 +831,19 @@ def parse_output(text):
                 data = json.loads("\n".join(body))
             except ValueError:
                 return
+            if isinstance(data, dict):
+                data = [data]
             if isinstance(data, list):
                 for item in data:
                     if not isinstance(item, dict):
                         continue
                     pid, conv = item.get("pid"), item.get("conversation")
                     title = item.get("title")
-                    if isinstance(pid, int) and isinstance(conv, str) and states.UUID_RE.fullmatch(conv):
-                        out["agy"].append({"pid": pid, "conversation": conv,
-                                           "title": title.strip() if isinstance(title, str) else ""})
+                    valid_conv = conv if isinstance(conv, str) and states.UUID_RE.fullmatch(conv) else None
+                    if isinstance(pid, int) and (valid_conv is not None or conv in ("", None)):
+                        out["agy"].append({"pid": pid, "conversation": valid_conv,
+                                           "title": title.strip() if isinstance(title, str) else "",
+                                           "cwd": item.get("cwd").strip() if isinstance(item.get("cwd"), str) else ""})
         elif kind == "model":
             m = re.search(r'"model": *"([^"]{1,80})"', "\n".join(body))
             if m and states.UUID_RE.fullmatch(args.strip()):
@@ -574,6 +874,8 @@ def parse_output(text):
                 out["host"], section = args.strip(), None
             elif kind == "wsl":
                 out["wsl"], section = args.strip(), None
+            elif kind == "bus_device":
+                out["bus_device"], section = args.strip(), None
             elif kind == "end":
                 out["complete"], section = True, None
             else:
@@ -730,7 +1032,7 @@ def build_rows(parsed, now):
             else:
                 desc = [a for a in agy_items if is_self_or_descendant(a["pid"], f["pid"])]
                 pick = desc[0] if len(desc) == 1 else None
-            if pick:
+            if pick and pick.get("conversation"):
                 f["agent_session"], f["session_pid"] = pick["conversation"], pick["pid"]
                 if pick["title"]:
                     f["name"] = pick["title"]
@@ -783,26 +1085,129 @@ def build_rows(parsed, now):
     return rows
 
 
+_SSH_ARG_FLAGS = set("bcDeFIiJLlmOopQRSWw")
+_MUX_ERR_RE = re.compile(r"mux_client_|ControlSocket|Control socket|muxserver|master.*dead", re.IGNORECASE)
+_SOCK_ERR_RE = re.compile(r"Control socket connect\(([^)]+)\):")
+
+
 def ssh_options(share):
     """Options added to an ssh connect command, each only when the command does not set it:
-    no password prompt (the daemon has no terminal), a short connect timeout, compression, and
-    one shared connection (ControlMaster) for all scans and peeks: a scan then needs no new
-    login. The control socket is in ~/.agent-hover (ssh makes it private)."""
-    opts = {"BatchMode": "yes", "ConnectTimeout": "5", "Compression": "yes"}
+    no password prompt (the daemon has no terminal), a short connect timeout, server-alive probes
+    so broken post-sleep TCP links fail fast, compression, and one shared connection (ControlMaster)
+    for all scans and peeks (or explicit ControlMaster=no / ControlPath=none when disabled so
+    ~/.ssh/config ControlMaster auto does not override share_connection=false)."""
+    opts = {
+        "BatchMode": "yes",
+        "ConnectTimeout": "5",
+        "ServerAliveInterval": "5",
+        "ServerAliveCountMax": "2",
+        "Compression": "yes",
+    }
     if share:
         opts.update(ControlMaster="auto", ControlPath=f"{states.HOME}/ssh-%C", ControlPersist="120")
+    else:
+        opts.update(ControlMaster="no", ControlPath="none")
     return opts
+
+
+def _parse_ssh_opt_key(opt_str: str) -> str | None:
+    m = re.match(r"\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s|$)", opt_str or "")
+    return m.group(1).lower() if m else None
+
+
+def _configured_ssh_options(connect: list[str]) -> set[str]:
+    """Option names (lowercased) explicitly configured via `-o` or short flags (`-C`, `-M`, `-S`) in `connect`."""
+    configured: set[str] = set()
+    i = 1
+    while i < len(connect):
+        tok = connect[i]
+        if tok == "--":
+            break
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            j = 1
+            while j < len(tok):
+                ch = tok[j]
+                if ch == "o":
+                    if j + 1 < len(tok):
+                        val = tok[j + 1:]
+                    elif i + 1 < len(connect):
+                        i += 1
+                        val = connect[i]
+                    else:
+                        val = ""
+                    key = _parse_ssh_opt_key(val)
+                    if key:
+                        configured.add(key)
+                    break
+                if ch == "C":
+                    configured.add("compression")
+                    j += 1
+                    continue
+                if ch == "M":
+                    configured.add("controlmaster")
+                    j += 1
+                    continue
+                if ch == "S":
+                    configured.add("controlpath")
+                    if j + 1 == len(tok):
+                        i += 1
+                    break
+                if ch in _SSH_ARG_FLAGS:
+                    if j + 1 == len(tok):
+                        i += 1
+                    break
+                j += 1
+        i += 1
+    return configured
 
 
 def with_ssh_options(connect, share=True):
     if Path(connect[0]).name != "ssh":
         return list(connect)
-    given = " ".join(connect).lower()
+    configured = _configured_ssh_options(connect)
     added = []
     for key, value in ssh_options(share).items():
-        if key.lower() not in given:
+        if key.lower() not in configured:
             added += ["-o", f"{key}={value}"]
     return [connect[0]] + added + connect[1:]
+
+
+def _kill_process_group(proc):
+    """Kill the entire process group of a `start_new_session=True` Popen."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _kill_and_reap(proc):
+    """Kill `proc`'s process group, close inherited pipes (so detached setsid descendants holding
+    stdout/stderr never block EOF), and reap `proc` with a bounded wait."""
+    _kill_process_group(proc)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+IDLE_AFTER_S = 600.0  # ease remote scan interval after all rows are idle/done (or 0 rows) this long
+IDLE_EASE_S = 300.0  # ramp smoothly from interval_s up to idle_interval_s over this window
 
 
 def _norm_terminal(value, default="auto"):
@@ -810,25 +1215,76 @@ def _norm_terminal(value, default="auto"):
     return raw if raw in REMOTE_TERMINALS else default
 
 
+def _resolve_idle_interval(interval: float, raw_idle) -> float:
+    """Target idle scan interval: adaptive `min(max(interval, 30), interval * 3)` by default,
+    fixed `interval` when `raw_idle` is 0/False, or `max(interval, raw_idle)` when > 0."""
+    if raw_idle is False:
+        return interval
+    if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool):
+        return interval if raw_idle <= 0 else max(interval, float(raw_idle))
+    return min(max(interval, 30.0), interval * 3.0)
+
+
 class Host:
     """One remote host: a thread scans it each interval; peek and select run on request. On a trusted host
     (trusted.py), the panel's agent-bus actions and close run too."""
     can_act = True
 
-    def __init__(self, cfg, log=None, default_terminal="auto", default_trust=False):
+    def __init__(self, cfg, log=None, default_terminal="auto", default_trust=False,
+                 default_idle_interval=None, default_trusted_tags=None, default_permissions=None):
         self.name = cfg["name"]
         self.user_connect = list(cfg["connect"])
-        self.connect = with_ssh_options(self.user_connect, cfg.get("share_connection", True) is not False)
+        raw_dev = cfg.get("device")
+        self.configured_device = (
+            raw_dev.strip() if isinstance(raw_dev, str) and NAME_RE.fullmatch(raw_dev.strip()) else None
+        )
+        self.bus_device = None
+        self.share_connection = cfg.get("share_connection", True) is not False
+        self._owned_home = Path(states.HOME)
+        self.owns_mux = bool(
+            self.share_connection
+            and Path(self.user_connect[0]).name == "ssh"
+            and not ({"controlpath", "controlmaster"} & _configured_ssh_options(self.user_connect))
+        )
+        self.connect = with_ssh_options(self.user_connect, self.share_connection)
+        self._control_sock_cache = None
+        self._ssh_dest_cache = None
         attach = cfg.get("attach")
         self.attach = attach if isinstance(attach, str) and attach else self.default_attach()
         self.terminal = _norm_terminal(cfg.get("terminal"), default=_norm_terminal(default_terminal))
         interval = cfg.get("interval_s", 5)
-        self.interval = float(interval) if isinstance(interval, (int, float)) and interval >= 1 else 5.0
+        self.interval = float(interval) if isinstance(interval, (int, float)) and not isinstance(interval, bool) and interval >= 1 else 5.0
+        raw_idle = cfg["idle_interval_s"] if "idle_interval_s" in cfg else default_idle_interval
+        self.idle_interval = _resolve_idle_interval(self.interval, raw_idle)
+        self.current_interval = self.interval
+        self._active_ts = 0.0
+        self._touch_ts = 0.0
+        self._scanned_once = False
         self.log = log or (lambda kind, **kw: None)
         self.trust_rule = cfg.get("trusted", default_trust)
         if not trusted.valid_rule(self.trust_rule):
-            self.log("remote_trust", host=self.name, why='"trusted" must be true, false or "tailscale"')
+            self.log("remote_trust", host=self.name, why='"trusted" must be true, false, "tailscale" or "tailscale-all"')
             self.trust_rule = False
+        raw_tags = cfg.get("trusted_tags", default_trusted_tags)
+        self.trusted_tags = (
+            [t.strip() for t in raw_tags if isinstance(t, str) and t.strip()]
+            if isinstance(raw_tags, list) else None
+        )
+        if "permissions" in cfg:
+            raw_perms = cfg["permissions"]
+            if not trusted.valid_permissions(raw_perms):
+                self.log("remote_permissions", host=self.name, why='invalid "permissions"; falling back to "observe"')
+                self.configured_permissions = trusted.PERMISSION_PRESETS["observe"]
+            else:
+                self.configured_permissions = trusted.parse_permissions(raw_perms, default="full")
+        elif default_permissions is not None:
+            if not trusted.valid_permissions(default_permissions):
+                self.log("remote_permissions", host=self.name, why='invalid default "permissions"; falling back to "observe"')
+                self.configured_permissions = trusted.PERMISSION_PRESETS["observe"]
+            else:
+                self.configured_permissions = trusted.parse_permissions(default_permissions, default="full")
+        else:
+            self.configured_permissions = trusted.PERMISSION_PRESETS["full"]
         self.trusted, self.trust_ts = False, 0.0  # the last check_trust, for the panel
         self.has_bus = False  # the bus command is installed there
         self.nodes = []  # its agent-bus nodes in the last scan, also those of sessions with no row
@@ -836,7 +1292,95 @@ class Host:
         self.direct = False  # the host sees our ssh connections with their local address and port
         self.models, self.models_ts = {}, 0.0  # agent session -> model
         self.lock = threading.Lock()
+        self._stopped = False
         self.stopped = threading.Event()
+        self._wake = threading.Event()
+
+    def config_signature(self):
+        """Immutable tuple identifying this host's configuration for live `config.json` reconciliation."""
+        return (
+            type(self).__name__,
+            self.name,
+            self.configured_device,
+            tuple(self.user_connect),
+            self.share_connection,
+            self.attach,
+            self.terminal,
+            self.interval,
+            self.idle_interval,
+            self.trust_rule,
+            tuple(self.trusted_tags) if self.trusted_tags is not None else None,
+            tuple(sorted(self.configured_permissions)),
+            getattr(self, "wsl", None),
+        )
+
+    @property
+    def effective_device(self) -> str:
+        with self.lock:
+            bdev = self.bus_device
+        if isinstance(bdev, str) and bdev and bdev != "local":
+            return bdev
+        return self.configured_device or self.name
+
+    def authorized_devices(self) -> set[str]:
+        with self.lock:
+            bdev = self.bus_device
+            wdev = getattr(self, "wsl_bus_device", None)
+        out = {self.name}
+        if self.configured_device:
+            out.add(self.configured_device)
+        for d in (bdev, wdev):
+            if isinstance(d, str) and d and d != "local":
+                out.add(d)
+        return out
+
+    def ssh_destination(self, dest_resolver=ssh_destination) -> tuple[str, str] | None:
+        if dest_resolver is ssh_destination and self._ssh_dest_cache is not None:
+            return self._ssh_dest_cache
+        res = dest_resolver(self.user_connect)
+        if dest_resolver is ssh_destination:
+            self._ssh_dest_cache = res
+        return res
+
+    def touch(self, now=None):
+        """Record recent panel interaction (peek, select, look, action) and snap back to `self.interval`."""
+        ts = time.time() if now is None else float(now)
+        with self.lock:
+            self._touch_ts = ts
+            self.current_interval = self.interval
+        self._wake.set()
+
+    def next_interval(self, now=None) -> float:
+        """Current adaptive scan interval in seconds."""
+        ts = time.time() if now is None else float(now)
+        with self.lock:
+            if self.idle_interval <= self.interval:
+                self.current_interval = self.interval
+                return self.interval
+            if not self._scanned_once:
+                self.current_interval = self.interval
+                return self.interval
+            if any(r.get("state") in (states.WORKING, states.WAITING) for r in self.rows.values()):
+                self._active_ts = ts
+                self.current_interval = self.interval
+                return self.interval
+            row_latest = max(
+                (float(r["since"]) for r in self.rows.values()
+                 if isinstance(r.get("since"), (int, float)) and not isinstance(r.get("since"), bool)
+                 and r["since"] <= ts + 1.0),
+                default=0.0,
+            )
+            candidates = [t for t in (self._active_ts, self._touch_ts, row_latest) if t > 0 and t <= ts + 1.0]
+            last_active = max(candidates) if candidates else ts
+            idle_for = ts - last_active
+            if idle_for < IDLE_AFTER_S:
+                self.current_interval = self.interval
+                return self.interval
+            span = self.idle_interval - self.interval
+            frac = min(1.0, (idle_for - IDLE_AFTER_S + 60.0) / IDLE_EASE_S)
+            nxt = round(self.interval + span * frac, 2)
+            self.current_interval = min(self.idle_interval, max(self.interval, nxt))
+            return self.current_interval
 
     def default_attach(self):
         """'ssh [options] -t HOST <tmux attach ...>' from an ssh connect command, else None."""
@@ -844,17 +1388,164 @@ class Host:
             return None
         return shlex.join(self.user_connect[:-1] + ["-t", self.user_connect[-1]]) + " " + shlex.quote(ATTACH_TMUX)
 
-    def run(self, script, timeout=20.0):
-        """(exit code, output) of a script run with sh on the host; code None on a timeout."""
+    def _configured_control_path(self) -> str | None:
+        """Raw ControlPath value in `self.connect` (`-S` or `-o ControlPath=...`), if present."""
+        i = 1
+        while i < len(self.connect):
+            tok = self.connect[i]
+            if tok == "--":
+                break
+            if tok == "-S" and i + 1 < len(self.connect):
+                return self.connect[i + 1]
+            if tok.startswith("-S") and len(tok) > 2:
+                return tok[2:]
+            if tok == "-o" and i + 1 < len(self.connect):
+                opt = self.connect[i + 1]
+                if _parse_ssh_opt_key(opt) == "controlpath":
+                    return re.split(r"[\s=]+", opt.strip(), maxsplit=1)[1] if re.search(r"[\s=]", opt.strip()) else None
+                i += 2
+                continue
+            if tok.startswith("-o") and len(tok) > 2:
+                opt = tok[2:]
+                if _parse_ssh_opt_key(opt) == "controlpath":
+                    return re.split(r"[\s=]+", opt.strip(), maxsplit=1)[1] if re.search(r"[\s=]", opt.strip()) else None
+            i += 1
+        return None
+
+    def _control_socket_path(self) -> Path | None:
+        """Concrete path to the SSH ControlMaster socket file, expanding `%C` via `ssh -G` when needed."""
+        if self._control_sock_cache is not None:
+            return self._control_sock_cache
+        if not self.share_connection or Path(self.connect[0]).name != "ssh":
+            return None
+        raw = self._configured_control_path()
+        if raw and raw.lower() == "none":
+            return None
+        if raw and "%" not in raw:
+            p = Path(raw).expanduser()
+            self._control_sock_cache = p
+            return p
         try:
-            r = subprocess.run(self.connect + ["sh -c " + shlex.quote(script)], stdin=subprocess.DEVNULL,
-                               capture_output=True, timeout=timeout)
+            proc = subprocess.Popen(
+                [self.connect[0], "-G", *self.connect[1:]],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            return None
+        try:
+            out_b, _ = proc.communicate(timeout=3.0)
         except subprocess.TimeoutExpired:
-            return None, ""
+            _kill_and_reap(proc)
+            return None
+        if proc.returncode != 0:
+            return None
+        for line in out_b.decode("utf-8", "replace").splitlines():
+            key, _, val = line.partition(" ")
+            if key.lower() == "controlpath":
+                val = val.strip()
+                if val and val.lower() != "none":
+                    p = Path(val).expanduser()
+                    self._control_sock_cache = p
+                    return p
+                return None
+        return None
+
+    @staticmethod
+    def _unlink_if_socket(path: Path | None) -> bool:
+        if path is None:
+            return False
+        try:
+            st = os.lstat(path)
+            if stat.S_ISSOCK(st.st_mode):
+                path.unlink(missing_ok=True)
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _is_owned_control_socket(self, path: Path | None) -> bool:
+        """True only when `path` is an agent-hover-managed ControlPath (`<HOME>/ssh-*`)."""
+        if path is None or not path.name.startswith("ssh-"):
+            return False
+        for base in (self._owned_home, Path(states.HOME)):
+            try:
+                if path.parent.resolve() == base.resolve():
+                    return True
+            except OSError:
+                if path.parent == base:
+                    return True
+        return False
+
+    @property
+    def control_path(self) -> Path | None:
+        """Concrete owned ControlMaster socket path (`~/.agent-hover/ssh-*`), or None when unowned."""
+        if not self.owns_mux:
+            return None
+        sock = self._control_socket_path()
+        return sock if self._is_owned_control_socket(sock) else None
+
+    def close_mux(self, unlink_on_fail=False):
+        """Close the shared SSH ControlMaster (`ssh -O exit`) ONLY when `agent-hover` owns the
+        ControlPath (`~/.agent-hover/ssh-*`). Never disconnects or unlinks user-managed sockets."""
+        if not self.owns_mux or Path(self.connect[0]).name != "ssh":
+            return
+        sock = self.control_path
+        if sock is None:
+            return
+        timed_out = False
+        rc = None
+        try:
+            proc = subprocess.Popen(
+                [self.connect[0], "-S", str(sock), "-O", "exit", *self.connect[1:]],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError:
+            proc = None
+        if proc is not None:
+            try:
+                proc.communicate(timeout=3.0)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_and_reap(proc)
+        if unlink_on_fail and (proc is None or timed_out or rc != 0):
+            self._unlink_if_socket(sock)
+
+    def _exec_remote(self, extra_args, input_bytes=None, timeout=20.0):
+        """Run `self.connect + extra_args` in its own process group. On timeout, kills the whole
+        process group, closes inherited pipes without hanging on detached descendants, and resets
+        any wedged owned ControlMaster."""
+        if self._stopped or self.stopped.is_set():
+            return None, "host stopped"
+        try:
+            proc = subprocess.Popen(
+                self.connect + list(extra_args),
+                stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
         except OSError as e:
             return None, str(e)
-        return r.returncode, r.stdout.decode("utf-8", "replace") + (
-            "" if r.returncode == 0 else "\n" + r.stderr.decode("utf-8", "replace")[-300:])
+        try:
+            out_b, err_b = proc.communicate(input=input_bytes, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_and_reap(proc)
+            if self.owns_mux:
+                self.close_mux(unlink_on_fail=True)
+            return None, ""
+        err_text = err_b.decode("utf-8", "replace")
+        if proc.returncode != 0 and self.owns_mux and _MUX_ERR_RE.search(err_text):
+            self.close_mux(unlink_on_fail=True)
+        out_text = out_b.decode("utf-8", "replace")
+        return proc.returncode, out_text + ("" if proc.returncode == 0 else "\n" + err_text[-300:])
+
+    def run(self, script, timeout=20.0):
+        """(exit code, output) of a script run with sh on the host; code None on a timeout."""
+        if self._stopped or self.stopped.is_set():
+            return None, "host stopped"
+        return self._exec_remote(["sh -c " + shlex.quote(script)], timeout=timeout)
 
     def collect(self, models, screens, now):
         """Read the host once: (rows, or None without a full answer; models; exit code; output)."""
@@ -862,7 +1553,10 @@ class Host:
         parsed = parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
             return None, {}, code, out
-        self.has_bus, self.nodes = parsed["has_bus"], parsed["bus"]
+        with self.lock:
+            self.has_bus, self.nodes = parsed["has_bus"], list(parsed["bus"])
+            if parsed.get("bus_device"):
+                self.bus_device = parsed["bus_device"]
         return build_rows(parsed, now), parsed["models"], code, out
 
     def scan(self, now=None):
@@ -870,51 +1564,120 @@ class Host:
         now = time.time() if now is None else now
         with self.lock:
             rows = list(self.rows.values())
+            models_ts = self.models_ts
+            known_models = set(self.models)
         want = [(r["agent"], r["agent_session"], r.get("path")) for r in rows if r.get("agent_session")]
-        due = now - self.models_ts > MODEL_EVERY_S or any(r["agent_session"] not in self.models
-                                                         for r in rows if r.get("agent_session"))
+        due = now - models_ts > MODEL_EVERY_S or any(r["agent_session"] not in known_models
+                                                     for r in rows if r.get("agent_session"))
         screens = [r["pane"] for r in rows if r["agent"] in ("codex", "agy")]
         rows, models, code, out = self.collect(want if due else (), screens, now)
         if rows is None:
             with self.lock:
                 was, self.online = self.online, False
-            if was or not self.ts:
+                first_down = bool(was or not self.ts)
+                if first_down:
+                    self.ts = self.ts or -1.0
+            if first_down:
                 self.log("remote_down", host=self.name, code=code, out=out.strip()[-300:])
-                self.ts = self.ts or -1.0
             return False
         with self.lock:
             for key, r in rows.items():  # a state seen on the screen lasts since the first scan that saw it
                 old = self.rows.get(key)
                 if r["screen_state"]:
                     same = (old and old.get("screen_state") and old["state"] == r["state"]
+                            and old.get("agent_session") == r.get("agent_session")
                             and old.get("question") == r.get("question"))  # a new prompt: a new time
                     r["since"] = old["since"] if same else now
+                elif old and r.get("synthetic_since"):
+                    if (old.get("agent"), old.get("agent_session"), old.get("state")) == (
+                        r.get("agent"), r.get("agent_session"), r.get("state")
+                    ):
+                        r["since"] = old["since"]
+            for sid, mval in (models or {}).items():
+                if mval:
+                    self.models[sid] = mval
             if due:  # a session with no model line is asked again only at the next minute
                 for _, sid, _ in want:
                     self.models[sid] = models.get(sid, self.models.get(sid))
                 self.models_ts = now
             for r in rows.values():
                 r["model"] = self.models.get(r.get("agent_session"))
+            busy = any(r.get("state") in (states.WORKING, states.WAITING) for r in rows.values())
+            if not self._scanned_once:
+                self._scanned_once = True
+                if busy or not rows:
+                    self._active_ts = now
+                else:
+                    self._active_ts = max(
+                        (float(r["since"]) for r in rows.values()
+                         if isinstance(r.get("since"), (int, float)) and not isinstance(r.get("since"), bool)
+                         and r["since"] <= now + 1.0),
+                        default=now,
+                    )
+            else:
+                changed = set(rows) != set(self.rows) or any(
+                    (rows[k].get("state"), rows[k].get("agent_session"), rows[k].get("question"))
+                    != (self.rows[k].get("state"), self.rows[k].get("agent_session"), self.rows[k].get("question"))
+                    for k in rows
+                )
+                if busy or changed:
+                    self._active_ts = now
+                    self.current_interval = self.interval
             was, self.rows, self.ts, self.online = self.online, rows, now, True
+        self.next_interval(now)
         if not was:
             self.log("remote_up", host=self.name, rows=len(rows))
         return True
 
     def check_trust(self):
         """Is the host trusted now? The scan thread asks each minute, and each action asks again."""
-        now = bool(self.can_act and self.trust_rule and (self.trust_rule is True or trusted.in_tailnet(self.user_connect)))
-        if now != self.trusted:
-            self.log("remote_trust", host=self.name, trusted=now, rule=self.trust_rule)
-        self.trusted, self.trust_ts = now, time.time()
+        with self.lock:
+            if self._stopped or self.stopped.is_set():
+                self.trusted = False
+                return False
+            rule = self.trust_rule
+            tags = self.trusted_tags
+        if not (self.can_act and rule):
+            now = False
+        elif rule is True:
+            now = True
+        elif rule == "tailscale" and tags is None:
+            now = bool(trusted.in_tailnet(self.user_connect))
+        else:
+            try:
+                now = bool(trusted.in_tailnet(self.user_connect, rule=str(rule), trusted_tags=tags))
+            except TypeError:
+                now = bool(trusted.in_tailnet(self.user_connect))
+        ts = time.time()
+        with self.lock:
+            if self._stopped or self.stopped.is_set():
+                self.trusted = False
+                return False
+            changed = now != self.trusted
+            self.trusted, self.trust_ts = now, ts
+        if changed:
+            self.log("remote_trust", host=self.name, trusted=now, rule=rule)
         return now
 
     def look(self, screens=()):
         """(rows, agent-bus nodes) of the host right now, for a check before an action; None: no answer."""
+        self.touch()
         code, out = self.run(collect_script((), screens))
         parsed = parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
             return None
-        return build_rows(parsed, time.time()), parsed["bus"]
+        now = time.time()
+        rows = build_rows(parsed, now)
+        with self.lock:
+            old_rows = dict(self.rows)
+        for key, r in rows.items():
+            old = old_rows.get(key)
+            if r["screen_state"]:
+                same = (old and old.get("screen_state") and old["state"] == r["state"]
+                        and old.get("agent_session") == r.get("agent_session")
+                        and old.get("question") == r.get("question"))
+                r["since"] = old["since"] if same else now
+        return rows, parsed["bus"]
 
     def script(self):
         return collect_script()
@@ -927,31 +1690,50 @@ class Host:
         fails = 0
         while not self.stopped.is_set():
             try:
-                if time.time() - self.trust_ts > TRUST_EVERY_S:
+                with self.lock:
+                    trust_ts = self.trust_ts
+                if time.time() - trust_ts > TRUST_EVERY_S:
                     self.check_trust()
                 ok = self.scan()
             except Exception as e:  # noqa: BLE001 - a parse bug must not end the scans
                 self.log("remote_error", host=self.name, error=f"{type(e).__name__}: {e}"[:300])
                 ok = False
             fails = 0 if ok else fails + 1
-            self.stopped.wait(self.interval if ok else min(self.interval * 2 ** fails, 120.0))
+            wait_s = self.next_interval() if ok else min(self.interval * 2 ** fails, 120.0)
+            self._wake.wait(wait_s)
+            if not self.stopped.is_set():
+                self._wake.clear()
+
+    def mark_stopped(self):
+        """Immediately halt scans and revoke trust in 0 ms before non-blocking mux teardown."""
+        with self.lock:
+            self._stopped = True
+            self.trusted = False
+        self.stopped.set()
+        self._wake.set()
 
     def stop(self):
-        self.stopped.set()
+        self.mark_stopped()
+        if self.owns_mux:
+            self.close_mux(unlink_on_fail=True)
 
     def fresh_rows(self, now=None):
         """The last scan's rows, or {} when it is too old (host down)."""
         now = time.time() if now is None else now
         with self.lock:
-            return dict(self.rows) if now - self.ts <= max(3 * self.interval, 30.0) else {}
+            max_age = max(3 * max(self.interval, self.current_interval), 30.0)
+            return dict(self.rows) if now - self.ts <= max_age else {}
 
     def fresh_nodes(self, now=None):
         """The last scan's agent-bus nodes, or [] when it is too old."""
         now = time.time() if now is None else now
-        return list(self.nodes) if now - self.ts <= max(3 * self.interval, 30.0) else []
+        with self.lock:
+            max_age = max(3 * max(self.interval, self.current_interval), 30.0)
+            return list(self.nodes) if now - self.ts <= max_age else []
 
     def peek(self, pane):
         """The last screen lines of a pane (tmux capture-pane), or []."""
+        self.touch()
         if not PANE_RE.fullmatch(str(pane)):
             return []
         self.log("remote_command", host=self.name, command=f"tmux capture-pane -p -J -t {pane}")
@@ -961,6 +1743,7 @@ class Host:
     def select(self, pane):
         """Make the pane the current one of its tmux window and session (a click on its row).
         Returns True when tmux accepted the selection, False otherwise."""
+        self.touch()
         if not PANE_RE.fullmatch(str(pane)):
             return False
         command = f"tmux select-window -t {pane} \\; select-pane -t {pane}"
@@ -984,7 +1767,9 @@ class Host:
         code, out = self.run(CLIENTS_SCRIPT, timeout=10)
         if code != 0:
             return [], None
-        self.direct = ssh_owns_end(parse_seen_end(out))
+        is_direct = ssh_owns_end(parse_seen_end(out))
+        with self.lock:
+            self.direct = is_direct
         return parse_clients_detail(out)
 
     def attach_command(self, row):
@@ -999,14 +1784,25 @@ class Host:
             return None
 
 
-def load_hosts(config, log=None):
+def load_hosts(config, log=None, start=False):
     """Hosts from config.json "remote": {"hosts": [...]}. A host needs a "name" and a "connect"
     command; without them it is skipped, and nothing connects. None by default."""
     from agent_hover import windows_host  # it imports this module
     remote = config.get("remote") if isinstance(config.get("remote"), dict) else {}
     default_terminal = _norm_terminal(remote.get("terminal"), default="auto")
-    hosts, names = [], set()
+    default_idle_interval = remote.get("idle_interval_s")
+    default_trusted_tags = remote.get("trusted_tags")
     say = log or (lambda kind, **kw: print(kind, kw, file=sys.stderr))
+    if "permissions" in remote:
+        raw_remote_perms = remote["permissions"]
+        if not trusted.valid_permissions(raw_remote_perms):
+            say("remote_permissions", host="*", why='invalid "remote.permissions"; falling back to "observe"')
+            default_permissions = "observe"
+        else:
+            default_permissions = raw_remote_perms
+    else:
+        default_permissions = None
+    hosts, names = [], set()
     for cfg in remote.get("hosts") or []:
         if not isinstance(cfg, dict) or cfg.get("enabled", True) is False:
             continue
@@ -1023,7 +1819,14 @@ def load_hosts(config, log=None):
             continue
         names.add(name)
         kind = windows_host.WindowsHost if windows else Host
-        hosts.append(kind(cfg, log=log, default_terminal=default_terminal, default_trust=remote.get("trusted", False)))
+        hosts.append(kind(cfg, log=log, default_terminal=default_terminal,
+                          default_trust=remote.get("trusted", False),
+                          default_idle_interval=default_idle_interval,
+                          default_trusted_tags=default_trusted_tags,
+                          default_permissions=default_permissions))
+    if start:
+        for h in hosts:
+            h.start()
     return hosts
 
 

@@ -10,6 +10,7 @@ A session is reopened with its resume command (commands.py), in a new tab of a w
 window, or in a plain shell tab in the same folder (iTerm2 may restore its windows with a new
 shell in each tab). Its pin or hide comes back with it.
 """
+import contextlib
 import json
 import os
 import shlex
@@ -31,8 +32,8 @@ HISTORY_MAX = 100
 CHECK_AFTER_S = 75.0  # after a start, wait this long before the offer: seeding, and a stale record ends (daemon.AGENT_GONE_S)
 OFFER_DAYS = 3.0  # an offer nobody answered goes away after this many days
 AGENTS = ("claude", "codex", "agy")  # agents with a resume command
-AGY_CONVERSATIONS = Path.home() / ".gemini" / "antigravity-cli" / "conversations"
-BUS_DB = Path.home() / ".agent-bus" / "bus.db"
+AGY_CONVERSATIONS = states.real_home() / ".gemini" / "antigravity-cli" / "conversations"
+BUS_DB = states.real_home() / ".agent-bus" / "bus.db"
 AGY_BUS_CAPTURE_PROMPT = "Run `bus agy-capture` so agent-bus can reach this session, then wait."
 BUS_RECOVER_DELAY_S = 5.0
 BUS_RECOVER_DELAYS_S = (5.0, 15.0, 30.0)
@@ -63,6 +64,9 @@ def entry(rec, name, window, index, pinned=False, hidden=None, tab=None):
     return out
 
 
+_save_cache = {}  # str(path) -> last canonical JSON payload
+
+
 def _read(path, default):
     try:
         data = json.loads(path.read_text())
@@ -71,11 +75,22 @@ def _read(path, default):
     return data if isinstance(data, type(default)) else default
 
 
-def _write(path, data):
-    states.ensure_dir(path.parent)
-    tmp = path.with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False))
-    os.replace(tmp, path)
+def save(path, data):
+    """Atomically write JSON to `path`, skipping the write + os.replace when unchanged."""
+    target = Path(path)
+    payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    key = str(target)
+    if _save_cache.get(key) == payload and target.exists():
+        return False
+    states.ensure_dir(target.parent)
+    tmp = target.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(payload)
+    os.replace(tmp, target)
+    _save_cache[key] = payload
+    return True
+
+
+_write = save
 
 
 def before_end(data):
@@ -119,11 +134,25 @@ def running(agent, aid, saved=None):
                 and commands.process_argv(s["pid"]) == s["argv"])
 
 
+def resolve_agy_dir(aid, agy_dir=None):
+    """Return the `.gemini/antigravity-cli` Path holding `conversations/<aid>.db`, or None."""
+    if not isinstance(aid, str) or not states.UUID_RE.fullmatch(aid):
+        return None
+    if agy_dir:
+        d = Path(agy_dir)
+        return d if (d / "conversations" / f"{aid}.db").is_file() else None
+    if (AGY_CONVERSATIONS / f"{aid}.db").is_file():
+        return AGY_CONVERSATIONS.parent
+    for d in agents.agy_profile_dirs():
+        if (d / "conversations" / f"{aid}.db").is_file():
+            return d
+    return None
+
+
 def resumable(agent, aid, agy_dir=None):
     """True when this session has saved state on disk that its CLI can resume."""
     if agent == "agy":
-        conv_dir = (Path(agy_dir) / "conversations") if agy_dir else AGY_CONVERSATIONS
-        return (conv_dir / f"{aid}.db").is_file()
+        return resolve_agy_dir(aid, agy_dir) is not None
     return search.transcript(agent, aid) is not None
 
 
@@ -154,9 +183,14 @@ def missing(prev, live, check=None):
             continue
         seen.add(key)
         if check(e):
+            item = dict(e)
+            if item.get("agent") == "agy" and not item.get("agy_dir"):
+                found_dir = resolve_agy_dir(item["agent_session"])
+                if found_dir is not None and agy_home_prefix(str(found_dir)):
+                    item["agy_dir"] = str(found_dir)
             # The saved name may be the folder: a restored tab's shell renamed it before the save.
-            title = title_for(e) if not given_check else ""
-            out.append({**e, "name": title or e.get("name", "")})
+            title = title_for(item) if not given_check else ""
+            out.append({**item, "name": title or item.get("name", "")})
     return out
 
 
@@ -171,8 +205,9 @@ class Offer:
 
     def save(self):
         if self.sessions:
-            _write(self.path, {"ts": self.ts, "ended": self.ended, "sessions": self.sessions})
+            save(self.path, {"ts": self.ts, "ended": self.ended, "sessions": self.sessions})
         else:
+            _save_cache.pop(str(self.path), None)
             self.path.unlink(missing_ok=True)
 
     def merge(self, found, ended, now):
@@ -247,7 +282,8 @@ def bus_agy_node(aid, bus_db=None):
 
 
 def agy_home_prefix(agy_dir):
-    """'HOME=<alt_home> ' when agy_dir is an alternate-account .gemini/antigravity-cli path, else ''."""
+    """'HOME=<alt_home> AGY_PROFILE_REAL_HOME=<real_home> ' when agy_dir is an alternate-account
+    or profile .gemini/antigravity-cli path, else ''."""
     if not agy_dir:
         return ""
     p = Path(agy_dir)
@@ -258,7 +294,16 @@ def agy_home_prefix(agy_dir):
         if p == AGY_CONVERSATIONS.parent:
             return ""
     if p.name == "antigravity-cli" and p.parent.name == ".gemini":
-        return f"HOME={shlex.quote(str(p.parent.parent))} "
+        profile_home = p.parent.parent
+        real = states.real_home()
+        try:
+            same_real = profile_home.resolve() == real.resolve()
+        except OSError:
+            same_real = profile_home == real
+        if same_real:
+            return ""
+        return (f"HOME={shlex.quote(str(profile_home))} "
+                f"AGY_PROFILE_REAL_HOME={shlex.quote(str(real))} ")
     return ""
 
 
@@ -311,7 +356,12 @@ def line(e, bus_capture=None):
     cwd = e.get("cwd", "")
     run = search.resume_command(e["agent"], e["agent_session"], "")
     if e["agent"] == "agy":
-        run = f"{agy_home_prefix(e.get('agy_dir'))}{run}"
+        agy_dir = e.get("agy_dir")
+        if not agy_dir:
+            found_dir = resolve_agy_dir(e["agent_session"])
+            if found_dir is not None:
+                agy_dir = str(found_dir)
+        run = f"{agy_home_prefix(agy_dir)}{run}"
         exe = bus_executable()
         if exe and bus_agy_node(e["agent_session"]):
             want_capture = _reopen_agy_bus_capture() if bus_capture is None else bool(bus_capture)
@@ -326,7 +376,7 @@ def bus_executable():
     found = shutil.which("bus")
     if found:
         return found
-    local = Path.home() / ".local" / "bin" / "bus"
+    local = states.real_home() / ".local" / "bin" / "bus"
     return str(local) if local.is_file() and os.access(local, os.X_OK) else None
 
 
@@ -367,11 +417,61 @@ def trigger_bus_recover(delays=BUS_RECOVER_DELAYS_S, delay_s=None, bus_db=None, 
     return True
 
 
+def send_ipc_request(payload: str, sock_path: Path | None = None, *, timeout: float = 2.0) -> tuple[str, str]:
+    """Send a single-line JSON request over `requests.sock`.
+
+    Returns one of:
+    - `("accepted", "")`
+    - `("rejected", error_message)`
+    - `("delivered_no_ack", "")` (bytes were sent over `requests.sock`, then reply timed out or closed at EOF;
+      callers MUST NOT replay a duplicate file into `requests/`)
+    - `("bad_reply", "")`
+    - `("unreachable", "")` (socket absent or failed before any request bytes were sent)
+    """
+    import socket as _socket
+
+    target = (states.HOME / "requests.sock") if sock_path is None else Path(sock_path)
+    if len(str(target).encode("utf-8")) >= 103 or not target.exists():
+        return "unreachable", ""
+    packet = (payload + "\n").encode("utf-8")
+    sent_bytes = False
+    try:
+        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(target))
+            offset = 0
+            while offset < len(packet):
+                n = s.send(packet[offset:])
+                if n <= 0:
+                    return ("delivered_no_ack", "") if sent_bytes else ("unreachable", "")
+                sent_bytes = True
+                offset += n
+            rep_raw = b""
+            while b"\n" not in rep_raw and len(rep_raw) < 4096:
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                rep_raw += chunk
+    except OSError:
+        return ("delivered_no_ack", "") if sent_bytes else ("unreachable", "")
+    if not rep_raw.strip():
+        return "delivered_no_ack", ""
+    try:
+        rep = json.loads(rep_raw.decode("utf-8", "replace").splitlines()[0])
+    except ValueError:
+        return "bad_reply", ""
+    if isinstance(rep, dict) and rep.get("ok") is True:
+        return "accepted", ""
+    err_msg = rep.get("error") if isinstance(rep, dict) and rep.get("error") else "request rejected"
+    return "rejected", str(err_msg)
+
+
 def main():
     """./run.sh reopen [--list | --all | --discard]: the panel's reopen line, in a terminal."""
     import argparse
     p = argparse.ArgumentParser(description=main.__doc__)
     g = p.add_mutually_exclusive_group()
+    g.add_argument("--list", action="store_true", help="list the sessions open before the restart (default)")
     g.add_argument("--all", action="store_true", help="reopen every offered session (the daemon opens the tabs)")
     g.add_argument("--discard", action="store_true", help="forget the offered sessions")
     args = p.parse_args()
@@ -380,15 +480,36 @@ def main():
         print("Nothing to reopen.")
         return
     if args.all or args.discard:
-        req = states.HOME / "requests"
-        states.ensure_dir(req)
-        name = f"{time.time():.6f}-reopen"
-        tmp = req / f".{name}.tmp"
-        tmp.write_text(json.dumps({"action": "reopen_discard" if args.discard else "reopen", "session": "",
-                                   "ts": time.time()}))
-        tmp.replace(req / f"{name}.json")
-        print("Sent to the daemon (it must run).")
-        return
+        import sys as _sys
+        payload = json.dumps({"action": "reopen_discard" if args.discard else "reopen", "session": "",
+                              "ts": time.time()})
+        sock_path = states.HOME / "requests.sock"
+        status, detail = send_ipc_request(payload, sock_path=sock_path)
+        if status == "accepted":
+            print("Sent to the daemon.")
+            return
+        if status == "delivered_no_ack":
+            # Bytes were already sent over `requests.sock`: never write a duplicate file into `requests/`!
+            print("Request sent to daemon IPC socket, but acknowledgement timed out; check tabs before retrying.",
+                  file=_sys.stderr)
+            _sys.exit(1)
+        if status == "rejected":
+            print(f"Daemon rejected request: {detail}", file=_sys.stderr)
+            _sys.exit(1)
+        if status == "bad_reply":
+            print("Daemon returned an unreadable IPC response.", file=_sys.stderr)
+            _sys.exit(1)
+        if os.environ.get("AGENT_HOVER_ALLOW_FILE_REQUESTS") == "1":
+            req = states.HOME / "requests"
+            states.ensure_dir(req)
+            name = f"{time.time():.6f}-reopen"
+            tmp = req / f".{name}.tmp"
+            tmp.write_text(payload)
+            tmp.replace(req / f"{name}.json")
+            print("Sent to the daemon (it must run).")
+            return
+        print(f"Cannot reach daemon IPC socket ({sock_path}); ensure the daemon is running.", file=_sys.stderr)
+        _sys.exit(1)
     ended = time.strftime("%Y-%m-%d %H:%M", time.localtime(offer.ended)) if offer.ended else "?"
     print(f"Open before the restart ({ended}):")
     for e in offer.sessions:

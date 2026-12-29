@@ -12,18 +12,23 @@ each CLI call takes ~6 ms, and checking whether WezTerm is running takes ~0.02 m
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import dataclasses
 import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 from pathlib import Path
 
 from agent_hover import states
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 BUNDLE_ID = "com.github.wez.wezterm"
 GUI_SOCK_RE = re.compile(r"gui-sock-(\d+)$")
@@ -200,13 +205,18 @@ async def run_cli(
         return None, ""
     try:
         out_b, _ = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=timeout)
-    except TimeoutError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except OSError:
-            pass
+    except (TimeoutError, asyncio.TimeoutError):
         return None, ""
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                await proc.wait()
+            except OSError:
+                pass
     return proc.returncode, out_b.decode("utf-8", "replace")
 
 
@@ -294,17 +304,91 @@ async def snapshot(
     return panes, focused_sid, active_ws, gui_pid
 
 
-def is_frontmost() -> bool:
-    """True when WezTerm (`com.github.wez.wezterm`) is the frontmost macOS GUI application."""
+try:
+    if sys.platform != "darwin":
+        raise OSError("not darwin")
+    _CF = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _LS = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    _CF.CFRelease.argtypes = [ctypes.c_void_p]
+    _CF.CFRelease.restype = None
+    _CF.CFGetTypeID.argtypes = [ctypes.c_void_p]
+    _CF.CFGetTypeID.restype = ctypes.c_ulong
+    _CF.CFStringGetTypeID.argtypes = []
+    _CF.CFStringGetTypeID.restype = ctypes.c_ulong
+    _CF.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    _CF.CFStringGetCString.restype = ctypes.c_bool
+    _LS._LSCopyFrontApplication.argtypes = [ctypes.c_int]
+    _LS._LSCopyFrontApplication.restype = ctypes.c_void_p
+    _LS._LSCopyApplicationInformationItem.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    _LS._LSCopyApplicationInformationItem.restype = ctypes.c_void_p
+    _K_CF_BUNDLE_ID_KEY = ctypes.c_void_p.in_dll(_CF, "kCFBundleIdentifierKey")
+    _CF_STRING_TYPE_ID = _CF.CFStringGetTypeID()
+except (OSError, AttributeError, ValueError):
+    _CF = _LS = _K_CF_BUNDLE_ID_KEY = None
+    _CF_STRING_TYPE_ID = 0
+
+_frontmost_cache: tuple[float, str] = (-1.0, "")
+
+
+def clear_frontmost_cache() -> None:
+    global _frontmost_cache
+    _frontmost_cache = (-1.0, "")
+
+
+def _core_services_front_bundle_id() -> str | None:
+    """Zero-subprocess macOS LaunchServices lookup of the frontmost GUI app's bundle ID."""
+    if _LS is None or _CF is None or _K_CF_BUNDLE_ID_KEY is None:
+        return None
+    asn = _LS._LSCopyFrontApplication(-2)
+    if not asn:
+        return ""
+    val = None
+    try:
+        val = _LS._LSCopyApplicationInformationItem(-2, asn, _K_CF_BUNDLE_ID_KEY)
+        if not val or _CF.CFGetTypeID(val) != _CF_STRING_TYPE_ID:
+            return ""
+        buf = ctypes.create_string_buffer(512)
+        if _CF.CFStringGetCString(val, buf, len(buf), 0x08000100):  # kCFStringEncodingUTF8
+            return buf.value.decode("utf-8", "replace")
+        return ""
+    finally:
+        if val:
+            _CF.CFRelease(val)
+        _CF.CFRelease(asn)
+
+
+def _lsappinfo_front_bundle_id() -> str:
     try:
         front = subprocess.run(["lsappinfo", "front"], check=False, capture_output=True, text=True, timeout=2).stdout.strip()
         if not front or front == "NULL":
-            return False
+            return ""
         info = subprocess.run(["lsappinfo", "info", "-only", "bundleid", front],
                               check=False, capture_output=True, text=True, timeout=2).stdout
     except (OSError, subprocess.SubprocessError):
-        return False
-    return f'bundleID="{BUNDLE_ID}"' in info
+        return ""
+    m = re.search(r'bundleID="([^"]*)"', info)
+    return m.group(1) if m else ""
+
+
+def frontmost_bundle_id(cache_ttl: float = 0.5) -> str:
+    """Bundle ID of the frontmost macOS GUI application (0 subprocesses via CoreServices, cached briefly)."""
+    global _frontmost_cache
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return _lsappinfo_front_bundle_id()
+    now = time.monotonic()
+    cached_ts, cached_id = _frontmost_cache
+    if cache_ttl > 0 and cached_ts >= 0 and (now - cached_ts) < cache_ttl:
+        return cached_id
+    bid = _core_services_front_bundle_id()
+    if bid is None:
+        bid = _lsappinfo_front_bundle_id()
+    _frontmost_cache = (now, bid)
+    return bid
+
+
+def is_frontmost() -> bool:
+    """True when WezTerm (`com.github.wez.wezterm`) is the frontmost macOS GUI application."""
+    return frontmost_bundle_id() == BUNDLE_ID
 
 
 def activate_app() -> bool:
@@ -406,6 +490,74 @@ async def spawn_tab(
     return make_sid(gui_pid, pane_id), pane_id
 
 
+_SHELL_OPT_WITH_ARG = {"-o", "+o", "--rcfile", "--init-file"}
+_ENV_OPT_WITH_ARG = {"-u", "-C", "-P", "-S", "--unset", "--chdir"}
+_TRANSPORT_BINS = {"ssh", "mosh-client", "mosh", "et", "autossh"}
+
+
+def command_job_name(args: str | None) -> str:
+    """Basename of the job represented by a `ps` `args`/`command` string.
+
+    Distinguishes an interactive shell (`-zsh`, `zsh`, `zsh -l`, `bash --login -i`) from a shell
+    executing a script file (`/bin/zsh /Users/.../.local/bin/wez-ssh gpubox`) or `-c` command,
+    returning the script's basename (never a plain shell name in `SHELL_NAMES`).
+    """
+    raw = (args or "").strip()
+    if not raw:
+        return ""
+    try:
+        words = shlex.split(raw)
+    except ValueError:
+        words = raw.split()
+    if not words:
+        return ""
+    idx = 0
+    first_name = Path(words[0]).name
+    if first_name == "env":
+        idx = 1
+        while idx < len(words):
+            tok = words[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in _ENV_OPT_WITH_ARG:
+                idx += 2
+                continue
+            if tok.startswith("-") or "=" in tok:
+                idx += 1
+                continue
+            break
+        if idx >= len(words):
+            return "env"
+        first_name = Path(words[idx]).name
+
+    bare_shell = first_name.lstrip("-")
+    if first_name not in SHELL_NAMES and bare_shell not in SHELL_NAMES:
+        return first_name
+
+    i = idx + 1
+    while i < len(words):
+        tok = words[i]
+        if tok == "--":
+            if i + 1 < len(words):
+                script_name = Path(words[i + 1]).name
+                return f"script:{script_name}" if script_name in SHELL_NAMES else script_name
+            break
+        if tok in _SHELL_OPT_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith(("-", "+")):
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                return f"{bare_shell}:-c"
+            if tok == "--command" or tok.startswith("--command="):
+                return f"{bare_shell}:-c"
+            i += 1
+            continue
+        script_name = Path(tok).name
+        return f"script:{script_name}" if script_name in SHELL_NAMES else script_name
+    return first_name
+
+
 def tty_foreground_process(tty: str | None) -> tuple[int | None, str]:
     """`(pid, basename)` of the foreground job (`+` in ps stat) on `tty`, or `(None, '')`."""
     if not isinstance(tty, str) or not tty:
@@ -414,28 +566,48 @@ def tty_foreground_process(tty: str | None) -> tuple[int | None, str]:
     if not TTY_SHORT_RE.fullmatch(short):
         return None, ""
     try:
-        out = subprocess.run(["ps", "-t", short, "-o", "pid=,stat=,comm="],
+        out = subprocess.run(["ps", "-t", short, "-o", "pid=,ppid=,stat=,args="],
                              check=False, capture_output=True, text=True, timeout=2).stdout
     except (OSError, subprocess.SubprocessError):
         return None, ""
-    fg: list[tuple[int, str]] = []
-    leaders: list[tuple[int, str]] = []
+    fg: list[tuple[int, int, str]] = []
+    leaders: list[tuple[int, int, str]] = []
     for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) != 3 or not parts[0].isdigit():
+        stripped = line.strip()
+        if not stripped:
             continue
-        pid_s, stat, comm = parts
+        parts4 = stripped.split(None, 3)
+        if len(parts4) >= 3 and parts4[0].isdigit():
+            if len(parts4) == 4 and parts4[1].isdigit():
+                pid, ppid, stat, cmd_args = int(parts4[0]), int(parts4[1]), parts4[2], parts4[3]
+            else:
+                parts3 = stripped.split(None, 2)
+                if len(parts3) != 3:
+                    continue
+                pid, ppid, stat, cmd_args = int(parts3[0]), 0, parts3[1], parts3[2]
+        else:
+            continue
         if "Z" in stat:
             continue
-        item = (int(pid_s), Path(comm.split()[0]).name)
+        job_name = command_job_name(cmd_args)
+        if not job_name:
+            continue
+        item = (pid, ppid, job_name)
         if "+" in stat:
             fg.append(item)
         if "s" in stat:
             leaders.append(item)
     if fg:
-        non_shell = next((it for it in fg if it[1] not in SHELL_NAMES), None)
-        return non_shell or fg[-1]
-    return leaders[-1] if leaders else (None, "")
+        non_shells = [it for it in fg if it[2] not in SHELL_NAMES]
+        if non_shells:
+            transport = next((it for it in non_shells if it[2] in _TRANSPORT_BINS), None)
+            if transport is not None:
+                return transport[0], transport[2]
+            fg_pids = {it[0] for it in non_shells}
+            outer = next((it for it in non_shells if it[1] not in fg_pids), non_shells[0])
+            return outer[0], outer[2]
+        return fg[-1][0], fg[-1][2]
+    return (leaders[-1][0], leaders[-1][2]) if leaders else (None, "")
 
 
 def tty_foreground_job(tty: str | None) -> str:

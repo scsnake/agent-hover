@@ -343,9 +343,11 @@ def test_agy_reopen_resumable_and_bus_capture_prompt(monkeypatch, tmp_path):
     # Plain agy session: no -i prompt appended.
     assert reopen.line(e(A, agent="agy", cwd="/x")) == f"cd /x && agy --resume {A}\n"
 
-    # Alternate-account agy session restores HOME before agy.
+    # Alternate-account agy session restores HOME and AGY_PROFILE_REAL_HOME before agy.
+    import shlex
     alt_entry = e(A, agent="agy", cwd="/x", agy_dir="/tmp/alt acct/.gemini/antigravity-cli")
-    assert reopen.line(alt_entry) == f"cd /x && HOME='/tmp/alt acct' agy --resume {A}\n"
+    real_q = shlex.quote(str(states.real_home()))
+    assert reopen.line(alt_entry) == f"cd /x && HOME='/tmp/alt acct' AGY_PROFILE_REAL_HOME={real_q} agy --resume {A}\n"
 
     # Bus-joined agy node: skips -i when agent-bus supports daemon discovery (agent-bus >= 0.3.1),
     # injects -i for older agent-bus or when opted in via daemon.reopen_agy_bus_capture / bus_capture=True.

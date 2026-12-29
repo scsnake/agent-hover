@@ -33,13 +33,14 @@ from agent_hover import states
 
 PROJ = Path(__file__).resolve().parent.parent
 TAG = "agent_hover/hook.py"
-CLAUDE_FILE = Path.home() / ".claude" / "settings.json"
-CODEX_FILE = Path.home() / ".codex" / "config.toml"
+CLAUDE_FILE = states.real_home() / ".claude" / "settings.json"
+CODEX_FILE = states.real_home() / ".codex" / "config.toml"
 # Antigravity hooks: one file for the agy CLI, the Antigravity IDE and app. Made by the install if
 # agy is installed (~/.gemini/config exists) and the file is missing; restore then removes it.
-AGY_FILE = Path.home() / ".gemini" / "config" / "hooks.json"
+AGY_FILE = states.real_home() / ".gemini" / "config" / "hooks.json"
 AGY_HOOK_NAME = "agent-hover"
-AGY_SETTINGS = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"  # agy's statusLine
+AGY_SETTINGS = states.real_home() / ".gemini" / "antigravity-cli" / "settings.json"  # agy's statusLine
+AGY_PROFILES_DIR = states.real_home() / ".local" / "share" / "agy-profiles"
 QUOTA_TAG = "agent_hover/quota_tee.py"
 CLAUDE_EVENTS = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PermissionRequest",
                  "PostToolUse", "Notification", "Stop", "StopFailure"]
@@ -169,6 +170,58 @@ def statusline_with_ours(data, agent):
     return data
 
 
+def agy_settings_files():
+    """Unique agy `settings.json` files to wrap/unwrap with `quota_tee.py`: default `AGY_SETTINGS`
+    plus real (non-duplicate, non-default-symlink) profile settings under `AGY_PROFILES_DIR`."""
+    default_real = Path(os.path.realpath(AGY_SETTINGS))
+    seen_real = set()
+    out = []
+    if AGY_SETTINGS.exists() and not AGY_SETTINGS.is_dir():
+        out.append(AGY_SETTINGS)
+        seen_real.add(default_real)
+    if AGY_PROFILES_DIR.is_dir():
+        try:
+            profiles = sorted(AGY_PROFILES_DIR.iterdir())
+        except OSError:
+            profiles = []
+        for prof in profiles:
+            if not prof.is_dir():
+                continue
+            for cand in (prof / ".gemini" / "antigravity-cli" / "settings.json", prof / "settings.json"):
+                try:
+                    is_sym = cand.is_symlink()
+                    if not cand.exists() or cand.is_dir():
+                        continue
+                    cand_real = Path(os.path.realpath(cand))
+                except OSError:
+                    continue
+                if is_sym and cand_real == default_real:
+                    continue
+                if cand_real in seen_real:
+                    continue
+                seen_real.add(cand_real)
+                out.append(cand)
+    return out
+
+
+def _backup_filename(path, used):
+    """Distinct backup filename inside `bdir`, preserving `settings.json` / `antigravity-cli-settings.json`."""
+    candidates = [path.name, f"{path.parent.name}-{path.name}"]
+    parts = path.parts
+    if "agy-profiles" in parts:
+        idx = parts.index("agy-profiles")
+        if idx + 1 < len(parts):
+            candidates.append(f"agy-profile-{parts[idx + 1]}-{path.name}")
+    for cand in candidates:
+        if cand not in used:
+            return cand
+    base = candidates[-1]
+    n = 2
+    while f"{base}-{n}" in used:
+        n += 1
+    return f"{base}-{n}"
+
+
 # ---- planning and writing ------------------------------------------------------------
 
 def plan(mode):
@@ -199,14 +252,14 @@ def plan(mode):
         if new != old:
             out.append((AGY_FILE, raw, new_bytes, json.dumps(old, indent=2, ensure_ascii=False) if raw else "",
                         new_bytes.decode()))
-    if AGY_SETTINGS.exists():
-        raw = AGY_SETTINGS.read_bytes()
+    for agy_cfg in agy_settings_files():
+        raw = agy_cfg.read_bytes()
         old = json.loads(raw)
         new = (statusline_with_ours(json.loads(raw), "agy") if mode == "install"
                else statusline_without_ours(json.loads(raw)))
         new_bytes = (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode()
         if new != old:
-            out.append((AGY_SETTINGS, raw, new_bytes, json.dumps(old, indent=2, ensure_ascii=False),
+            out.append((agy_cfg, raw, new_bytes, json.dumps(old, indent=2, ensure_ascii=False),
                         new_bytes.decode()))
     return out
 
@@ -252,7 +305,7 @@ def cmd_install(apply):
     # Backups and the manifest come first, so a crash after one file is written can be restored.
     manifest, names = {}, set()
     for path, old, new, _, _ in changes:
-        name = path.name if path.name not in names else f"{path.parent.name}-{path.name}"  # two settings.json
+        name = _backup_filename(path, names)
         names.add(name)
         (bdir / name).write_bytes(old)
         if path.exists():

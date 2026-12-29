@@ -29,13 +29,29 @@ CODEX_SUBAGENT_EVENTS = ("SubagentStart", "SubagentStop")
 CLI_VERSION_RE = re.compile(rb'"cli_version"\s*:\s*"(\d+)\.(\d+)\.(\d+)')
 
 
-def set_iterm_status(uuid, state):
-    """Give Codex sessions the same iTerm2 status dot that cc-status gives Claude."""
-    if not Path(IT2).exists():
+_BG_WATCHDOG_SH = (
+    "(\n"
+    '  "$@" </dev/null >/dev/null 2>&1 & p=$!\n'
+    '  sh -c \'trap "kill \\$s 2>/dev/null; exit 0" TERM; sleep "$1" & s=$!; wait "$s" && kill -KILL "$2" 2>/dev/null\' _ "$AH_TIMEOUT" "$p" >/dev/null 2>&1 & w=$!\n'
+    '  wait "$p" 2>/dev/null\n'
+    '  kill -TERM "$w" 2>/dev/null\n'
+    '  wait "$w" 2>/dev/null\n'
+    ") </dev/null >/dev/null 2>&1 &"
+)
+
+
+def set_iterm_status(uuid, state, timeout=5.0):
+    """Give Codex sessions the same iTerm2 status dot that cc-status gives Claude (skipped for WezTerm `wz-*`)."""
+    if not states.UUID_RE.fullmatch(str(uuid or "")) or not Path(IT2).exists():
         return
-    subprocess.Popen([IT2, "session", "set-status", "--session", uuid, "--status", IT2_STATUS[state]],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    try:
+        subprocess.run(
+            ["/bin/sh", "-c", _BG_WATCHDOG_SH, "_", IT2, "session", "set-status", "--session", uuid, "--status", IT2_STATUS[state]],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "AH_TIMEOUT": str(timeout)}, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def codex_version(transcript):
@@ -161,7 +177,7 @@ def main():
         uuid = states.agy_tab(conv, session_cwd(agent, payload))
     else:
         # A background job has no tab environment: find its tab through the session ID.
-        uuid = states.iterm_session_uuid() or (None if agent == "agy" else states.tab_for_session(
+        uuid = states.terminal_session_id() or (None if agent == "agy" else states.tab_for_session(
             payload.get("session_id"), payload.get("transcript_path")))
     if not uuid:
         # No iTerm2 tab (another terminal, ssh, a background job): log it, so that a missed
@@ -233,7 +249,7 @@ def main():
             if pending:
                 record["pending"] = pending
     states.write_state(uuid, record)
-    if agent == "codex" and not codex_sets_own_status(payload):
+    if agent == "codex" and states.UUID_RE.fullmatch(str(uuid or "")) and not codex_sets_own_status(payload):
         set_iterm_status(uuid, state)
 
 

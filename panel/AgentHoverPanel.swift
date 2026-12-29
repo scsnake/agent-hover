@@ -38,15 +38,25 @@
 import AppKit
 import Carbon.HIToolbox
 
+let realHomeDir: URL = {
+    if let r = ProcessInfo.processInfo.environment["AGY_PROFILE_REAL_HOME"], !r.isEmpty {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: r, isDirectory: &isDir), isDir.boolValue {
+            return URL(fileURLWithPath: r, isDirectory: true)
+        }
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+}()
 let home: URL = {
     if let h = ProcessInfo.processInfo.environment["AGENT_HOVER_HOME"], !h.isEmpty {
         return URL(fileURLWithPath: h)
     }
-    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agent-hover")
+    return realHomeDir.appendingPathComponent(".agent-hover")
 }()
 let panelFile = home.appendingPathComponent("panel.json")
 let posFile = home.appendingPathComponent("panel-pos.json")
 let requestDir = home.appendingPathComponent("requests")
+let requestSock = home.appendingPathComponent("requests.sock")
 let agentsFile = home.appendingPathComponent("agents.json")
 let configFile = home.appendingPathComponent("config.json")
 let peekFile = home.appendingPathComponent("peek.json")
@@ -69,9 +79,10 @@ var agentMarks = builtinMarks
 var agentsFileDate: Date?
 
 /// Reload agents.json when its modification time changes (or it goes away).
-func reloadAgentMarks() {
+@discardableResult
+func reloadAgentMarks() -> Bool {
     let date = (try? FileManager.default.attributesOfItem(atPath: agentsFile.path))?[.modificationDate] as? Date
-    if date == agentsFileDate { return }
+    if date == agentsFileDate { return false }
     agentsFileDate = date
     var marks = builtinMarks
     if let data = try? Data(contentsOf: agentsFile),
@@ -82,6 +93,7 @@ func reloadAgentMarks() {
         }
     }
     agentMarks = marks
+    return true
 }
 
 func color(hex: String) -> NSColor {
@@ -121,6 +133,11 @@ struct Row: Decodable {
     let host: String?      // an agent in a tmux pane of a remote host (config.json "remote"): the host
     let bus_ok: Bool?      // remote rows: the bus command is installed on that host
     let trusted: Bool?     // remote rows: a trusted device, the panel can act on it (trusted.py)
+    let permissions: [String]? // remote rows: effective capabilities ("observe", "file_drop", "team", "close", "full")
+    let can_team: Bool?    // remote rows: team actions and row drag allowed
+    let can_close: Bool?   // remote rows: close pane allowed
+    let can_file_drop: Bool? // remote rows: file drop onto row allowed
+    let win_native: Bool?  // remote rows: native Windows session on a dual-store WindowsHost
     let place: String?     // that pane's tmux session and window, e.g. "a:3"
     let quota: Quota?      // the agent's usage limits (daemon quota.py), as of quota.ts
     let status: AgentStatus?  // model, effort and context use of the agent session (quota.py)
@@ -129,7 +146,27 @@ struct Row: Decodable {
     let asleep_s: Double?  // time the Mac slept since `last` (lid closed): not idle time (sleeps.py)
     let order: [Double]?   // place in the tab bars (daemon tab_order), compared as a list; older daemons: none
 
-    var canAct: Bool { host == nil || trusted == true }}
+    func allows(_ cap: String) -> Bool {
+        if host == nil { return true }
+        guard trusted == true else { return false }
+        if let perms = permissions {
+            return perms.contains(cap) || perms.contains("full")
+        }
+        return true
+    }
+
+    var canTeamAct: Bool { host == nil || (trusted == true && (can_team ?? allows("team"))) }
+    var canCloseFarCap: Bool { host != nil && trusted == true && (can_close ?? allows("close")) }
+    var canFileDropCap: Bool {
+        if host == nil { return true }
+        if let explicit = can_file_drop { return explicit }
+        if let perms = permissions { return perms.contains("file_drop") || perms.contains("full") }
+        return true
+    }
+    var winNative: Bool? { win_native }
+    var effectiveBusScope: String? { bus?.scope ?? (win_native == true ? "windows" : nil) }
+    var canAct: Bool { canTeamAct }
+}
 
 struct RemotePresence: Decodable {
     let kind: String
@@ -227,9 +264,10 @@ struct BusRemoteSession: Decodable {
     let cwd: String?
     let state: String?
     let updated_at: Double?
-    let join_lead: String?  // the lead that a local session gets by a drop on this row
+    let join_lead: String?      // the lead that a local session gets by a drop on this row
+    let can_file_drop: Bool?    // false when matching configured host lacks "file_drop" permission
 
-    var acceptsDrop: Bool { !kind.isEmpty && !role.isEmpty }  // bus.py refuses a send without them
+    var acceptsDrop: Bool { !kind.isEmpty && !role.isEmpty && can_file_drop != false }  // bus.py refuses a send without them
 }
 
 /// Format an agent-bus lead address: bare local `lead` -> `@lead`, remote `dev/@lead` -> `dev/@lead`.
@@ -237,6 +275,7 @@ struct HostLead: Decodable {
     let host: String
     let trusted: Bool
     let device: String?    // nil: that host has no own agent-bus device name
+    let scope: String?     // "windows" or "wsl" on dual-store WindowsHost; nil on POSIX Host
     let name: String
     let agent: String
     let native_id: String
@@ -247,10 +286,11 @@ struct HostLead: Decodable {
 struct LeadRef {
     let name: String       // on this Mac or on `host`: bare. No known host: "<device>/@<name>"
     let host: String?      // the remote host, when the panel knows it
+    let scope: String?     // "windows" or "wsl" on dual-store WindowsHost; nil otherwise
     let address: String?   // as this Mac names it (bus_leads); nil: only for sessions on the same host
     let binding: [String]? // [agent, session ID]
     let teamName: String?
-    var key: String { host.map { "\($0):\(name)" } ?? name }
+    var key: String { host.map { "\($0):\(scope ?? ""):\(name)" } ?? name }
 }
 
 /// One choice in a menu of leads: the fields of the request that name it.
@@ -1025,7 +1065,7 @@ final class RowView: NSView {
     var dropHighlight = false
     var rowDropDisabled = false  // during a row drag: this row is not a target
     var dropTargetAddress: String? {
-        guard let b = row.bus else { return nil }
+        guard row.canFileDropCap, let b = row.bus else { return nil }
         return b.dropAddress(host: row.host)
     }
     private var inTeam: Bool { if case .none = teamRole { return false }; return true }
@@ -1668,6 +1708,7 @@ struct DropTarget {
     let session: String
     let agent: String?
     let nativeId: String?
+    let expectedSessionId: String?
     let remoteMeta: [String: String]?
     let isLocal: Bool
     let busRoot: String?  // the daemon's agent-bus folder when the rows were laid out
@@ -1681,6 +1722,7 @@ struct JoinTarget {
     let lead: String?
     let leadBinding: [String]?  // [agent, session ID] of a lead on this Mac or on leadHost
     var leadHost: String? = nil  // the remote host of the lead (not of the row under the cursor)
+    var leadScope: String? = nil // "windows" or "wsl" when leadHost is a dual-store WindowsHost
     let teamName: String?
     let rowView: RowView?
     let remoteView: RemoteBusRowView?
@@ -1701,8 +1743,13 @@ func resolveRealPath(_ path: String) -> String? {
     return String(cString: ptr)
 }
 
+func fallbackVisibleFrame(_ preferred: NSScreen? = nil) -> NSRect {
+    (preferred ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+}
+
 func shortHomePath(_ path: String) -> String {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let home = realHomeDir.path
     if path == home { return "~" }
     if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
     return path
@@ -1762,7 +1809,7 @@ func escapeDisplayPath(_ text: String) -> String {
     return out
 }
 
-final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
+final class Controller: NSObject, NSApplicationDelegate, NSSearchFieldDelegate, NSMenuDelegate {
     let panel: Panel
     let root = RootView()
     let pill = PillView()
@@ -1772,7 +1819,16 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     let scroll = NSScrollView()   // the row list; scrolls when it is taller than the screen allows
     let listView = ListView()
     let teamOverlay = TeamOverlayView()
+    struct PanelStatKey: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+    }
+    static let staleSeconds: Double = 5.0
     var snapshot: Snapshot?
+    var lastPanelStat: PanelStatKey?
+    var lastPanelMtime: Double = 0
+    var panelDecodeFailed = false // log JSONDecoder failures once per streak to stderr
     var expanded = false
     var menuOpen = false
     var modalOpen = false
@@ -1835,8 +1891,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     var chatBusy = false
     var chatProcess: Process?
     var chatTimer: Timer?
+    let ipcQueue = DispatchQueue(label: "agent-hover.ipc", qos: .userInitiated)
     // File drag-and-drop state: sensitively expands near collapsed pill/bar, freezes rows, confirms drop.
     var dragPollTimer: Timer?
+    var globalDragMonitor: Any?
+    var localDragMonitor: Any?
     var wasMouseDown = false
     var idleDragChangeCount: Int = NSPasteboard(name: .drag).changeCount
     var lastCheckedDragChangeCount: Int = -1
@@ -1941,11 +2000,50 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.syncSpace() }
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.refresh() }
+        let dragMask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        globalDragMonitor = NSEvent.addGlobalMonitorForEvents(matching: dragMask) { [weak self] event in
+            self?.handleMouseDragMonitorEvent(event.type)
+        }
+        localDragMonitor = NSEvent.addLocalMonitorForEvents(matching: dragMask) { [weak self] event in
+            self?.handleMouseDragMonitorEvent(event.type)
+            return event
+        }
+        if (NSEvent.pressedMouseButtons & 1) != 0 {
+            startDragPolling()
+        }
+    }
+
+    func startDragPolling() {
+        guard dragPollTimer == nil else { return }
         let dragTimer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
             self?.pollFileDrag()
         }
         RunLoop.main.add(dragTimer, forMode: .common)
         dragPollTimer = dragTimer
+    }
+
+    func stopDragPolling() {
+        dragPollTimer?.invalidate()
+        dragPollTimer = nil
+    }
+
+    func handleMouseDragMonitorEvent(_ type: NSEvent.EventType) {
+        switch type {
+        case .leftMouseDown, .leftMouseDragged:
+            if (NSEvent.pressedMouseButtons & 1) != 0 {
+                startDragPolling()
+                if type == .leftMouseDragged {
+                    pollFileDrag()
+                }
+            }
+        case .leftMouseUp:
+            pollFileDrag()
+            if (NSEvent.pressedMouseButtons & 1) == 0 && !fileDragMode && !dropInFlight {
+                stopDragPolling()
+            }
+        default:
+            break
+        }
     }
 
     func loadPosition() -> NSPoint {
@@ -1956,7 +2054,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             docked = (p["docked"] ?? 0) == 1
             return NSPoint(x: x, y: y)
         }
-        let f = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let f = fallbackVisibleFrame()
         return NSPoint(x: f.maxX, y: f.maxY)  // the top-right corner, flush
     }
 
@@ -2324,8 +2422,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         let p = NSPoint(x: mouse.x - preview.frame.minX - previewText.frame.minX - 2,
                         y: preview.frame.maxY - mouse.y - pad)
         guard p.y >= 0, p.y < layout.usedRect(for: box).maxY else { return nil }
-        return s.attribute(subTag, at: layout.characterIndexForGlyph(at: layout.glyphIndex(for: p, in: box)),
-                           effectiveRange: nil) as? Int
+        let nGlyphs = layout.numberOfGlyphs
+        guard nGlyphs > 0 else { return nil }
+        let glyphIdx = min(layout.glyphIndex(for: p, in: box), nGlyphs - 1)
+        let charIdx = min(layout.characterIndexForGlyph(at: glyphIdx), s.length - 1)
+        return s.attribute(subTag, at: charIdx, effectiveRange: nil) as? Int
     }
 
     /// Open, change or close the subagent frame. A subagent line under the cursor picks what it
@@ -2343,7 +2444,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         subText.attributedStringValue = s
         subText.preferredMaxLayoutWidth = fs(subWidth)
         let size = NSSize(width: fs(subWidth) + pad * 2 + 4, height: min(fs(480), subText.fittingSize.height) + pad * 2)
-        let vis = (panel.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let vis = fallbackVisibleFrame(panel.screen)
         let onRight = preview.frame.minX > panel.frame.minX  // away from the list
         var x = onRight ? preview.frame.maxX + 6 : preview.frame.minX - 6 - size.width
         var y = preview.frame.maxY - size.height
@@ -2454,7 +2555,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         let fit = previewText.fittingSize
         let size = NSSize(width: (isInfo ? maxW : min(maxW, fit.width)) + pad * 2 + 4, height: min(fs(340), fit.height) + pad * 2)
         let rowTop = min(panel.frame.maxY, panel.convertToScreen(listView.convert(rv.frame, to: nil)).maxY)
-        let vis = (panel.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let vis = fallbackVisibleFrame(panel.screen)
         var x = panel.frame.minX - 6 - size.width
         if x < vis.minX { x = panel.frame.maxX + 6 }
         var y = max(vis.minY, rowTop - size.height)
@@ -2598,6 +2699,41 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         scheduleChat()
     }
 
+    func terminateChatProcess(_ proc: Process?, immediateKill: Bool = false) {
+        guard let p = proc, p.isRunning else { return }
+        let pid = p.processIdentifier
+        p.terminate()
+        if pid > 1 {
+            if immediateKill {
+                _ = kill(pid, SIGKILL)
+            } else {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    if p.isRunning { _ = kill(pid, SIGKILL) }
+                }
+            }
+        }
+    }
+
+    func cleanupProcesses() {
+        stopDragPolling()
+        if let mon = globalDragMonitor {
+            NSEvent.removeMonitor(mon)
+            globalDragMonitor = nil
+        }
+        if let mon = localDragMonitor {
+            NSEvent.removeMonitor(mon)
+            localDragMonitor = nil
+        }
+        chatTimer?.invalidate()
+        chatTimer = nil
+        terminateChatProcess(chatProcess, immediateKill: true)
+        chatProcess = nil
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        cleanupProcesses()
+    }
+
     func endSearch() {
         searchMode = false
         searchField.stringValue = ""
@@ -2607,7 +2743,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         statusNote = nil
         chatQuery = ""
         chatTimer?.invalidate()
-        chatProcess?.terminate()
+        terminateChatProcess(chatProcess)
         chatProcess = nil
         chatBusy = false
         panel.allowKey = false
@@ -2656,9 +2792,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         chatTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in self?.runChat() }
     }
 
+    static let chatTimeoutS: Double = 15.0
+
     func runChat() {
         let q = query
-        chatProcess?.terminate()
+        terminateChatProcess(chatProcess)
         let p = Process()
         p.executableURL = searchPython
         p.arguments = ["-m", "agent_hover.search", "--json"] + (chatToggle.state == .on ? ["--chat"] : [])
@@ -2670,18 +2808,35 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         chatProcess = p
         chatBusy = true
         layout()
+        let timeoutWork = DispatchWorkItem { [weak self, weak p] in
+            self?.terminateChatProcess(p)
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.chatTimeoutS, execute: timeoutWork)
         DispatchQueue.global().async { [weak self] in
-            try? p.run()
+            do {
+                try p.run()
+            } catch {
+                timeoutWork.cancel()
+                DispatchQueue.main.async {
+                    guard let self = self, self.chatProcess === p else { return }
+                    self.chatBusy = false
+                    self.chatProcess = nil
+                    self.layout()
+                }
+                return
+            }
             let data = out.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
+            timeoutWork.cancel()
             DispatchQueue.main.async {
                 guard let self = self, self.chatProcess === p else { return }
                 self.chatBusy = false
                 self.chatProcess = nil
                 var found: [String: String?] = [:]
                 var closed: [ClosedHit] = []
-                let home = FileManager.default.homeDirectoryForCurrentUser.path
-                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let home = realHomeDir.path
+                if p.terminationReason == .exit, p.terminationStatus == 0,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     for r in obj["results"] as? [[String: Any]] ?? []
                     where (r["where"] as? [String])?.contains("chat") == true {
                         if let s = r["session"] as? String { found[s] = r["snippet"] as? String }
@@ -2709,7 +2864,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     func filtered(_ rows: [Row]) -> [(Row, String?)] {
         guard searchMode, !query.isEmpty else { return rows.map { ($0, nil) } }
         let useChat = chatToggle.state == .on && chatQuery == query
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = realHomeDir.path
         return rows.compactMap { r in
             let cwd = r.cwd ?? ""
             if useChat, let hit = chatResults[r.session] {
@@ -2737,16 +2892,59 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         startSearch(query: q)
     }
 
+    @discardableResult
+    func reloadSnapshotFromDisk() -> Bool {
+        var st = stat()
+        guard stat(panelFile.path, &st) == 0 else {
+            snapshot = nil
+            lastPanelStat = nil
+            lastPanelMtime = 0
+            return false
+        }
+        let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+        let key = PanelStatKey(dev: st.st_dev, ino: st.st_ino, size: st.st_size)
+        if snapshot == nil && panelDecodeFailed && key == lastPanelStat {
+            // Corrupt panel.json not yet replaced by a new inode/size: skip redundant decode & stderr spam.
+            lastPanelMtime = 0
+            return false
+        }
+        if snapshot != nil && !panelDecodeFailed && key == lastPanelStat {
+            // Unchanged (dev, ino, size) on an already-valid snapshot (e.g. os.utime heartbeat).
+            lastPanelMtime = mtime
+            return true
+        }
+        guard let data = try? Data(contentsOf: panelFile) else {
+            snapshot = nil
+            lastPanelStat = nil
+            lastPanelMtime = 0
+            return false
+        }
+        do {
+            snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+            lastPanelStat = key
+            lastPanelMtime = mtime
+            panelDecodeFailed = false
+            return true
+        } catch {
+            lastPanelStat = key
+            lastPanelMtime = 0
+            if !panelDecodeFailed {
+                panelDecodeFailed = true
+                FileHandle.standardError.write(Data("panel.json decode error: \(error)\n".utf8))
+            }
+            snapshot = nil
+            return false
+        }
+    }
+
     func refresh() {
         if (NSEvent.pressedMouseButtons & 1) == 0 && !fileDragMode && !dropInFlight {
             idleDragChangeCount = NSPasteboard(name: .drag).changeCount
         }
         if hoverBlocked && !panel.frame.contains(NSEvent.mouseLocation) { hoverBlocked = false }  // lost exit event
-        if let data = try? Data(contentsOf: panelFile) {
-            snapshot = try? JSONDecoder().decode(Snapshot.self, from: data)
-        }
+        reloadSnapshotFromDisk()
         if fileDragMode || rowDragMode || dropInFlight || modalOpen { return }  // freeze rows while dragging or confirming drop
-        reloadAgentMarks()
+        _ = reloadAgentMarks()
         let layoutChanged = reloadPanelConfig()
         if hotkeySpec != hotkeyRegistered {
             hotkeyRegistered = hotkeySpec
@@ -2778,10 +2976,10 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
-    /// The daemon wrote panel.json in the last 5 s.
+    /// The daemon wrote or touched (`os.utime`) panel.json in the last 5 s.
     var fresh: Bool {
         guard let snap = snapshot else { return false }
-        return Date().timeIntervalSince1970 - snap.ts < 5
+        return Date().timeIntervalSince1970 - max(snap.ts, lastPanelMtime) < Self.staleSeconds
     }
 
     func pillText() -> NSAttributedString {
@@ -2860,6 +3058,55 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         ageKeptNotices()
         if docked && !expanded && !searchMode {
             layoutBar()
+            return
+        }
+        if !expanded && !searchMode {
+            // Fast collapsed path: skip RowView/FoldView/TeamOverlayView construction & sorting on idle ticks.
+            let hadListViews = !rowViews.isEmpty || !closedViews.isEmpty || foldView != nil || teamOverlay.superview != nil
+            if hadListViews {
+                rowViews.forEach { $0.removeFromSuperview() }
+                rowViews = []
+                remoteBusViews = []
+                highlightedRowView = nil
+                highlightedRemoteView = nil
+                foldView?.removeFromSuperview()
+                foldView = nil
+                closedViews.forEach { $0.removeFromSuperview() }
+                closedViews = []
+                teamOverlay.removeFromSuperview()
+                listView.teamBoxes = []
+            }
+            barView.isHidden = true
+            pill.isHidden = false
+            root.layer?.cornerRadius = 9
+            let newPill = pillText()
+            let pillW = max(90, newPill.size().width + pad * 2 + 6)
+            let closableCount = fresh ? rowsWithPendingPins(snapshot?.rows ?? []).filter({ isClosableIdle($0) }).count : 0
+            pill.closableIdleCount = closableCount
+            for v in [searchIcon, closeIdleIcon, searchField, chatToggle, searchStatus, scroll] as [NSView] {
+                if !v.isHidden { v.isHidden = true }
+            }
+            let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
+            var frame = NSRect(x: anchor.x - pillW, y: anchor.y - pillHeight, width: pillW, height: pillHeight)
+            if let screen = screen {
+                frame.origin.x = max(screen.visibleFrame.minX, frame.origin.x)
+                frame.origin.y = max(screen.visibleFrame.minY, frame.origin.y)
+            }
+            let frameChanged = panel.frame != frame
+            if frameChanged {
+                inLayout = true
+                panel.setFrame(frame, display: false)
+                inLayout = false
+                root.frame = NSRect(origin: .zero, size: frame.size)
+                pill.frame = NSRect(x: 0, y: 0, width: pillW, height: pillHeight)
+            } else if pill.frame != NSRect(x: 0, y: 0, width: pillW, height: pillHeight) {
+                pill.frame = NSRect(x: 0, y: 0, width: pillW, height: pillHeight)
+            }
+            if !pill.content.isEqual(to: newPill) || frameChanged || hadListViews {
+                pill.content = newPill
+                pill.needsDisplay = true
+                root.needsDisplay = true
+            }
             return
         }
         barView.isHidden = true
@@ -3138,8 +3385,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         remoteBusViews = []
         highlightedRowView = nil
         highlightedRemoteView = nil
-        let vis = (NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
-                   ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let anchorScreen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.x - 1, y: anchor.y - 1)) })
+        let vis = fallbackVisibleFrame(anchorScreen)
         let h = pillHeight + rowHeight * 2
         let frame = NSRect(x: vis.maxX - barW, y: max(vis.minY, anchor.y - h), width: barW, height: h)
         inLayout = true
@@ -3279,9 +3526,9 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         r.host == nil && ["done", "idle", "ended"].contains(r.state)
     }
 
-    /// An idle session in a tmux pane of a trusted device. Not in the bulk close: that is for this Mac only.
+    /// An idle session in a tmux pane of a trusted device with "close" permission. Not in the bulk close: that is for this Mac only.
     func isClosableFar(_ r: Row) -> Bool {
-        r.host != nil && r.trusted == true && r.place != nil && r.agent_session != nil && ["done", "idle"].contains(r.state)
+        r.host != nil && r.canCloseFarCap && r.place != nil && r.agent_session != nil && ["done", "idle"].contains(r.state)
     }
 
     /// The bus command is there for this row: on this Mac, or on the row's own host.
@@ -3570,23 +3817,152 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
+    enum SocketSendOutcome {
+        case accepted
+        case deliveredNoAck
+        case rejected(String)
+        case unreachable
+    }
+
+    static let safeFileFallbackActions: Set<String> = [
+        "raise", "peek", "pin", "unpin", "hide", "reopen_dismiss", "dismiss_reopen"
+    ]
+
+    static func sendSocketRequest(_ body: Data) -> SocketSendOutcome {
+        let pathBytes = Array(requestSock.path.utf8CString)
+        var addr = sockaddr_un()
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard !pathBytes.isEmpty, pathBytes.count <= maxPathLen else { return .unreachable }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return .unreachable }
+        defer { _ = Darwin.close(fd) }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var sndTv = timeval(tv_sec: 0, tv_usec: 250_000)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
+        var rcvTv = timeval(tv_sec: 0, tv_usec: 500_000)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(min(MemoryLayout<sockaddr_un>.size, 2 + pathBytes.count))
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { dst in
+                pathBytes.withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        memcpy(dst, base, pathBytes.count)
+                    }
+                }
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return .unreachable }
+        var packet = body
+        packet.append(0x0A)
+        var anyBytesSent = false
+        let wroteAll = packet.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return false }
+            var sent = 0
+            while sent < packet.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), packet.count - sent)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                anyBytesSent = true
+                sent += n
+            }
+            return true
+        }
+        if !wroteAll {
+            return anyBytesSent ? .deliveredNoAck : .unreachable
+        }
+
+        var replyData = Data()
+        var buf = [UInt8](repeating: 0, count: 512)
+        while replyData.count < 4096 {
+            let n = buf.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .deliveredNoAck
+            }
+            if n == 0 { break }
+            replyData.append(contentsOf: buf[0..<n])
+            if replyData.contains(0x0A) { break }
+        }
+        let lineData: Data
+        if let nlIdx = replyData.firstIndex(of: 0x0A) {
+            lineData = replyData.subdata(in: 0..<nlIdx)
+        } else {
+            lineData = replyData
+        }
+        guard !lineData.isEmpty,
+              let replyObj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              let okFlag = replyObj["ok"] as? Bool else {
+            return .deliveredNoAck
+        }
+        if okFlag { return .accepted }
+        let errText = (replyObj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .rejected((errText?.isEmpty == false) ? errText! : "request rejected by daemon")
+    }
+
     @discardableResult
     func sendRequest(_ action: String, _ session: String, extra: [String: Any] = [:]) -> Bool {
-        do {
-            try FileManager.default.createDirectory(at: requestDir, withIntermediateDirectories: true)
-            let id = UUID().uuidString
-            var obj: [String: Any] = extra
-            obj["action"] = action
-            obj["session"] = session
-            obj["ts"] = Date().timeIntervalSince1970
-            let body = try JSONSerialization.data(withJSONObject: obj)
-            let tmp = requestDir.appendingPathComponent(".\(id).tmp")
-            try body.write(to: tmp)
-            try FileManager.default.moveItem(at: tmp, to: requestDir.appendingPathComponent("\(id).json"))
-            return true
-        } catch {
+        var obj: [String: Any] = extra
+        obj["action"] = action
+        obj["session"] = session
+        obj["ts"] = Date().timeIntervalSince1970
+        guard let body = try? JSONSerialization.data(withJSONObject: obj) else {
             return false
         }
+        let allowFileFallback = Self.safeFileFallbackActions.contains(action)
+        ipcQueue.async { [weak self] in
+            switch Self.sendSocketRequest(body) {
+            case .accepted:
+                break
+            case .deliveredNoAck:
+                // Bytes were already written to requests.sock: never replay a duplicate file into requestDir!
+                guard !allowFileFallback else { break }
+                let msg = "Daemon IPC reply timed out; check state before retrying."
+                fputs("agent-hover-panel: \(msg) (action=\(action))\n", stderr)
+                DispatchQueue.main.async {
+                    self?.setLocalNotice(msg)
+                    self?.layout()
+                }
+            case .rejected(let err):
+                fputs("agent-hover-panel: IPC request '\(action)' rejected: \(err)\n", stderr)
+                DispatchQueue.main.async {
+                    self?.setLocalNotice("Action rejected: \(err)")
+                    self?.layout()
+                }
+            case .unreachable:
+                guard allowFileFallback else {
+                    let msg = "Daemon IPC socket unavailable; reload or restart agent-hover daemon."
+                    fputs("agent-hover-panel: \(msg) (action=\(action))\n", stderr)
+                    DispatchQueue.main.async {
+                        self?.setLocalNotice(msg)
+                        self?.layout()
+                    }
+                    break
+                }
+                do {
+                    try FileManager.default.createDirectory(at: requestDir, withIntermediateDirectories: true)
+                    let id = UUID().uuidString
+                    let tmp = requestDir.appendingPathComponent(".\(id).tmp")
+                    try body.write(to: tmp)
+                    try FileManager.default.moveItem(at: tmp, to: requestDir.appendingPathComponent("\(id).json"))
+                } catch {
+                    fputs("agent-hover-panel: fallback file request failed (\(action)): \(error)\n", stderr)
+                }
+            }
+        }
+        return true
     }
 
     // MARK: - Row drag (agent-bus: join a team)
@@ -3601,8 +3977,16 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             && row.agent_session?.isEmpty == false && (row.bus == nil || row.bus?.session_verified == true)
     }
 
+    /// True when `row` and `leadScope` belong to the exact same `agent-bus` store on `row.host`
+    /// (distinguishing native Windows `effectiveBusScope == "windows"` from WSL/POSIX `scope != "windows"`).
+    func sameHostStore(_ row: Row, host leadHost: String?, scope leadScope: String?) -> Bool {
+        guard let h = leadHost, h == row.host else { return false }
+        return (row.effectiveBusScope == "windows") == (leadScope == "windows")
+    }
+
     func ref(_ l: HostLead) -> LeadRef {
-        LeadRef(name: l.name, host: l.host, address: l.device.map { "\($0)/@\(l.name)" }, binding: [l.agent, l.native_id],
+        LeadRef(name: l.name, host: l.host, scope: l.scope,
+                address: l.device.map { "\($0)/@\(l.name)" }, binding: [l.agent, l.native_id],
                 teamName: l.team_name)
     }
 
@@ -3611,15 +3995,18 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     func leadRef(_ address: String) -> LeadRef {
         let found = address.contains("/") ? (snapshot?.bus_host_leads ?? []).map(ref).filter { $0.address == address } : []
         if found.count == 1 { return found[0] }
-        return LeadRef(name: address, host: nil, address: address, binding: snapshot?.bus_lead_bindings?[address],
+        return LeadRef(name: address, host: nil, scope: nil, address: address,
+                       binding: snapshot?.bus_lead_bindings?[address],
                        teamName: snapshot?.bus_team_names?[address])
     }
 
-    /// The lead of the team that a row shows, or nil. A remote row names its team as its own host does.
+    /// The lead of the team that a row shows, or nil. A remote row names its team as its own host/store does.
     func leadRef(of r: Row) -> LeadRef? {
         guard let b = r.bus, b.session_verified == true, let team = b.team, !team.isEmpty else { return nil }
-        guard let h = r.host else { return leadRef(team) }
-        if !team.contains("/"), let l = snapshot?.bus_host_leads?.first(where: { $0.host == h && $0.name == team }) {
+        guard r.host != nil else { return leadRef(team) }
+        if !team.contains("/"), let l = snapshot?.bus_host_leads?.first(where: {
+            $0.name == team && sameHostStore(r, host: $0.host, scope: $0.scope)
+        }) {
             return ref(l)
         }
         if let l = b.join_lead { return leadRef(l) }
@@ -3631,16 +4018,20 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     func leadFields(_ source: Row, _ l: LeadRef) -> [String: Any]? {
         var out: [String: Any] = [:]
         if let b = l.binding, b.count == 2 { out = ["lead_agent": b[0], "lead_native_id": b[1]] }
+        if let sc = l.scope { out["lead_scope"] = sc }
         if let h = l.host {
             out["lead_host"] = h
-            if h == source.host {  // one host: its own name for the lead, and no sync with other devices
+            if sameHostStore(source, host: h, scope: l.scope) {
+                // Same host & same agent-bus store: its own bare name for the lead, and no cross-device sync.
                 out["lead"] = l.name
                 return out
             }
-            // Another device: agent-bus on the source's device must know the lead. This Mac sees that only for
-            // itself; between two trusted hosts, the daemon asks the source's host.
+            // Another device (or the other store on a dual-store WindowsHost): agent-bus on the source's
+            // store must know the lead via `<device>/@<name>`.
             guard let a = l.address else { return nil }
-            let far = source.host != nil && (snapshot?.bus_host_leads ?? []).contains { $0.host == h && $0.trusted }
+            let far = source.host != nil && (snapshot?.bus_host_leads ?? []).contains {
+                $0.host == h && $0.scope == l.scope && $0.trusted
+            }
             guard far || snapshot?.bus_leads?.contains(a) == true else { return nil }
             out["lead"] = a
             return out
@@ -3650,18 +4041,18 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         return out
     }
 
-    /// The leads for a row's menus: this Mac, the row's own host, then the other devices.
+    /// The leads for a row's menus: this Mac, the row's own host/store, then the other devices/stores.
     func leadChoices(_ row: Row) -> [LeadChoice] {
         let hosts = snapshot?.bus_host_leads ?? []
         let known = (snapshot?.bus_leads ?? []).map { leadRef($0) }
         var refs = known.filter { !$0.name.contains("/") && $0.host == nil }
-        refs += hosts.filter { $0.host == row.host }.map(ref)
+        refs += hosts.filter { sameHostStore(row, host: $0.host, scope: $0.scope) }.map(ref)
         refs += known.filter { $0.name.contains("/") || $0.host != nil }
         if row.host != nil { refs += hosts.filter { $0.trusted }.map(ref) }
         let mine = leadRef(of: row)?.key
         var seen = Set<String>()
         return refs.compactMap { l in
-            let here = l.host != nil && l.host == row.host
+            let here = sameHostStore(row, host: l.host, scope: l.scope)
             // Two hosts with one device name: one line, and the daemon refuses it with the reason.
             guard seen.insert(here ? l.key : l.address ?? l.key).inserted, let f = leadFields(row, l) else { return nil }
             if row.bus?.role == "orchestrator" && l.key == mine { return nil }  // the row itself
@@ -3687,8 +4078,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
     func joinTarget(_ source: Row, lead: LeadRef, rowView: RowView?, remoteView: RemoteBusRowView?) -> JoinTarget? {
         guard leadRef(of: source)?.key != lead.key,  // it is that lead, or in that team already
               let f = leadFields(source, lead), let name = f["lead"] as? String else { return nil }
-        return JoinTarget(lead: name, leadBinding: lead.binding, leadHost: lead.host, teamName: lead.teamName,
-                          rowView: rowView, remoteView: remoteView)
+        return JoinTarget(lead: name, leadBinding: lead.binding, leadHost: lead.host, leadScope: lead.scope,
+                          teamName: lead.teamName, rowView: rowView, remoteView: remoteView)
     }
 
     func joinTarget(_ source: Row, at windowPoint: NSPoint) -> JoinTarget? {
@@ -3782,7 +4173,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         let fit = dragLabelText.fittingSize
         let size = NSSize(width: ceil(fit.width) + pad * 2, height: ceil(fit.height) + 8)
         let mouse = NSEvent.mouseLocation
-        let vis = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? panel.screen ?? NSScreen.screens[0]).visibleFrame
+        let mouseScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? panel.screen
+        let vis = fallbackVisibleFrame(mouseScreen)
         // Below the cursor, and inside the screen: the panel is often at the right edge.
         let x = max(vis.minX, min(mouse.x + 12, vis.maxX - size.width))
         let below = mouse.y - 18 - size.height
@@ -3813,7 +4205,8 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         if let l = target.lead {
             body["lead"] = l
             if let h = target.leadHost { body["lead_host"] = h }
-            if let b = target.leadBinding {
+            if let sc = target.leadScope { body["lead_scope"] = sc }
+            if let b = target.leadBinding, b.count >= 2 {
                 body["lead_agent"] = b[0]
                 body["lead_native_id"] = b[1]
             }
@@ -3832,7 +4225,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         // No bus_root: an older daemon still runs, and bus.py would refuse each send.
         guard let snap = snapshot, fresh, snap.bus_available != false, usableBusRoot(snap.bus_root) else { return false }
         if snap.rows.contains(where: { r in
-            guard let b = r.bus else { return false }
+            guard r.canFileDropCap, let b = r.bus else { return false }
             return b.dropAddress(host: r.host) != nil
         }) { return true }
         return snap.bus_remote?.contains(where: { $0.acceptsDrop }) ?? false
@@ -3902,6 +4295,9 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                 } else {
                     endFileDrag(restore: true)
                 }
+            }
+            if !fileDragMode && !dropInFlight {
+                stopDragPolling()
             }
             return
         }
@@ -3974,13 +4370,14 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         let rows = rowsWithPendingPins(snap.rows)
         let folded = foldedStaleTest(rows)
         return rows.contains(where: { r in
-            guard folded(r), let b = r.bus else { return false }
+            guard folded(r), r.canFileDropCap, let b = r.bus else { return false }
             return b.dropAddress(host: r.host) != nil
         })
     }
 
     func beginFileDrag() {
         guard !fileDragMode else { return }
+        startDragPolling()
         dragInitialState = DragInitialState(expanded: expanded, searchMode: searchMode,
                                             foldOpen: foldOpen, docked: docked)
         dragPressCount = Self.pressCount()
@@ -4041,12 +4438,15 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                     "cwd": rp.cwd ?? "",
                 ]
             }
+            let trimmedSid = rv.row.agent_session?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expSid = (trimmedSid?.isEmpty == false) ? trimmedSid : nil
             return DropTarget(
                 address: addr,
                 displayName: rv.row.name,
                 session: rv.row.session,
-                agent: isLocal ? rv.row.agent : nil,
+                agent: rv.row.agent,
                 nativeId: isLocal ? rv.row.bus?.native_id : nil,
+                expectedSessionId: expSid,
                 remoteMeta: rMeta,
                 isLocal: isLocal,
                 busRoot: layoutBusRoot,
@@ -4069,6 +4469,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                 session: "",
                 agent: nil,
                 nativeId: nil,
+                expectedSessionId: nil,
                 remoteMeta: rMeta,
                 isLocal: false,
                 busRoot: layoutBusRoot,
@@ -4126,6 +4527,7 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             return []
         }
         adoptDragSequenceIfNeeded(seq, pasteboard: sender.draggingPasteboard)
+        startDragPolling()
         draggingOverPanel = true
         dragReleaseGraceSince = nil
         if !fileDragMode { beginFileDrag() }
@@ -4408,6 +4810,50 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         }
     }
 
+    /// Re-verify against the latest `panel.json` snapshot that `target` is still live and still has
+    /// `file_drop` permission (`canFileDropCap` / `acceptsDrop`). Returns `nil` when allowed, or a
+    /// human-readable error message when permission/freshness/session changed while confirming.
+    func fileDropValidationError(for target: DropTarget) -> String? {
+        guard reloadSnapshotFromDisk(),
+              let snap = snapshot, fresh, snap.bus_available != false, usableBusRoot(snap.bus_root) else {
+            return "Nothing sent: the agent-hover daemon snapshot is offline or stale."
+        }
+        guard snap.bus_root == target.busRoot else {
+            return "Nothing sent: the agent-bus folder changed while confirming. Drop the files again."
+        }
+        if !target.session.isEmpty {
+            guard let row = snap.rows.first(where: { $0.session == target.session }) else {
+                return "Nothing sent: \(target.address) is no longer in the panel."
+            }
+            guard row.canFileDropCap else {
+                return "Nothing sent: file drop permission is not allowed on \(row.host ?? target.address)."
+            }
+            guard row.bus?.dropAddress(host: row.host) == target.address else {
+                return "Nothing sent: \(target.address) changed session while confirming."
+            }
+            if let ag = target.agent, row.agent != ag {
+                return "Nothing sent: \(target.address) changed agent while confirming."
+            }
+            if let expSid = target.expectedSessionId {
+                let curSid = row.agent_session?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if curSid != expSid {
+                    return "Nothing sent: \(target.address) changed session ID while confirming."
+                }
+            }
+            if target.isLocal, let nid = target.nativeId, row.bus?.native_id != nid {
+                return "Nothing sent: \(target.address) changed session ID while confirming."
+            }
+            return nil
+        }
+        guard let rem = (snap.bus_remote ?? []).first(where: { "\($0.device)/\($0.address)" == target.address }) else {
+            return "Nothing sent: \(target.address) is no longer online."
+        }
+        guard rem.acceptsDrop else {
+            return "Nothing sent: file drop permission is not allowed on \(rem.device)."
+        }
+        return nil
+    }
+
     func confirmAndSendDrop(prep: PreparedDrop, target: DropTarget, droppedAt: Double) {
         defer {
             dropInFlight = false
@@ -4448,6 +4894,11 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
                 + "Compress it to a .zip archive first."
             alert.addButton(withTitle: "OK")
             _ = runAlert(alert)
+            return
+        }
+        if let permErr = fileDropValidationError(for: target) {
+            setLocalNotice(permErr)
+            layout()
             return
         }
         let originalPaths = prep.originalPaths
@@ -4528,6 +4979,16 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             warn.addButton(withTitle: "OK")
             _ = runAlert(warn)
         }
+        if let permErr = fileDropValidationError(for: target) {
+            setLocalNotice(permErr)
+            let denied = NSAlert()
+            denied.alertStyle = .warning
+            denied.messageText = "File send canceled"
+            denied.informativeText = permErr
+            denied.addButton(withTitle: "OK")
+            _ = runAlert(denied)
+            return
+        }
         var payload: [String: Any] = [
             "action": "bus_send_file",
             "session": target.session,
@@ -4579,11 +5040,23 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
             p.standardInput = inPipe
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
+            let done = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in done.signal() }
             do {
                 try p.run()
-                try inPipe.fileHandleForWriting.write(contentsOf: data)
-                try? inPipe.fileHandleForWriting.close()
-                p.waitUntilExit()
+                DispatchQueue.global(qos: .utility).async {
+                    try? inPipe.fileHandleForWriting.write(contentsOf: data)
+                    try? inPipe.fileHandleForWriting.close()
+                }
+                if done.wait(timeout: .now() + 10.0) == .timedOut {
+                    let pid = p.processIdentifier
+                    if p.isRunning { p.terminate() }
+                    if pid > 1 {
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                            if p.isRunning { _ = kill(pid, SIGKILL) }
+                        }
+                    }
+                }
             } catch {
                 try? inPipe.fileHandleForWriting.close()
             }
@@ -4760,6 +5233,9 @@ final class Controller: NSObject, NSSearchFieldDelegate, NSMenuDelegate {
         if !expanded {
             hoverBlocked = panel.frame.contains(NSEvent.mouseLocation)
         }
+        if (NSEvent.pressedMouseButtons & 1) == 0 && !dropInFlight {
+            stopDragPolling()
+        }
     }
 }
 
@@ -4767,4 +5243,16 @@ signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let controller = Controller()
+app.delegate = controller
+var termSources: [DispatchSourceSignal] = []
+for sig in [SIGTERM, SIGINT] {
+    signal(sig, SIG_IGN)
+    let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    src.setEventHandler {
+        controller.cleanupProcesses()
+        exit(0)
+    }
+    src.resume()
+    termSources.append(src)
+}
 app.run()

@@ -9,10 +9,15 @@ import re
 import time
 from pathlib import Path
 
+def real_home(env=None):
+    """User's real home directory, bypassing AGY_PROFILE_REAL_HOME overrides."""
+    e = os.environ if env is None else env
+    real = e.get("AGY_PROFILE_REAL_HOME")
+    return Path(real) if real and Path(real).is_dir() else Path.home()
+
+
 def _default_home():
-    real = os.environ.get("AGY_PROFILE_REAL_HOME")
-    base = Path(real) if real and Path(real).is_dir() else Path.home()
-    return base / ".agent-hover"
+    return real_home() / ".agent-hover"
 
 
 HOME = Path(os.environ.get("AGENT_HOVER_HOME") or _default_home())
@@ -22,6 +27,7 @@ BACKUP_DIR = HOME / "backup"
 BURIED_FILE = HOME / "buried.json"
 PID_FILE = HOME / "daemon.pid"
 CONFIG_FILE = HOME / "config.json"
+_ORIG_CONFIG_FILE = CONFIG_FILE
 
 WORKING, WAITING, DONE, IDLE, ENDED = "working", "waiting", "done", "idle", "ended"
 
@@ -211,7 +217,7 @@ def codex_rollout(session_id):
     """Codex's session file for a session ID (~/.codex/sessions/YYYY/MM/DD/rollout-...-<id>.jsonl)."""
     if not isinstance(session_id, str) or not UUID_RE.fullmatch(session_id):
         return None
-    found = sorted((Path.home() / ".codex" / "sessions").glob(f"*/*/*/rollout-*{session_id}.jsonl"))
+    found = sorted((real_home() / ".codex" / "sessions").glob(f"*/*/*/rollout-*{session_id}.jsonl"))
     return found[-1] if found else None
 
 
@@ -351,14 +357,18 @@ def agy_print_mode(pid=None):
 
 def load_config():
     """~/.agent-hover/config.json as a dict ({} if missing or broken). See config.example.json."""
+    cfg_path = CONFIG_FILE if CONFIG_FILE != _ORIG_CONFIG_FILE else (HOME / "config.json")
     try:
-        data = json.loads(CONFIG_FILE.read_text())
+        data = json.loads(cfg_path.read_text())
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
 UUID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+WEZTERM_ID_RE = re.compile(r"wz-\d+-\d+")
+TAB_ID_RE = re.compile(rf"(?:{UUID_RE.pattern}|{WEZTERM_ID_RE.pattern})")
+_WEZ_SOCK_PID_RE = re.compile(r"gui-sock-(\d+)$")
 
 
 def ensure_dir(path):
@@ -373,6 +383,28 @@ def iterm_session_uuid(env=None):
     uuid = value.split(":", 1)[1] if ":" in value else ""
     # The UUID becomes a file name: accept only a real UUID (no path parts).
     return uuid if UUID_RE.fullmatch(uuid) else None
+
+
+def wezterm_session_id(env=None):
+    """'wz-<gui_pid>-<pane_id>' inside a local WezTerm pane, else None (zero subprocesses)."""
+    e = env if env is not None else os.environ
+    pane = str(e.get("WEZTERM_PANE") or "")
+    if not pane.isdigit():
+        return None
+    sock = str(e.get("WEZTERM_UNIX_SOCKET") or "")
+    m = _WEZ_SOCK_PID_RE.search(sock)
+    if not m:
+        try:
+            link = real_home(e) / ".local" / "share" / "wezterm" / "default-org.wezfurlong.wezterm"
+            m = _WEZ_SOCK_PID_RE.search(os.path.basename(os.readlink(link)))
+        except OSError:
+            m = None
+    return f"wz-{int(m.group(1))}-{int(pane)}" if m else None
+
+
+def terminal_session_id(env=None):
+    """Local terminal tab ID: iTerm2 UUID first, else WezTerm 'wz-<gui_pid>-<pane_id>'."""
+    return iterm_session_uuid(env) or wezterm_session_id(env)
 
 
 def _continued_in(transcript, tail_bytes=16384):
@@ -402,10 +434,10 @@ def tab_for_session(session_id, transcript_path=None):
     if not session_id or not STATE_DIR.is_dir():
         return None
     projects = (Path(transcript_path).parent.parent if transcript_path
-                else Path.home() / ".claude" / "projects")
+                else real_home() / ".claude" / "projects")
     older = []
     for path in STATE_DIR.glob("*.json"):
-        if not UUID_RE.fullmatch(path.stem):
+        if not TAB_ID_RE.fullmatch(path.stem):
             continue
         try:
             prev = json.loads(path.read_text()).get("agent_session")
@@ -443,7 +475,7 @@ def _panel_tab(agent, session_id, cwd, max_age_s=120):
     if not isinstance(panel, dict) or time.time() - panel.get("ts", 0) > max_age_s:
         return None
     tabs = [r for r in panel.get("rows", []) if isinstance(r, dict) and r.get("agent") == agent
-            and not r.get("host") and UUID_RE.fullmatch(str(r.get("session")))]
+            and not r.get("host") and TAB_ID_RE.fullmatch(str(r.get("session")))]
     known = {r["session"]: (read_state(r["session"]) or {}).get("agent_session") for r in tabs}
     named = [t for t, sid in known.items() if session_id and sid == session_id]
     if named:
@@ -456,6 +488,9 @@ def _panel_tab(agent, session_id, cwd, max_age_s=120):
     if len(new) == 1:
         return new[0]
     return here[0] if len(here) == 1 and agent == "codex" else None
+
+
+_states_cache = {}  # str(path) -> ((st_ino, st_mtime_ns, st_size), record)
 
 
 def state_path(uuid):
@@ -475,18 +510,53 @@ def write_state(uuid, record):
     tmp = path.with_suffix(f".tmp{os.getpid()}")
     tmp.write_text(json.dumps(record))
     os.replace(tmp, path)
+    # Invalidate rather than post-replace stat so a concurrent hook write is never bound to an older dict.
+    _states_cache.pop(str(path), None)
+
+
+def delete_state(uuid):
+    path = state_path(uuid)
+    _states_cache.pop(str(path), None)
+    path.unlink(missing_ok=True)
 
 
 def read_states():
-    """All state files, keyed by iTerm2 session UUID."""
+    """All state files, keyed by iTerm2 session UUID (cached by inode, mtime_ns, and size)."""
     out = {}
     if not STATE_DIR.is_dir():
+        _states_cache.clear()
         return out
-    for path in STATE_DIR.glob("*.json"):
-        try:
-            out[path.stem] = json.loads(path.read_text())
-        except (OSError, ValueError):
+    seen = set()
+    try:
+        entries = list(os.scandir(STATE_DIR))
+    except OSError:
+        return out
+    for entry in entries:
+        name = entry.name
+        if not name.endswith(".json") or name.startswith("."):
             continue
+        key = entry.path
+        try:
+            st = entry.stat()
+        except OSError:
+            _states_cache.pop(key, None)
+            continue
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        seen.add(key)
+        cached = _states_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            rec = cached[1]
+        else:
+            try:
+                rec = json.loads(Path(key).read_text())
+            except (OSError, ValueError):
+                _states_cache.pop(key, None)
+                continue
+            _states_cache[key] = (sig, dict(rec) if isinstance(rec, dict) else rec)
+        out[name[:-5]] = dict(rec) if isinstance(rec, dict) else rec
+    for k in list(_states_cache):
+        if k not in seen:
+            _states_cache.pop(k, None)
     return out
 
 
@@ -498,6 +568,7 @@ def prune_states(live, max_age_s=2 * 86400, now=None):
     for path in STATE_DIR.glob("*.json") if STATE_DIR.is_dir() else []:
         try:
             if path.stem not in live and now - path.stat().st_mtime > max_age_s:
+                _states_cache.pop(str(path), None)
                 path.unlink(missing_ok=True)
                 gone.append(path.stem)
         except OSError:

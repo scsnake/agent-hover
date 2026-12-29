@@ -13,7 +13,8 @@
 #   ./run.sh panel-stop  stop the hover panel
 #   ./run.sh search [--chat] [--closed] WORD   find agent tabs by name, folder (and chat text)
 #   ./run.sh reopen [--all|--discard]   agents open before a restart: list, reopen all, or forget them
-#   ./run.sh update      git pull --ff-only, uv sync, restart what was running
+#   ./run.sh reload      zero-flash SIGUSR1 daemon reload, and atomic panel rebuild if Swift changed
+#   ./run.sh update      git pull --ff-only, uv sync, zero-flash reload + atomic panel swap
 #   ./run.sh remote script|check NAME   remote tmux hosts: the read-only script, or one test scan
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -46,7 +47,10 @@ alive() {
 }
 
 panel_alive() {
-  [[ -f "$PANEL_PID" ]] && ps -p "$(cat "$PANEL_PID")" -o command= 2>/dev/null | grep -q agent-hover-panel
+  [[ -f "$PANEL_PID" ]] || return 1
+  local p; p="$(cat "$PANEL_PID")"
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  ps -p "$p" -o command= 2>/dev/null | grep -q agent-hover-panel
 }
 
 # Run this script again with a lock held: $1 the lock file, $2 the variable that marks it held, then the
@@ -66,6 +70,24 @@ with_lock() {
 # sees it. A start that got the lock first finishes, and then "down" stops it.
 autostart_paused() {
   [[ -n "${AGENT_HOVER_AUTOSTART:-}" && -f "$PAUSED" ]]
+}
+
+# Configured top-level terminal ("iterm2" | "wezterm" | "auto"; default "iterm2").
+configured_terminal() {
+  [[ -f "$HOME_DIR/config.json" ]] || { echo "iterm2"; return 0; }
+  python3 -c '
+import json, sys
+try: d = json.load(open(sys.argv[1]))
+except Exception: d = {}
+t = d.get("terminal") if isinstance(d, dict) else None
+t = t.strip().lower() if isinstance(t, str) else "iterm2"
+print(t if t in ("iterm2", "wezterm", "auto") else "iterm2")
+' "$HOME_DIR/config.json" 2>/dev/null || echo "iterm2"
+}
+
+uses_wezterm_local() {
+  local t; t="$(configured_terminal)"
+  [[ "$t" == "wezterm" || "$t" == "auto" ]]
 }
 
 # True when config.json configures at least one enabled remote host (Stage 1 WezTerm autostart gate).
@@ -104,6 +126,15 @@ end_process() {
   kill -TERM "$1" 2>/dev/null || return 0
   for _ in $(seq 20); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.5; done
   kill -KILL "$1" 2>/dev/null || true
+}
+
+# Compile AgentHoverPanel.swift to a temp file and atomically swap `.build/agent-hover-panel`
+# BEFORE stopping a running panel so panel downtime during reload/update is <0.2 s.
+build_panel_atomic() {
+  mkdir -p .build
+  local tmp=".build/agent-hover-panel.new.$$"
+  swiftc -O -swift-version 5 panel/AgentHoverPanel.swift -o "$tmp"
+  mv -f "$tmp" .build/agent-hover-panel
 }
 
 case "${1:-up}" in
@@ -153,11 +184,22 @@ case "${1:-up}" in
   stop)
     with_lock "$DAEMON_LOCK" AGENT_HOVER_DAEMON_LOCKED "$@"
     if ! alive; then echo "not running"; rm -f "$PID"; exit 0; fi
-    kill -TERM "$(cat "$PID")"
-    # The daemon unburies each tab when the keyboard is quiet (up to 5 s wait per tab).
+    DPID="$(cat "$PID")"
+    kill -TERM "$DPID" 2>/dev/null || true
+    # The daemon unburies its buried tabs after at most one 5 s keyboard-quiet wait.
     for _ in $(seq 240); do alive || break; sleep 0.5; done
-    if alive; then echo "still running after 120 s (pid $(cat "$PID")); buried tabs may not be restored" >&2; exit 1; fi
-    rm -f "$PID"; echo "stopped (buried tabs restored)"
+    if alive; then
+      echo "warning: daemon still running after 120 s (pid $DPID); sending SIGKILL (buried tabs may not be restored)" >&2
+      kill -KILL "$DPID" 2>/dev/null || true
+      for _ in $(seq 20); do alive || break; sleep 0.1; done
+      if alive; then
+        echo "error: daemon (pid $DPID) did not exit after SIGKILL; keeping $PID" >&2
+        exit 1
+      fi
+      rm -f "$PID"; echo "stopped (forced)"
+    else
+      rm -f "$PID"; echo "stopped (buried tabs restored)"
+    fi
     if [[ -f "$PLIST" && ! -f "$PAUSED" ]]; then
       echo "note: autostart is on, so it starts the daemon again within 10 s. Use ./run.sh down to stop for good."
     fi
@@ -184,8 +226,7 @@ case "${1:-up}" in
     if autostart_paused; then echo "autostart is paused (./run.sh down): panel not started"; exit 0; fi
     if panel_alive; then echo "panel already running (pid $(cat "$PANEL_PID"))"; exit 0; fi
     if [[ ! -x .build/agent-hover-panel || panel/AgentHoverPanel.swift -nt .build/agent-hover-panel ]]; then
-      mkdir -p .build
-      swiftc -O -swift-version 5 panel/AgentHoverPanel.swift -o .build/agent-hover-panel
+      build_panel_atomic
     fi
     rotate "$HOME_DIR/log/panel.out"
     # Again just before the launch: "down" may have given up waiting for the lock during swiftc.
@@ -208,9 +249,53 @@ case "${1:-up}" in
   panel-stop)
     with_lock "$PANEL_LOCK" AGENT_HOVER_PANEL_LOCKED panel-stop
     if panel_alive; then
-      kill -TERM "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"; echo "panel stopped"
+      PPID_VAL="$(cat "$PANEL_PID")"
+      kill -TERM "$PPID_VAL" 2>/dev/null || true
+      for _ in $(seq 50); do panel_alive || break; sleep 0.1; done
+      if panel_alive; then
+        kill -KILL "$PPID_VAL" 2>/dev/null || true
+        for _ in $(seq 20); do panel_alive || break; sleep 0.1; done
+        if panel_alive; then
+          echo "error: panel (pid $PPID_VAL) did not exit after SIGKILL; keeping $PANEL_PID" >&2
+          exit 1
+        fi
+      fi
+      rm -f "$PANEL_PID"; echo "panel stopped"
     else
       rm -f "$PANEL_PID"; echo "panel not running"
+    fi
+    ;;
+  reload)
+    uv sync -q
+    if ! .venv/bin/python -m agent_hover.daemon --check >/dev/null; then
+      echo "error: daemon --check failed; keeping current daemon running" >&2
+      exit 1
+    fi
+    if alive; then
+      WAS="$(ps -p "$(cat "$PID")" -o command= | sed 's/.*agent_hover\.daemon *//')"
+      DPID="$(cat "$PID")"
+      kill -USR1 "$DPID"
+      sleep 0.5
+      if alive; then
+        echo "reloaded daemon (pid $DPID, SIGUSR1: buried tabs kept)"
+      else
+        # Pre-Phase-2 daemon without a SIGUSR1 handler exited: restart with its previous options.
+        # shellcheck disable=SC2086
+        "$SELF" start $WAS
+      fi
+    else
+      echo "daemon not running"
+    fi
+    if [[ ! -x .build/agent-hover-panel || panel/AgentHoverPanel.swift -nt .build/agent-hover-panel ]]; then
+      build_panel_atomic
+      if panel_alive; then
+        "$SELF" panel-stop
+        "$SELF" panel
+      else
+        echo "panel binary rebuilt (panel not running)"
+      fi
+    elif panel_alive; then
+      echo "panel binary up to date (pid $(cat "$PANEL_PID"))"
     fi
     ;;
   update)
@@ -224,14 +309,34 @@ case "${1:-up}" in
     if [[ "$(git rev-parse HEAD)" == "$BEFORE" ]]; then echo "already up to date"; exit 0; fi
     git log --oneline "$BEFORE..HEAD"
     uv sync -q
-    # The hooks run from this folder, so they use the new code at once. Restart what was running.
+    INSTALL_DRY="$("$PWD/install.sh" 2>&1 || true)"
+    if [[ "$INSTALL_DRY" == *"Dry run. Nothing written."* ]]; then
+      echo "warning: hook or status-line updates are pending; review ./install.sh and run ./install.sh --apply" >&2
+    fi
+    if ! .venv/bin/python -m agent_hover.daemon --check >/dev/null; then
+      echo "error: daemon --check failed after update; keeping current daemon running" >&2
+      exit 1
+    fi
+    # Zero-flash daemon reload via SIGUSR1 (options unchanged, buried tabs stay hidden).
     if alive; then
       WAS="$(ps -p "$(cat "$PID")" -o command= | sed 's/.*agent_hover\.daemon *//')"
-      "$SELF" stop
-      # shellcheck disable=SC2086
-      "$SELF" start $WAS
+      DPID="$(cat "$PID")"
+      kill -USR1 "$DPID"
+      sleep 0.5
+      if alive; then
+        echo "reloaded daemon (pid $DPID, SIGUSR1: buried tabs kept)"
+      else
+        # shellcheck disable=SC2086
+        "$SELF" start $WAS
+      fi
     fi
-    if panel_alive; then "$SELF" panel-stop; "$SELF" panel; fi
+    if panel_alive; then
+      build_panel_atomic
+      "$SELF" panel-stop
+      "$SELF" panel
+    elif [[ -x .build/agent-hover-panel && panel/AgentHoverPanel.swift -nt .build/agent-hover-panel ]]; then
+      build_panel_atomic
+    fi
     ;;
   search)
     shift
@@ -252,22 +357,30 @@ case "${1:-up}" in
     note() { echo "  · $1"; }
     echo "agent-hover doctor"
     ok "macOS $(sw_vers -productVersion)"
+    TERM_MODE="$(configured_terminal)"
     ITV="$(defaults read /Applications/iTerm.app/Contents/Info CFBundleShortVersionString 2>/dev/null || true)"
-    if [[ -z "$ITV" ]]; then bad "iTerm2 not found in /Applications" "install iTerm2 3.7 or later from iterm2.com"
-    elif [[ "$(printf '%s\n3.7\n' "$ITV" | sort -V | head -1)" != "3.7" ]]; then bad "iTerm2 $ITV is older than 3.7" "update iTerm2"
-    else ok "iTerm2 $ITV"; fi
-    if [[ "$(defaults read com.googlecode.iterm2 EnableAPIServer 2>/dev/null || echo 0)" == 1 ]]; then ok "iTerm2 Python API is on"
-    else bad "iTerm2 Python API is off" "iTerm2 → Settings → General → Magic → Enable Python API"; fi
+    if [[ "$TERM_MODE" == "wezterm" ]]; then
+      if [[ -n "$ITV" ]]; then note "iTerm2 $ITV (optional: config.json sets \"terminal\": \"wezterm\")"; fi
+    else
+      if [[ -z "$ITV" ]]; then bad "iTerm2 not found in /Applications" "install iTerm2 3.7 or later from iterm2.com (or set \"terminal\": \"wezterm\" in config.json)"
+      elif [[ "$(printf '%s\n3.7\n' "$ITV" | sort -V | head -1)" != "3.7" ]]; then bad "iTerm2 $ITV is older than 3.7" "update iTerm2"
+      else ok "iTerm2 $ITV"; fi
+      if [[ "$(defaults read com.googlecode.iterm2 EnableAPIServer 2>/dev/null || echo 0)" == 1 ]]; then ok "iTerm2 Python API is on"
+      else bad "iTerm2 Python API is off" "iTerm2 → Settings → General → Magic → Enable Python API"; fi
+    fi
     if command -v wezterm >/dev/null 2>&1 || [[ -x /opt/homebrew/bin/wezterm || -x /Applications/WezTerm.app/Contents/MacOS/wezterm ]]; then
       WZV="$((command -v wezterm >/dev/null 2>&1 && wezterm --version) || /opt/homebrew/bin/wezterm --version 2>/dev/null || /Applications/WezTerm.app/Contents/MacOS/wezterm --version 2>/dev/null || echo wezterm)"
-      ok "$WZV (remote tmux tabs supported)"
+      ok "$WZV (local & remote tabs supported)"
+    elif [[ "$TERM_MODE" == "wezterm" ]]; then
+      bad "WezTerm not found (config.json sets \"terminal\": \"wezterm\")" "install WezTerm from wezfurlong.org/wezterm/"
     fi
     if command -v uv >/dev/null; then ok "uv $(uv --version 2>/dev/null | awk '{print $2}')"
     else bad "uv not found" "install uv: https://docs.astral.sh/uv/"; fi
     if xcrun --find swiftc >/dev/null 2>&1 || command -v swiftc >/dev/null; then ok "swiftc (for the panel)"
     else bad "swiftc not found" "xcode-select --install"; fi
-    # Hooks: Claude Code and/or Codex. One agent with hooks from this folder is enough.
+    # Hooks: Claude Code, Codex, and/or Antigravity (agy). One agent with hooks from this folder is enough.
     HOOK="$PWD/agent_hover/hook.py"
+    QUOTA_TEE="$PWD/agent_hover/quota_tee.py"
     HOOKED=0
     for pair in "Claude Code:$HOME/.claude/settings.json" "Codex:$HOME/.codex/config.toml"; do
       NAME="${pair%%:*}"; FILE="${pair#*:}"
@@ -278,7 +391,49 @@ case "${1:-up}" in
       elif grep -q "agent_hover/hook.py" "$FILE"; then bad "$NAME hooks point to another folder" "./uninstall.sh --apply in the old folder, then ./install.sh --apply here"
       else note "$NAME hooks are not installed (./install.sh --apply)"; fi
     done
+    AGY_HOOKS="$HOME/.gemini/config/hooks.json"
+    if command -v agy >/dev/null 2>&1 || [[ -d "$HOME/.gemini/config" || -d "$HOME/.gemini/antigravity-cli" ]]; then
+      if [[ ! -f "$AGY_HOOKS" ]]; then
+        note "Antigravity (agy): no $AGY_HOOKS (run ./install.sh --apply to enable agy hooks)"
+      elif grep -q '"agent-hover"' "$AGY_HOOKS" && grep -q "$HOOK" "$AGY_HOOKS"; then
+        ok "Antigravity (agy) hooks (agent-hover) point to this folder"; HOOKED=1
+      elif grep -q "agent_hover/hook.py" "$AGY_HOOKS"; then
+        bad "Antigravity (agy) hooks point to another folder" "./uninstall.sh --apply in the old folder, then ./install.sh --apply here"
+      else
+        note "Antigravity (agy) hooks are not installed in $AGY_HOOKS (./install.sh --apply)"
+      fi
+    fi
     [[ "$HOOKED" == 1 ]] || bad "no agent has hooks from this folder" "./install.sh, then ./install.sh --apply"
+    # Status-line quota_tee.py wrapper status across Claude Code and Antigravity (default + profiles).
+    SL_SEEN=0
+    SL_CANDIDATES=("Claude Code:$HOME/.claude/settings.json" "Antigravity:$HOME/.gemini/antigravity-cli/settings.json")
+    if [[ -d "$HOME/.local/share/agy-profiles" ]]; then
+      for pcfg in "$HOME/.local/share/agy-profiles"/*/.gemini/antigravity-cli/settings.json \
+                  "$HOME/.local/share/agy-profiles"/*/settings.json; do
+        [[ -e "$pcfg" && ! -L "$pcfg" ]] || continue
+        pprof="${pcfg#"$HOME/.local/share/agy-profiles/"}"
+        pprof="${pprof%%/*}"
+        SL_CANDIDATES+=("Antigravity ($pprof):$pcfg")
+      done
+    fi
+    SL_REAL_SEEN=":"
+    for pair in "${SL_CANDIDATES[@]}"; do
+      SNAME="${pair%%:*}"; SFILE="${pair#*:}"
+      [[ -f "$SFILE" ]] || continue
+      SREAL="$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$SFILE" 2>/dev/null || echo "$SFILE")"
+      [[ "$SL_REAL_SEEN" == *":$SREAL:"* ]] && continue
+      SL_REAL_SEEN="${SL_REAL_SEEN}${SREAL}:"
+      grep -q '"statusLine"' "$SFILE" 2>/dev/null || continue
+      SL_SEEN=1
+      if grep -q "$QUOTA_TEE" "$SFILE"; then
+        ok "$SNAME statusLine wrapped with quota_tee.py"
+      elif grep -q "agent_hover/quota_tee.py" "$SFILE"; then
+        bad "$SNAME statusLine quota_tee.py points to another folder" "./uninstall.sh --apply in the old folder, then ./install.sh --apply here"
+      else
+        note "$SNAME statusLine is not wrapped with quota_tee.py (./install.sh --apply)"
+      fi
+    done
+    [[ "$SL_SEEN" == 1 ]] || note "quota_tee.py statusLine wrapper: no statusLine configured in Claude/agy settings (optional)"
     if [[ "$(stat -f %Lp "$HOME_DIR")" == 700 ]]; then ok "$HOME_DIR is private (700)"
     else bad "$HOME_DIR is readable by others" "chmod 700 $HOME_DIR (the daemon also does this at start)"; fi
     if alive; then ok "daemon running (pid $(cat "$PID")), $(mode "$(ps -p "$(cat "$PID")" -o command=)")"
@@ -352,7 +507,7 @@ PY
         echo "$(date '+%F %T') panel $(cat "$PANEL_PID") is from an older login session: ending it"
         end_process "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"
       fi
-      if [[ ! -f "$PAUSED" ]] && { pgrep -a -x iTerm2 >/dev/null || { pgrep -a -x wezterm-gui >/dev/null && has_remote_hosts; }; }; then
+      if [[ ! -f "$PAUSED" ]] && { pgrep -a -x iTerm2 >/dev/null || { pgrep -a -x wezterm-gui >/dev/null && { has_remote_hosts || uses_wezterm_local; }; }; }; then
         # The pause check above is repeated with each lock held, in case "down" runs in between.
         alive || AGENT_HOVER_AUTOSTART=1 "$SELF" start --apply || true
         panel_alive || AGENT_HOVER_AUTOSTART=1 "$SELF" panel || true
@@ -360,5 +515,5 @@ PY
       sleep 10
     done
     ;;
-  *) sed -n '2,16p' "$SELF"; exit 2 ;;
+  *) sed -n '2,17p' "$SELF"; exit 2 ;;
 esac

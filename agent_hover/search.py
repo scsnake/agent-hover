@@ -26,8 +26,8 @@ from pathlib import Path
 
 from agent_hover import agents, commands, quota, states
 
-CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
-CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
+CLAUDE_PROJECTS = states.real_home() / ".claude" / "projects"
+CODEX_SESSIONS = states.real_home() / ".codex" / "sessions"
 SNIPPET = 40  # characters on each side of the match
 CACHE_DIR = states.HOME / "chatcache"
 # A transcript line can hold message text only if it has one of these (cheap test before json.loads).
@@ -102,7 +102,7 @@ def transcript(agent, agent_session, hint=None, agy_dir=None):
                     return p
         if isinstance(agy_dir, str) and agy_dir.strip():
             extra_roots.append(Path(agy_dir.strip()))
-        for root in (*extra_roots, agents.AGY_BRAIN.parent):
+        for root in (*extra_roots, agents.AGY_BRAIN.parent, *agents.agy_profile_dirs()):
             p = root / "brain" / agent_session / ".system_generated" / "logs" / "transcript.jsonl"
             if p.is_file():
                 return p

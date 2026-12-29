@@ -196,7 +196,8 @@ class WezTermBackend:
         job = foreground_job(self._processes.get(pane.tty.removeprefix("/dev/"), []))
         if job is None:
             return None
-        return {"job_pid": job.pid, "job_name": job.name, "process_title": job.name, "command_line": job.args}[field]
+        job_name = wezterm_cli.command_job_name(job.args) or job.name
+        return {"job_pid": job.pid, "job_name": job_name, "process_title": job.name, "command_line": job.args}[field]
 
     async def screen(self, sid):
         out = await self._cli("get-text", "--pane-id", str(self._pane(sid).pane_id))

@@ -21,7 +21,7 @@ from agent_hover import quota_tee, states
 QUOTA_DIR = states.HOME / "quota"
 STATUS_DIR = states.HOME / "status"  # <agent>-<session>.json: model, effort, context (quota_tee.py)
 STATUS_KEEP_S = 7 * 86400
-CORALLINE = Path.home() / ".claude" / "coralline"
+CORALLINE = states.real_home() / ".claude" / "coralline"
 
 
 def _load(agent, account=None):

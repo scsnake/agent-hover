@@ -2,14 +2,21 @@
 own session files, and measure CPU and memory. The Mac daemon and the remote tmux watcher
 (tmux_watch.py) both use them.
 """
+import ctypes
+import errno
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from agent_hover import states
+
+
+def _real_home():
+    return states.real_home()
 
 
 def clean_name(name):
@@ -25,7 +32,7 @@ PLACEHOLDER_NAMES = {"", "Chat"}
 
 AGENTS = ["claude", "codex", "agy"]  # plus config.json "agents": {"extra": [...]}
 # Claude Code keeps one file per running process: {"pid", "sessionId", "cwd", "status", ...}.
-CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"
+CLAUDE_SESSIONS = _real_home() / ".claude" / "sessions"
 # "shell": Claude Code 2.1.336 writes it in place of "idle" while a shell command runs (seen in a turn).
 CLAUDE_STATUS = {"busy": states.WORKING, "shell": states.WORKING, "idle": states.IDLE, "waiting": states.WAITING}
 CLAUDE_SETTLE_S = 1.5  # a newer status file waits this long for its hook event before it counts
@@ -106,11 +113,101 @@ def running_claude():
     return out
 
 
-CODEX_PIDS = {}  # Codex process ID -> its main session file, found once with lsof
+CODEX_PIDS = {}  # Codex process ID -> its main session file (bounded TTL + live-PID pruned)
+_CODEX_PID_TS = {}
+_AGY_PID_TS = {}
+PID_CACHE_TTL_S = 10.0
+
+_PROC_PIDLISTFDS = 1
+_PROX_FDTYPE_VNODE = 1
+_PROC_PIDFDVNODEPATHINFO = 2
+_VNODE_PATHINFO_SIZE = 1200  # sizeof(struct vnode_fdinfowithpath) on 64-bit Darwin
+_VIP_PATH_OFFSET = 176       # offsetof(struct vnode_fdinfowithpath, pvip.vip_path)
+
+
+class _ProcFdInfo(ctypes.Structure):
+    _fields_ = [("proc_fd", ctypes.c_int32), ("proc_fdtype", ctypes.c_uint32)]
+
+
+def _init_libproc():
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidfdinfo.restype = ctypes.c_int
+        return lib
+    except (OSError, AttributeError):
+        return None
+
+
+_LIBPROC = _init_libproc()
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as e:
+        return e.errno == errno.EPERM
+
+
+def prune_pid_caches(live_pids=None, now=None):
+    """Drop dead PIDs and expired entries from CODEX_PIDS and AGY_PIDS so recycled PIDs and
+    in-place conversation switches never stick on stale session files."""
+    now = time.time() if now is None else now
+    for cache, ts_map in ((CODEX_PIDS, _CODEX_PID_TS), (AGY_PIDS, _AGY_PID_TS)):
+        for p in list(cache):
+            alive = (p in live_pids) if live_pids is not None else _pid_alive(p)
+            ts = ts_map.get(p)
+            if not alive or (ts is not None and now - ts >= PID_CACHE_TTL_S):
+                cache.pop(p, None)
+                ts_map.pop(p, None)
+            elif ts is None:
+                ts_map[p] = now
+        for p in list(ts_map):
+            if p not in cache:
+                ts_map.pop(p, None)
+
+
+def _darwin_open_files(pid):
+    """Paths of vnode file descriptors open in `pid` via XNU libproc (zero subprocesses, immune
+    to dead SMB/NAS mounts that wedge `lsof`)."""
+    pid = int(pid)
+    if pid <= 0 or _LIBPROC is None:
+        return []
+    fd_size = ctypes.sizeof(_ProcFdInfo)
+    byte_size = _LIBPROC.proc_pidinfo(pid, _PROC_PIDLISTFDS, 0, None, 0)
+    if byte_size <= 0:
+        return []
+    count = (byte_size // fd_size) + 64
+    fds = (_ProcFdInfo * count)()
+    got = _LIBPROC.proc_pidinfo(pid, _PROC_PIDLISTFDS, 0, ctypes.byref(fds), ctypes.sizeof(fds))
+    if got <= 0:
+        return []
+    vbuf = ctypes.create_string_buffer(_VNODE_PATHINFO_SIZE)
+    paths = []
+    for i in range(got // fd_size):
+        if fds[i].proc_fdtype != _PROX_FDTYPE_VNODE:
+            continue
+        r = _LIBPROC.proc_pidfdinfo(pid, fds[i].proc_fd, _PROC_PIDFDVNODEPATHINFO, vbuf, _VNODE_PATHINFO_SIZE)
+        if r > _VIP_PATH_OFFSET:
+            raw = vbuf.raw[_VIP_PATH_OFFSET:_VNODE_PATHINFO_SIZE].split(b"\x00", 1)[0]
+            if raw:
+                paths.append(raw.decode("utf-8", "replace"))
+    return paths
 
 
 def open_files(pid):
-    """Paths of the files a process keeps open: /proc on Linux, lsof on macOS."""
+    """Paths of the files a process keeps open: /proc on Linux, libproc on macOS, lsof fallback."""
     fd_dir = Path(f"/proc/{int(pid)}/fd")
     if fd_dir.is_dir():
         paths = []
@@ -123,8 +220,10 @@ def open_files(pid):
         except OSError:
             pass
         return paths
+    if sys.platform == "darwin" and _LIBPROC is not None:
+        return _darwin_open_files(pid)
     try:
-        out = subprocess.run(["lsof", "-p", str(int(pid)), "-Fn"], capture_output=True, text=True,
+        out = subprocess.run(["lsof", "-b", "-p", str(int(pid)), "-Fn"], capture_output=True, text=True,
                              timeout=5).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
         out = ""
@@ -134,8 +233,14 @@ def open_files(pid):
 def codex_main_rollout(pid):
     """The session file of a running Codex process's main thread (it keeps its session files
     open; sub-agent threads have their own, marked "thread_source":"subagent"), or None."""
+    now = time.time()
+    prune_pid_caches(now=now)
     if pid in CODEX_PIDS:
-        return CODEX_PIDS[pid]
+        cached = CODEX_PIDS[pid]
+        if cached and Path(cached).is_file():
+            return cached
+        CODEX_PIDS.pop(pid, None)
+        _CODEX_PID_TS.pop(pid, None)
     found = None
     try:
         paths = open_files(pid)
@@ -149,6 +254,7 @@ def codex_main_rollout(pid):
                 break
     if found:  # none yet (a new Codex may not have written its file): look again next scan
         CODEX_PIDS[pid] = found
+        _CODEX_PID_TS[pid] = now
     return found
 
 
@@ -283,13 +389,15 @@ def tree_usage(table, root, children=None):
 
 
 
-AGY_PIDS = {}  # agy process ID -> (conversation ID, .gemini/antigravity-cli Path), found once with lsof
+AGY_PIDS = {}  # agy process ID -> (conversation ID, .gemini/antigravity-cli Path), bounded TTL + live-PID pruned
 AGY_LOCK_RE = re.compile(r"^(.+?/\.gemini/antigravity-cli)/presence/([0-9a-fA-F-]{36})\.lock$")
 
 
 def agy_process_info(pid):
     """(conversation ID, .gemini/antigravity-cli Path) of a running agy CLI from its open
     presence/<conversation ID>.lock file, or (None, None)."""
+    now = time.time()
+    prune_pid_caches(now=now)
     if pid in AGY_PIDS:
         cached = AGY_PIDS[pid]
         return cached if isinstance(cached, tuple) else (cached, None)
@@ -307,6 +415,7 @@ def agy_process_info(pid):
         found = None
     if found:
         AGY_PIDS[pid] = found
+        _AGY_PID_TS[pid] = now
     return found or (None, None)
 
 
@@ -315,8 +424,24 @@ def agy_conversation(pid):
     return agy_process_info(pid)[0]
 
 
-AGY_SUMMARIES = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+AGY_SUMMARIES = _real_home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+AGY_PROFILES = _real_home() / ".local" / "share" / "agy-profiles"
 AGY_TRANSCRIPT_ROOT_RE = re.compile(r"^(.+?)/brain/[0-9a-fA-F-]{36}/")
+
+
+def agy_profile_dirs():
+    """Existing .gemini/antigravity-cli folders under ~/.local/share/agy-profiles/*."""
+    if not AGY_PROFILES.is_dir():
+        return []
+    out = []
+    try:
+        for p in sorted(AGY_PROFILES.iterdir()):
+            d = p / ".gemini" / "antigravity-cli"
+            if d.is_dir():
+                out.append(d)
+    except OSError:
+        pass
+    return out
 
 
 def agy_dir_from_transcript(transcript):
@@ -396,10 +521,20 @@ def claude_titles(session_ids=None):
 
 
 def agy_uses_vim(roots=()):
-    """True if agy's settings.json enables Vim editor mode (profile roots checked first)."""
-    dirs = _unique_paths(None, [*_agy_extra_dirs(roots), AGY_SUMMARIES.parent])
-    for d in dirs:
-        cfg = d / "settings.json"
+    """True if agy's settings.json enables Vim editor mode for the target session's active profile.
+
+    Consults ONLY the target session's explicit profile `roots` when known (never unrelated
+    profiles in `agy_profile_dirs()` or another HOME), falling back only to default HOME
+    `AGY_SUMMARIES.parent` when `roots` is empty.
+    """
+    extra = _agy_extra_dirs(roots)
+    base_dirs = extra if extra else [AGY_SUMMARIES.parent]
+    candidates = []
+    for d in _unique_paths(None, base_dirs):
+        candidates.append(d / "settings.json")
+        if d.parent.name == ".gemini":
+            candidates.append(d.parent / "settings.json")
+    for cfg in candidates:
         if not cfg.is_file():
             continue
         try:
@@ -418,7 +553,9 @@ def agy_titles(conversations, roots=()):
     ids = [c for c in conversations if c and states.UUID_RE.fullmatch(c)]
     if not ids:
         return {}
-    dbs = [p for p in _unique_paths(None, [*(d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)), AGY_SUMMARIES])
+    dbs = [p for p in _unique_paths(None, [*(d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)),
+                                           AGY_SUMMARIES,
+                                           *(d / "conversation_summaries.db" for d in agy_profile_dirs())])
            if p.exists()]
     if not dbs:
         return {}
@@ -447,7 +584,9 @@ def agy_tree(roots=()):
     """conversation ID -> (parent ID or "", status) for all agy conversations (session profile
     roots first, then default HOME), read-only. A sub-agent has its own conversation, with
     the main one as parent. {} on error."""
-    dbs = [p for p in _unique_paths(None, [*(d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)), AGY_SUMMARIES])
+    dbs = [p for p in _unique_paths(None, [*(d / "conversation_summaries.db" for d in _agy_extra_dirs(roots)),
+                                           AGY_SUMMARIES,
+                                           *(d / "conversation_summaries.db" for d in agy_profile_dirs())])
            if p.exists()]
     if not dbs:
         return {}
@@ -496,7 +635,7 @@ def agy_idle(root, tree=None):
     return tree.get(root, ("", ""))[1] == "CASCADE_RUN_STATUS_IDLE" and agy_running_family(root, tree) == [root]
 
 
-AGY_BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+AGY_BRAIN = _real_home() / ".gemini" / "antigravity-cli" / "brain"
 
 
 def agy_first_prompt(conversation, limit=40, roots=()):
@@ -504,7 +643,8 @@ def agy_first_prompt(conversation, limit=40, roots=()):
     row name until agy has made its own title. None if not found."""
     if not conversation or not states.UUID_RE.fullmatch(conversation):
         return None
-    brains = _unique_paths(AGY_BRAIN, [d / "brain" for d in _agy_extra_dirs(roots)])
+    brains = _unique_paths(AGY_BRAIN, [*(d / "brain" for d in _agy_extra_dirs(roots)),
+                                       *(d / "brain" for d in agy_profile_dirs())])
     for brain in brains:
         path = brain / conversation / ".system_generated" / "logs" / "transcript.jsonl"
         try:
@@ -524,7 +664,7 @@ def agy_first_prompt(conversation, limit=40, roots=()):
     return None
 
 
-AGY_CONVERSATIONS = Path.home() / ".gemini" / "antigravity-cli" / "conversations"
+AGY_CONVERSATIONS = _real_home() / ".gemini" / "antigravity-cli" / "conversations"
 AGY_STEP_WAITING = 9  # CORTEX_STEP_STATUS_WAITING (enum in agy's protobuf descriptor): asks the person
 
 
@@ -534,7 +674,8 @@ def agy_waiting_step(conversation, roots=()):
     WAITING, and the step's data holds the tool call as JSON. Read-only."""
     if not conversation or not states.UUID_RE.fullmatch(conversation):
         return None
-    conv_dirs = _unique_paths(AGY_CONVERSATIONS, [d / "conversations" for d in _agy_extra_dirs(roots)])
+    conv_dirs = _unique_paths(AGY_CONVERSATIONS, [*(d / "conversations" for d in _agy_extra_dirs(roots)),
+                                                  *(d / "conversations" for d in agy_profile_dirs())])
     path = next((d / f"{conversation}.db" for d in conv_dirs if (d / f"{conversation}.db").exists()), None)
     if path is None:
         return None
@@ -607,11 +748,6 @@ def codex_turn_update(rec, path, now):
     if detail == "usage limit":
         new["resets_at"] = states.codex_resets_at(path)
     return new
-
-
-def _real_home():
-    real = os.environ.get("AGY_PROFILE_REAL_HOME")
-    return Path(real) if real and Path(real).is_dir() else Path.home()
 
 
 CODEX_SESSION_INDEX = _real_home() / ".codex" / "session_index.jsonl"

@@ -60,8 +60,8 @@ def test_trust_comes_only_from_the_config(monkeypatch):
     assert check({"trusted": "tailscale"}, connect=["ssh", "other"]) is False
     for bad in ("yes", 1, "true", ["tailscale"], None):
         assert check({}, trusted=bad) is False
-    assert check({}, trusted=True, os="windows") is False
-    assert windows_host.WindowsHost.can_act is False
+    assert check({}, trusted=True, os="windows") is True
+    assert windows_host.WindowsHost.can_act is True
 
 
 def test_lead_for_names_the_lead_as_the_other_device_does():
@@ -799,3 +799,61 @@ def test_panel_rows_say_if_the_host_is_trusted():
     assert rows()[0]["bus_ok"] is True  # from the host, not from this Mac
     h.check_trust()
     assert rows()[0]["trusted"] is True and rows()[0]["agent_session"] == SID_A
+
+
+def test_program_supports_env_trampoline_and_direct_python_shebangs(tmp_path):
+    """Test all 3 remote `bus` shebang styles (env python3, /bin/sh trampoline with spaces + uv fallback, direct)."""
+    h = _Shell(tmp_path, [_BOSS])
+    req = {"action": "bus_team", "node": "boss", "agent": "claude", "native_id": "c-9", "team_name": "Alpha"}
+    space_dir = tmp_path / "venv with spaces" / "bin"
+    space_dir.mkdir(parents=True)
+    spaced_py = space_dir / "python3"
+    spaced_py.write_text(h.py.read_text())
+    spaced_py.chmod(0o755)
+
+    # 1) Direct `#! /path/with spaces/python3` (with leading space and CRLF).
+    h.bus.write_bytes(f"#! {spaced_py}\r\n".encode())
+    h.bus.chmod(0o755)
+    assert trusted.run_action(h.host, req) == (True, "")
+
+    # 2) `#!/usr/bin/env python3` (and `#!/usr/bin/env -S python3`) with `python3` on remote PATH.
+    env_host = remote.Host({"name": "gpu", "trusted": True, "connect": [
+        "env", f"HOME={h.home}", f"AGENT_BUS_DIR={tmp_path}",
+        f"PATH={space_dir}:/usr/bin:/bin", "sh", "-c"]}, log=lambda kind, **kw: None)
+    for shebang in ("#!/usr/bin/env python3\n", "#!/usr/bin/env -S python3\n"):
+        h.bus.write_text(shebang)
+        h.bus.chmod(0o755)
+        assert trusted.run_action(env_host, req) == (True, "")
+
+    # 3a) `#!/bin/sh` pip/uv trampoline pointing to a venv path with spaces.
+    h.bus.write_text(f"#!/bin/sh\n'''exec' \"{spaced_py}\" \"$0\" \"$@\"\n' '''\n")
+    h.bus.chmod(0o755)
+    assert trusted.run_action(h.host, req) == (True, "")
+
+    # 3b) Generic `#!/bin/sh` wrapper with no inline python path -> falls back to ~/.local/share/uv/tools/agent-bus/bin/python3.
+    uv_py = h.home / ".local" / "share" / "uv" / "tools" / "agent-bus" / "bin" / "python3"
+    uv_py.parent.mkdir(parents=True)
+    uv_py.write_text(h.py.read_text())
+    uv_py.chmod(0o755)
+    h.bus.write_text("#!/bin/sh\necho wrapper\n")
+    h.bus.chmod(0o755)
+    assert trusted.run_action(h.host, req) == (True, "")
+    assert len(h.ran()) == 5
+
+
+def test_close_script_rejects_leading_dash_and_agy_close_enforces_last(far):
+    base = {"agent": "claude", "agent_session": SID_A, "pane": "%1", "session_pid": 101,
+            "pane_pid": "100", "tmux_pid": "99"}
+    for bad_sid in ("-q", "--help", "-e", "-f/etc/passwd", "", "a b", "a;b"):
+        assert trusted.close_script({**base, "agent_session": bad_sid}) is None
+    script = trusted.close_script(base)
+    assert script is not None and f"grep -Fq -- {SID_A}" in script
+
+    # Remote agy close enforces `last` timestamp guard when `last` is provided.
+    b, gpu = far()
+    gpu.rows["tmux-1-1"].update(agent="agy", state="idle", screen_read=True, since=50.0)
+    close_stale = {"action": "close", "session": "gpu:tmux-1-1", "agent": "agy", "agent_session": SID_A, "last": 20.0}
+    b.run(close_stale)
+    assert not gpu.killed and "ran again since the list" in b.notes[-1]
+    b.run({**close_stale, "last": 50.0})
+    assert gpu.killed == ["%1"]

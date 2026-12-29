@@ -87,10 +87,13 @@ def test_powershell_reads_the_script_up_to_the_end_line(monkeypatch):
     and give up by itself before the Mac does (it cannot stop a process on the PC)."""
     ran = answers(monkeypatch, windows_scan(session(10, 0)), linux_scan((1, "x")))
     assert host().scan(NOW)
-    (command, script), (_, wsl_script) = ran
-    lines = script.splitlines()
+    (command, script), (wsl_cmd, wsl_script) = ran
+    lines, wsl_lines = script.splitlines(), wsl_script.splitlines()
     assert command == windows_host.POWERSHELL and lines[-1] == windows_host.END_LINE
-    assert lines.count(windows_host.END_LINE) == 1 and windows_host.END_LINE not in wsl_script
+    assert lines.count(windows_host.END_LINE) == 1
+    assert wsl_cmd == windows_host.wsl_command("Ubuntu-24.04") and wsl_lines[-1] == windows_host.END_LINE
+    assert wsl_lines.count(windows_host.END_LINE) == 1
+    assert "%" not in wsl_cmd and wsl_cmd.count('"') == 2 and wsl_cmd.endswith('"')
     cmd = windows_host.POWERSHELL
     assert f"$l -eq '{windows_host.END_LINE}'" in cmd and "[Console]::In." not in cmd and "ReadToEnd" not in cmd
     assert f"AddSeconds({windows_host.READ_S})" in cmd and windows_host.READ_S < 30  # the Mac waits 30 s
@@ -108,7 +111,7 @@ def test_session_in_a_pane_and_outside(monkeypatch):
     assert (tmux["name"], tmux["state"], tmux["pane"], tmux["tmux_session"], tmux["window"]) == (
         "Fix the loader", states.WAITING, "%2", "main", "2")
     assert out["since"] == NOW - 5 and out["mem_mb"] == 200 and out["agent_session"] == SIDS[0]
-    assert [c for c, _ in ran] == [windows_host.POWERSHELL, "wsl.exe -d Ubuntu-24.04 -- sh"]
+    assert [c for c, _ in ran] == [windows_host.POWERSHELL, windows_host.wsl_command("Ubuntu-24.04")]
 
 
 @pytest.mark.parametrize("title, source, name", [
@@ -172,7 +175,7 @@ def test_cpu_from_two_scans(monkeypatch):
 def test_attach_command():
     h = host()
     assert h.attach_command({"pane": "%2", "window": "2", "tmux_session": "main"}) == (
-        "ssh -t office 'wsl.exe -d Ubuntu-24.04 -- tmux attach -t %2'")
+        'ssh -t office \'wsl.exe -d Ubuntu-24.04 -- sh -c "tmux attach -t %2 \\; select-window -t %2 \\; select-pane -t %2"\'')
     assert h.attach_command({"pane": ""}) is None and host(wsl=None).attach is None
 
 
@@ -307,3 +310,44 @@ def test_bus_script_fits_powershell():
     assert remote.BUS_PY.isascii() and not re.search(r"^\s*'@", remote.BUS_PY, re.M)
     assert "mode=ro" in remote.BUS_PY and remote.BUS_PY in windows_host.collect_script()
     compile(remote.BUS_PY, "BUS_PY", "exec")
+
+
+def test_wsl_reader_exits_at_end_line_without_stdin_eof_and_times_out():
+    """Simulates Win32-OpenSSH dropping stdin EOF: WSL reader must finish as soon as END_LINE arrives,
+    run the script with stdin detached (/dev/null), and time out cleanly when END_LINE never arrives."""
+    import time
+
+    reader = windows_host.wsl_reader_script(read_s=1)
+    # 1) Open stdin pipe (never closed): script runs and exits immediately upon END_LINE.
+    proc = subprocess.Popen(["/bin/sh", "-c", reader],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        t0 = time.monotonic()
+        payload = f'x="a   b * ?"; printf "%s\\n" "$x"\ncat\n{windows_host.END_LINE}\n'
+        proc.stdin.write(payload.encode())
+        proc.stdin.flush()
+        # Deliberately keep proc.stdin open: both the reader and `cat` (stdin=/dev/null) must finish at once.
+        out = proc.stdout.read()
+        rc = proc.wait(timeout=3)
+        assert rc == 0 and out == b"a   b * ?\n" and (time.monotonic() - t0) < 1.0
+    finally:
+        proc.stdin.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    # 2) Missing END_LINE with open stdin pipe: times out with code 3 without running partial commands.
+    proc2 = subprocess.Popen(["/bin/sh", "-c", reader],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc2.stdin.write(b"echo NEVER_RUN\n")
+        proc2.stdin.flush()
+        out2 = proc2.stdout.read()
+        err2 = proc2.stderr.read()
+        rc2 = proc2.wait(timeout=4)
+        assert rc2 == 3 and out2 == b"" and b"no end line" in err2
+    finally:
+        proc2.stdin.close()
+        if proc2.poll() is None:
+            proc2.kill()
+            proc2.wait()

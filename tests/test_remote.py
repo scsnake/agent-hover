@@ -69,7 +69,8 @@ def test_ssh_options_only_when_not_set():
     # The attach command comes from the person's own connect command, without the added options.
     assert h.attach == "ssh -o ConnectTimeout=20 -t gpu " + shlex.quote(remote.ATTACH_TMUX)
     (plain,) = remote.load_hosts({"remote": {"hosts": [{"name": "w", "connect": ["ssh", "w"], "share_connection": False}]}})
-    assert "ControlMaster" not in " ".join(plain.connect)
+    plain_opts = " ".join(plain.connect)
+    assert "ControlMaster=auto" not in plain_opts and "ControlMaster=no" in plain_opts and "ControlPath=none" in plain_opts
     (other,) = remote.load_hosts({"remote": {"hosts": [{"name": "t", "connect": ["et", "t"]}]}})
     assert other.connect == ["et", "t"] and other.attach is None
 

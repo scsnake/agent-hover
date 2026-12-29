@@ -8,15 +8,19 @@ On SIGTERM / SIGINT it unburies every session it buried.
 """
 import argparse
 import asyncio
+import contextlib
 import ctypes
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -28,7 +32,10 @@ from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_p
                                tree_usage, with_agy_session, with_claude_session, with_codex_session)
 from agent_hover.backends import iterm2_backend
 from agent_hover.backends.iterm2_backend import ITerm2Backend, connection_closed, iterm2_api_enabled, iterm2_connectable  # noqa: F401
+from agent_hover.backends.wezterm_backend import WezTermBackend, WezTermError
 from agent_hover.rules import Config, Tab, decide
+
+_ORIG_RUN_UNTIL_COMPLETE = iterm2_backend.run_until_complete
 
 TICK_S = 1.0
 NAME_REFRESH_S = 1.5
@@ -45,6 +52,12 @@ REPO = Path(__file__).resolve().parent.parent
 SLOW_TICK_S = 0.5
 TYPING_QUIET_S = 3.0  # automatic unbury waits until no key was pressed for this long  # log a "slow_tick" line when one tick (without the wait) takes longer
 REQUEST_DIR = states.HOME / "requests"
+REQUEST_SOCK = states.HOME / "requests.sock"
+_ORIG_REQUEST_SOCK = REQUEST_SOCK
+SOL_LOCAL = 0
+LOCAL_PEERPID = 0x002  # macOS <sys/un.h>: kernel-verified PID of AF_UNIX peer
+MAX_IPC_LINE_BYTES = 65536
+SAFE_FILE_ACTIONS = frozenset({"raise", "peek", "pin", "unpin", "hide", "reopen_dismiss", "dismiss_reopen"})
 PANEL_FILE = states.HOME / "panel.json"
 PEEK_FILE = states.HOME / "peek.json"  # last screen lines of one tab, for the panel's hover preview
 PINS_FILE = states.HOME / "pins.json"  # tabs pinned in the panel: never parked (marks.py)
@@ -56,15 +69,36 @@ SUBAGENT_SCAN_S = 5.0  # running subagents keep a tab working: local files only
 AGENT_GONE_S = 60.0  # a hook record with no agent in its tab this long: the agent quit without SessionEnd
 
 
-def notify(title, text):
+def notify(title, text, timeout=5.0):
     """A macOS notification through osascript (local; the first one may ask to allow
-    notifications for Script Editor in System Settings)."""
+    notifications for Script Editor in System Settings). Non-blocking, reaped, 5 s deadline."""
     script = f"display notification {json.dumps(text, ensure_ascii=False)} with title {json.dumps(title, ensure_ascii=False)}"
-    try:
-        subprocess.Popen(["osascript", "-e", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        pass
+
+    def _run():
+        try:
+            proc = subprocess.Popen(
+                ["osascript", "-e", script],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait()
+            except OSError:
+                pass
+
+    threading.Thread(target=_run, name="agent-hover-notify", daemon=True).start()
 
 
 def agy_waiting_update(rec, step, asker, root, status, idle, now):
@@ -169,12 +203,12 @@ async def seed_agents(term, known, checked):
             checked[sid] = key
             agent = detect_agent(await term.get(sid, "process_title"),
                                  await term.get(sid, "command_line"))
-            ended_long = rec.get("state") == states.ENDED and now - rec.get("ts", now) > ENDED_GRACE_S
+            ended_long = rec.get("state") == states.ENDED and now - _num_ts(rec.get("ts"), now) > ENDED_GRACE_S
             if not agent and rec.get("state") != states.ENDED:
                 # No agent in the tab, but the record says one runs: it quit with no
                 # SessionEnd (crash, kill). After AGENT_GONE_S, mark the record ended.
                 # A Codex SessionEnd from its app-server kept the state: end it now.
-                if now - rec.get("ts", now) > AGENT_GONE_S or rec.get("event") == "SessionEnd":
+                if now - _num_ts(rec.get("ts"), now) > AGENT_GONE_S or rec.get("event") == "SessionEnd":
                     if (states.read_state(sid) or {}).get("ts") == rec.get("ts"):
                         states.write_state(sid, {**rec, "state": states.ENDED, "ts": now,
                                                  "event": "agent_gone", "detail": ""})
@@ -314,7 +348,7 @@ def tab_order(win_ids, places, ours):
     out = {}
 
     def when(e):
-        return e[1].get("ts") if isinstance(e[1].get("ts"), (int, float)) else 0
+        return _num_ts(e[1].get("ts") if isinstance(e[1], dict) else None, 0.0)
 
     for sid, info in sorted(((s, i) for s, i in ours.items() if s not in places), key=when, reverse=True):
         w = info.get("window")
@@ -347,6 +381,62 @@ def remote_order(host_rank, rows):
     return {k: [REMOTE_RANK + host_rank, i] for i, k in enumerate(keys)}
 
 
+def _is_finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _num_ts(v, default=0.0):
+    return float(v) if _is_finite_num(v) else default
+
+
+def _sanitize_json(value):
+    """Recursively replace NaN and +/-Infinity floats with None so strict JSON encoding succeeds."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
+
+
+def _dumps_json(value, **kw):
+    return json.dumps(_sanitize_json(value), allow_nan=False, **kw)
+
+
+def _clean_row_order(order):
+    if not isinstance(order, (list, tuple)):
+        return None
+    return [x if _is_finite_num(x) else 0 for x in order]
+
+
+PANEL_STALE_S = 5.0   # matches AgentHoverPanel.swift Controller.staleSeconds
+PANEL_REWRITE_S = 30.0  # full atomic rewrite interval when non-ts content is unchanged
+_panel_write_cache: dict[str, tuple[str, float]] = {}  # str(path) -> (canonical_no_ts, last_write_ts)
+_legacy_panel_cache: tuple[float, bool] = (-1.0, False)
+_buried_write_cache: dict[str, str] = {}
+
+
+def _panel_rewrite_interval(now: float) -> float:
+    """Compatibility guard: if a pre-upgrade live Swift panel binary is running (`panel.pid` exists
+    in `states.HOME` and `AgentHoverPanel.swift` is newer than `.build/agent-hover-panel`), rewrite
+    within `PANEL_STALE_S * 0.6` (3 s) so even the un-upgraded binary never flashes 'daemon off'."""
+    global _legacy_panel_cache
+    if not (states.HOME / "panel.pid").is_file():
+        return PANEL_REWRITE_S
+    checked_at, is_legacy = _legacy_panel_cache
+    if checked_at >= 0 and (now - checked_at) < 10.0:
+        return PANEL_STALE_S * 0.6 if is_legacy else PANEL_REWRITE_S
+    bin_file = REPO / ".build" / "agent-hover-panel"
+    src_file = REPO / "panel" / "AgentHoverPanel.swift"
+    try:
+        is_legacy = bin_file.is_file() and src_file.is_file() and src_file.stat().st_mtime > bin_file.stat().st_mtime
+    except OSError:
+        is_legacy = False
+    _legacy_panel_cache = (now, is_legacy)
+    return PANEL_STALE_S * 0.6 if is_legacy else PANEL_REWRITE_S
+
+
 def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_leads=None, bus_lead_bindings=None,
                 bus_team_names=None, bus_available=None, bus_remote=None, bus_notice=None, bus_root=None,
                 bus_host_leads=None):
@@ -355,41 +445,390 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
     sessions open before a restart, for the panel's reopen line (reopen.Offer.panel). asleep:
     sleeps.Sleeps.asleep; each row gets asleep_s, the time the Mac slept since its last event,
     which the panel leaves out of the idle time that folds a row. bus_root: the agent-bus folder that
-    the bus data came from; the panel gives it back with a file send (bus.send_files)."""
+    the bus data came from; the panel gives it back with a file send (bus.send_files).
+
+    When the canonical JSON excluding `"ts"` is unchanged and `PANEL_FILE` exists within
+    `_panel_rewrite_interval(now)`, updates `PANEL_FILE` mtime via `os.utime` instead of rewriting."""
+    now = time.time()
+    for r in rows:
+        if "order" in r and r["order"] is not None:
+            r["order"] = _clean_row_order(r["order"])
+        if not _is_finite_num(r.get("since")):
+            r["since"] = now
     bus.group_rows(rows)
     rows.sort(key=lambda r: (r.get("order") or [REMOTE_RANK * 2], r.get("name") or ""))  # no order: older callers
     if asleep is not None:
-        now = time.time()
         for r in rows:
-            r["asleep_s"] = round(asleep(r.get("last") or r["since"], now))
+            when = r.get("last") if _is_finite_num(r.get("last")) else r.get("since")
+            dur = asleep(when, now) if _is_finite_num(when) else 0.0
+            r["asleep_s"] = round(dur) if _is_finite_num(dur) else 0
     states.HOME.mkdir(parents=True, exist_ok=True)
-    tmp = PANEL_FILE.with_suffix(".tmp")
-    payload = {"ts": time.time(), "apply": apply, "update": update, "rows": rows, "reopen": reopen_offer}
+    body = {"apply": apply, "update": update, "rows": rows, "reopen": reopen_offer}
     if bus_leads is not None:
-        payload["bus_leads"] = list(bus_leads)
+        body["bus_leads"] = list(bus_leads)
     if bus_lead_bindings is not None:
-        payload["bus_lead_bindings"] = dict(bus_lead_bindings)
+        body["bus_lead_bindings"] = dict(bus_lead_bindings)
     if bus_host_leads is not None:
-        payload["bus_host_leads"] = list(bus_host_leads)
+        body["bus_host_leads"] = list(bus_host_leads)
     if bus_team_names is not None:
-        payload["bus_team_names"] = dict(bus_team_names)
+        body["bus_team_names"] = dict(bus_team_names)
     if bus_available is not None:
-        payload["bus_available"] = bool(bus_available)
+        body["bus_available"] = bool(bus_available)
     if bus_root:
-        payload["bus_root"] = bus_root
+        body["bus_root"] = bus_root
     if bus_remote:
-        payload["bus_remote"] = list(bus_remote)
-    if isinstance(bus_notice, dict) and time.time() - bus_notice.get("ts", 0) < 6.0:
-        payload["bus_notice"] = dict(bus_notice)
-    tmp.write_text(json.dumps(payload))
-    tmp.replace(PANEL_FILE)
+        body["bus_remote"] = list(bus_remote)
+    if isinstance(bus_notice, dict) and _is_finite_num(bus_notice.get("ts")) and now - bus_notice["ts"] < 6.0:
+        body["bus_notice"] = dict(bus_notice)
+    canonical = _dumps_json(body, sort_keys=True)
+    key = str(PANEL_FILE)
+    cached = _panel_write_cache.get(key)
+    rewrite_s = _panel_rewrite_interval(now)
+    if cached is not None and cached[0] == canonical and 0 <= now - cached[1] < rewrite_s and PANEL_FILE.exists():
+        try:
+            os.utime(PANEL_FILE, None)
+            return False
+        except OSError:
+            pass
+    payload = {"ts": now, **body}
+    tmp = PANEL_FILE.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(_dumps_json(payload))
+    os.replace(tmp, PANEL_FILE)
+    _panel_write_cache[key] = (canonical, now)
+    return True
 
 
 def pending_requests():
+    """Fast `os.scandir` check: 1 directory read when empty with 0 regex/Path allocations."""
     try:
-        return sorted(REQUEST_DIR.glob("*.json"))
+        with os.scandir(REQUEST_DIR) as it:
+            names = [e.name for e in it if e.name.endswith(".json") and not e.name.startswith(".")]
     except OSError:
         return []
+    if not names:
+        return []
+    names.sort()
+    return [REQUEST_DIR / name for name in names]
+
+
+def _active_request_sock_path() -> Path:
+    return REQUEST_SOCK if REQUEST_SOCK != _ORIG_REQUEST_SOCK else (states.HOME / "requests.sock")
+
+
+def _socket_peer_pid(sock) -> int | None:
+    """Return kernel-verified peer PID of a connected `AF_UNIX` socket (`LOCAL_PEERPID` on macOS)."""
+    if sock is None:
+        return None
+    try:
+        if sys.platform == "darwin":
+            raw = sock.getsockopt(SOL_LOCAL, LOCAL_PEERPID, 4)
+            pid = int.from_bytes(raw[:4], sys.byteorder)
+            return pid if pid > 0 else None
+        so_peercred = getattr(socket, "SO_PEERCRED", None)
+        if so_peercred is not None:
+            raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12)
+            pid = int.from_bytes(raw[:4], sys.byteorder, signed=True)
+            return pid if pid > 0 else None
+    except OSError:
+        return None
+    return None
+
+
+def _trusted_panel_pid() -> int | None:
+    try:
+        raw = (states.HOME / "panel.pid").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+_PROC_PIDPATHINFO_MAXSIZE = 4096
+_LIBPROC = None
+
+
+def _proc_pidpath(pid: int) -> str | None:
+    """Return kernel-verified executable image path of `pid` (`libproc.proc_pidpath` on macOS, `/proc/<pid>/exe` on Linux).
+    Immune to user-controlled `argv[0]` (`exec -a`) spoofing."""
+    global _LIBPROC
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        try:
+            if _LIBPROC is None:
+                lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+                lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+                lib.proc_pidpath.restype = ctypes.c_int
+                _LIBPROC = lib
+            buf = ctypes.create_string_buffer(_PROC_PIDPATHINFO_MAXSIZE)
+            ret = _LIBPROC.proc_pidpath(pid, buf, _PROC_PIDPATHINFO_MAXSIZE)
+            if ret <= 0:
+                return None
+            return os.fsdecode(buf.raw[:ret])
+        except Exception:  # noqa: BLE001
+            return None
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+
+
+def _ps_process_tree() -> dict[int, tuple[int, str]] | None:
+    """Return `{pid: (ppid, args_str)}` for all processes via one `ps` call, or None on error/timeout.
+    Reads setuid-root intermediate ancestors (such as `/usr/bin/login` in iTerm2) and PID 1 (`launchd`)
+    where non-root `sysctl(KERN_PROCARGS2)` returns EPERM."""
+    try:
+        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,args="],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    tree: dict[int, tuple[int, str]] = {}
+    for line in r.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2].strip():
+            tree[int(parts[0])] = (int(parts[1]), parts[2].strip())
+    return tree or None
+
+
+def _argv_is_agent(argv: list[str] | None) -> bool:
+    if not argv:
+        return False
+    if any(commands.agent_index(ag, argv) is not None for ag in ("claude", "codex", "agy")):
+        return True
+    prog = Path(argv[0]).name.lower()
+    if prog in ("claude", "codex", "agy", "antigravity"):
+        return True
+    if prog in ("node", "nodejs", "bun") and len(argv) > 1:
+        if Path(argv[1]).stem.lower() in ("claude", "codex", "agy"):
+            return True
+    return False
+
+
+def _split_ps_args(args_str: str) -> list[str]:
+    try:
+        words = shlex.split(args_str)
+    except ValueError:
+        words = args_str.split()
+    return words
+
+
+def peer_is_agent_process(
+    peer_pid: int | None,
+    *,
+    parent_pids_fn=None,
+    argv_fn=commands.process_argv,
+    ps_tree_fn=_ps_process_tree,
+    pidpath_fn=_proc_pidpath,
+    expected_panel_bin: Path | None = None,
+) -> bool:
+    """True when `peer_pid` (or any ancestor up to PID 1) is an interactive `claude`, `codex`, or `agy`
+    agent, OR when ancestry verification cannot read every hop cleanly all the way to PID 1 (fail-closed).
+    Fast-paths the live `agent-hover-panel` binary only when BOTH `panel.pid` matches AND the kernel-verified
+    executable vnode (`proc_pidpath`) resolves to `REPO / ".build/agent-hover-panel"`."""
+    if not isinstance(peer_pid, int) or peer_pid <= 1:
+        return True
+    panel_pid = _trusted_panel_pid()
+    if panel_pid is not None and peer_pid == panel_pid:
+        kernel_path = pidpath_fn(peer_pid)
+        panel_bin = (REPO / ".build" / "agent-hover-panel") if expected_panel_bin is None else expected_panel_bin
+        try:
+            if kernel_path and panel_bin.exists() and os.path.realpath(kernel_path) == os.path.realpath(panel_bin):
+                return False
+        except OSError:
+            pass
+    peer_argv = argv_fn(peer_pid)
+
+    if parent_pids_fn is not None:
+        chain = parent_pids_fn(peer_pid, depth=64)
+        if not chain or chain[0] != peer_pid or chain[-1] != 1:
+            return True
+        for pid in chain:
+            argv = peer_argv if pid == peer_pid else argv_fn(pid)
+            if not argv:
+                if pid == 1:
+                    continue
+                return True
+            if _argv_is_agent(argv):
+                return True
+        return False
+
+    tree = ps_tree_fn()
+    if not tree or peer_pid not in tree:
+        return True
+    cur = peer_pid
+    seen: set[int] = set()
+    reached_root = False
+    while len(seen) < 64:
+        if cur in seen:
+            return True
+        seen.add(cur)
+        entry = tree.get(cur)
+        if entry is None:
+            return True
+        ppid, args_str = entry
+        if not args_str:
+            return True
+        exact_argv = peer_argv if cur == peer_pid else argv_fn(cur)
+        ps_argv = _split_ps_args(args_str)
+        if not exact_argv and not ps_argv:
+            return True
+        if _argv_is_agent(exact_argv) or _argv_is_agent(ps_argv):
+            return True
+        if cur == 1:
+            reached_root = True
+            break
+        if ppid == 1:
+            if 1 in tree:
+                _, root_args = tree[1]
+                if not root_args:
+                    return True
+            reached_root = True
+            break
+        if ppid <= 0:
+            return True
+        cur = ppid
+    return not reached_root
+
+
+_IPC_STR_FIELDS = (
+    "session", "node", "new_name", "lead", "lead_host", "lead_scope", "lead_agent", "lead_native_id",
+    "current_lead", "target_session", "target_agent", "target_agent_session", "target_node",
+    "agent", "agent_session", "native_id", "row_agent", "row_agent_session",
+    "cwd", "team_name", "role", "mode", "to",
+)
+
+
+def validate_ipc_request(req) -> str | None:
+    """Validate IPC request structure and field types; return None if valid, else an error message."""
+    if not isinstance(req, dict):
+        return "invalid request"
+    action = req.get("action")
+    if not isinstance(action, str) or not action.strip():
+        return "invalid request"
+    for field in _IPC_STR_FIELDS:
+        if field in req and req[field] is not None and not isinstance(req[field], str):
+            return "invalid request fields"
+    if "sessions" in req and req["sessions"] is not None:
+        val = req["sessions"]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            return "invalid request fields"
+    for num_field in ("last", "ts"):
+        if num_field in req and req[num_field] is not None and not _is_finite_num(req[num_field]):
+            return "invalid request fields"
+    if "cancel_open" in req and req["cancel_open"] is not None and not isinstance(req["cancel_open"], bool):
+        return "invalid request fields"
+    return None
+
+
+class RequestSocketServer:
+    """`0600` Unix domain socket (`~/.agent-hover/requests.sock`) authenticating peers via `LOCAL_PEERPID`."""
+
+    def __init__(self, path: Path | None = None, log_fn=None, peer_checker=peer_is_agent_process,
+                 queue: list[dict] | None = None):
+        self.path = Path(path) if path is not None else _active_request_sock_path()
+        self.log = log_fn or log
+        self.peer_checker = peer_checker
+        self.server: asyncio.AbstractServer | None = None
+        self.queue: list[dict] = queue if isinstance(queue, list) else []
+        self._client_tasks: set[asyncio.Task] = set()
+        self._bound = False
+
+    def has_pending(self) -> bool:
+        return bool(self.queue)
+
+    def drain(self) -> list[dict]:
+        if not self.queue:
+            return []
+        items = list(self.queue)
+        self.queue.clear()
+        return items
+
+    async def start(self) -> bool:
+        raw_path = str(self.path)
+        # macOS AF_UNIX sun_path max is 104 bytes including NUL terminator.
+        if len(raw_path.encode("utf-8")) >= 103:
+            return False
+        try:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.path.unlink(missing_ok=True)
+            old_umask = os.umask(0o177)
+            try:
+                self.server = await asyncio.start_unix_server(
+                    self._on_connect, path=raw_path, limit=MAX_IPC_LINE_BYTES,
+                )
+            finally:
+                os.umask(old_umask)
+            os.chmod(self.path, 0o600)
+            self._bound = True
+            return True
+        except OSError as e:
+            self.log("ipc_socket_unavailable", path=raw_path, error=str(e)[:160])
+            return False
+
+    def _on_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        task = asyncio.create_task(self._handle_client(reader, writer))
+        self._client_tasks.add(task)
+        task.add_done_callback(self._client_tasks.discard)
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        sock = writer.get_extra_info("socket")
+        peer_pid = _socket_peer_pid(sock)
+        reply: dict = {"ok": False, "error": "invalid request"}
+        try:
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+            if len(raw_line) > MAX_IPC_LINE_BYTES:
+                reply = {"ok": False, "error": "request too large"}
+            elif raw_line:
+                text = raw_line.decode("utf-8", "strict").strip()
+                req = json.loads(text) if text else None
+                verr = validate_ipc_request(req)
+                if verr is not None:
+                    reply = {"ok": False, "error": verr}
+                else:
+                    action = req["action"].strip()
+                    if action == bus.BUS_SEND_FILE_ACTION:
+                        self.log("request_rejected", action=bus.BUS_SEND_FILE_ACTION, to=req.get("to"),
+                                 why="file sends must run directly from the panel after GUI confirmation")
+                        reply = {"ok": False, "error": "file sends must run directly from the panel"}
+                    elif action not in SAFE_FILE_ACTIONS:
+                        is_agent = (peer_pid is None) or await asyncio.to_thread(self.peer_checker, peer_pid)
+                        if is_agent:
+                            self.log("untrusted_ipc", source="socket", peer_pid=peer_pid,
+                                     action=action, session=req.get("session", ""))
+                            reply = {"ok": False, "error": "untrusted peer process"}
+                        else:
+                            self.queue.append(req)
+                            reply = {"ok": True}
+                    else:
+                        self.queue.append(req)
+                        reply = {"ok": True}
+        except (asyncio.LimitOverrunError, ValueError) as e:
+            err_msg = "request too large" if isinstance(e, asyncio.LimitOverrunError) or "limit" in str(e).lower() else "invalid request"
+            reply = {"ok": False, "error": err_msg}
+        except (asyncio.TimeoutError, UnicodeDecodeError, OSError):
+            reply = {"ok": False, "error": "invalid request"}
+        finally:
+            with contextlib.suppress(OSError):
+                writer.write((json.dumps(reply) + "\n").encode("utf-8"))
+                await writer.drain()
+            with contextlib.suppress(OSError):
+                writer.close()
+                await writer.wait_closed()
+
+    async def close(self):
+        if self.server is not None:
+            self.server.close()
+            with contextlib.suppress(OSError):
+                await self.server.wait_closed()
+            self.server = None
+        if self._client_tasks:
+            await asyncio.gather(*list(self._client_tasks), return_exceptions=True)
+            self._client_tasks.clear()
+        if self._bound:
+            with contextlib.suppress(OSError):
+                self.path.unlink(missing_ok=True)
+            self._bound = False
 
 
 def log(kind, **kw):
@@ -422,10 +861,16 @@ def rest_state_moved(entry, rec):
 
 
 def save_buried(data):
+    payload = _dumps_json(data, indent=1, sort_keys=True)
+    key = str(states.BURIED_FILE)
+    if _buried_write_cache.get(key) == payload and states.BURIED_FILE.exists():
+        return False
     states.HOME.mkdir(parents=True, exist_ok=True)
-    tmp = states.BURIED_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1))
-    tmp.replace(states.BURIED_FILE)
+    tmp = states.BURIED_FILE.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(payload)
+    os.replace(tmp, states.BURIED_FILE)
+    _buried_write_cache[key] = payload
+    return True
 
 
 class Focus:
@@ -525,7 +970,7 @@ def write_peek_lines(sid, lines):
         lines.pop()
     states.HOME.mkdir(parents=True, exist_ok=True)
     tmp = PEEK_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"session": sid, "ts": time.time(), "lines": lines[-PEEK_LINES:]}))
+    tmp.write_text(_dumps_json({"session": sid, "ts": time.time(), "lines": lines[-PEEK_LINES:]}))
     tmp.replace(PEEK_FILE)
 
 
@@ -566,13 +1011,70 @@ def _lead_route(req, hosts, host, device, cross):
     return (lead, None) if trusted.can_cross(device, cross, lead_device, True) else (None, trusted.NO_CROSS)
 
 
-async def _lead_error(req, hosts, own=None):
+def _device_of(host, scope=None):
+    """Call `trusted.device_of(host, scope=...)`, tolerating 1-arg monkeypatches in tests."""
+    if scope is None:
+        return trusted.device_of(host)
+    try:
+        return trusted.device_of(host, scope=scope)
+    except TypeError:
+        return trusted.device_of(host)
+
+
+def _run_remote_bus_action(host, req, row=None):
+    """Call `trusted.run_action(host, req, row=...)`, tolerating 2-arg monkeypatches in tests."""
+    if row is None:
+        return trusted.run_action(host, req)
+    try:
+        return trusted.run_action(host, req, row=row)
+    except TypeError:
+        return trusted.run_action(host, req)
+
+
+def _row_windows_scope(key: str, row: dict | None) -> str | None:
+    if isinstance(key, str) and key.startswith("win-"):
+        return "windows"
+    if isinstance(row, dict) and (row.get("win_native") or (row.get("bus") or {}).get("scope") == "windows"):
+        return "windows"
+    return None
+
+
+def _host_bus_scope(host, key: str = "", row: dict | None = None) -> str | None:
+    """Return `'windows'` or `'wsl'` for `WindowsHost` (which has two separate `bus.db` stores), else None."""
+    if host is None or not callable(getattr(host, "change_windows_bus", None)):
+        return None
+    if _row_windows_scope(key, row) == "windows":
+        return "windows"
+    return "wsl" if getattr(host, "wsl", None) else "windows"
+
+
+def _scoped_host_nodes(nodes: list[dict], key: str = "", row: dict | None = None,
+                       explicit_scope: str | None = None) -> list[dict]:
+    """Filter combined Windows+WSL `nodes` to the target row's scope (`'windows'` vs `'wsl'`) so
+    identically named `@worker` nodes in separate bus stores on one PC never collide."""
+    if not nodes or not any(n.get("scope") in ("windows", "wsl") for n in nodes):
+        return list(nodes)
+    want = explicit_scope or (_row_windows_scope(key, row) or "wsl")
+    return [n for n in nodes if n.get("scope") == want]
+
+
+def _is_windows_unclosable_row(key: str, row: dict | None, host=None) -> bool:
+    if isinstance(key, str) and key.startswith("win-"):
+        return True
+    if isinstance(row, dict):
+        if row.get("win_native") is True or (row.get("bus") or {}).get("scope") == "windows":
+            return True
+        if not row.get("pane") and callable(getattr(host, "change_windows_bus", None)):
+            return True
+    return False
+
+
+async def _lead_error(req, hosts, own=None, own_scope=None):
     """Why the lead of a request is not the session that the panel showed, or None. Read on the lead's own
     device, just before the change: the device of the changed session does not know the ID of a lead on another
-    one. A lead on `own`, the host of that session, is checked there with the change (trusted.py). On a host
-    that is not trusted, agent-bus checks only that the name is a live lead."""
+    one. A lead in the same `(host, scope)` store as the changed session is checked there with the change."""
     lead, lead_host = req.get("lead"), req.get("lead_host") or None
-    if lead in (None, "", "none") or (lead_host and lead_host == own):
+    if lead in (None, "", "none"):
         return None
     device, _, name = lead.rpartition("/@")
     if not lead_host:
@@ -583,12 +1085,44 @@ async def _lead_error(req, hosts, own=None):
     host = next((h for h in hosts if h.name == lead_host), None)
     if host is None:
         return f"{lead_host} is not in the panel now; try again"
+    cached_nodes = host.fresh_nodes()
+    req_lead_scope = req.get("lead_scope") if req.get("lead_scope") in ("windows", "wsl") else None
+    req_lead_ag, req_lead_nid = req.get("lead_agent"), req.get("lead_native_id")
+    if req_lead_scope:
+        lead_scope = req_lead_scope
+    elif req_lead_ag and req_lead_nid and any(
+        n.get("name") == name and n.get("kind") == req_lead_ag and n.get("native_id") == req_lead_nid
+        and n.get("scope") in ("windows", "wsl")
+        for n in cached_nodes
+    ):
+        lead_scope = next(
+            n.get("scope") for n in cached_nodes
+            if n.get("name") == name and n.get("kind") == req_lead_ag and n.get("native_id") == req_lead_nid
+            and n.get("scope") in ("windows", "wsl")
+        )
+    elif any(n.get("name") == name and n.get("device") == device and n.get("scope") == "windows" for n in cached_nodes):
+        lead_scope = "windows"
+    elif any(n.get("name") == name and n.get("scope") == "windows" for n in cached_nodes) and not any(
+        n.get("name") == name and n.get("scope") == "wsl" for n in cached_nodes
+    ):
+        lead_scope = "windows"
+    elif device and getattr(host, "bus_device", None) == device and getattr(host, "wsl_bus_device", None) != device:
+        lead_scope = "windows"
+    elif callable(getattr(host, "change_windows_bus", None)):
+        lead_scope = "wsl" if getattr(host, "wsl", None) else "windows"
+    else:
+        lead_scope = None
+    if lead_host == own and lead_scope == own_scope and not device:
+        return None
     if not await asyncio.to_thread(host.check_trust):
         return None
-    if (await asyncio.to_thread(trusted.device_of, host))[0] != device:
+    if device and (await asyncio.to_thread(_device_of, host, lead_scope))[0] != device:
         return f"{lead_host} has another agent-bus device name now; try again"
     seen = await asyncio.to_thread(host.look)
-    return bus.lead_error(name, req, seen[1]) if seen else f"{lead_host} did not answer"
+    if not seen:
+        return f"{lead_host} did not answer"
+    scoped_seen = _scoped_host_nodes(seen[1], explicit_scope=(lead_scope or "wsl"))
+    return bus.lead_error(name, req, scoped_seen)
 
 
 async def _exec_bus_action(req, notice_ref=None, hosts=()):
@@ -601,24 +1135,54 @@ async def _exec_bus_action(req, notice_ref=None, hosts=()):
         notify("agent-bus action failed", err)
 
 
-async def _agy_session_matches(term, sid, expected_conv):
-    """Verify the session's foreground job is still the expected agy conversation."""
+async def _agy_live_session(term, sid, expected_conv):
+    """Return `(matches, lock_agy_dir)` for `sid`'s live foreground `agy` process.
+    On `WezTermBackend` (where `get()` reads the snapshot from `refresh()`), refreshes live TTY
+    foreground state first before trusting `job_pid` / `process_title` / `command_line`."""
+    if term is None:
+        return False, None
     try:
+        if getattr(term, "name", "") == "wezterm":
+            refresh_fn = getattr(term, "refresh", None)
+            if callable(refresh_fn):
+                maybe = refresh_fn()
+                if hasattr(maybe, "__await__"):
+                    await maybe
+        if callable(getattr(term, "exists", None)) and not term.exists(sid):
+            return False, None
         proc_title = await term.get(sid, "process_title")
         cmd_line = await term.get(sid, "command_line")
         pid = as_pid(await term.get(sid, "job_pid"))
     except Exception:  # noqa: BLE001 - closed or unreachable session
-        return False
-    if detect_agent(proc_title, cmd_line) != "agy":
-        return False
-    if not pid:
-        return False
-    conv, _ = agy_process_info(pid)
-    return conv == expected_conv if conv else True
+        return False, None
+    if detect_agent(proc_title, cmd_line) != "agy" or not pid:
+        return False, None
+    conv, lock_dir = agy_process_info(pid)
+    if conv and conv != expected_conv:
+        return False, None
+    return True, lock_dir
 
 
-async def _send_agy_prompt(term, sid, text, vim_mode=False):
-    """Send a chat prompt to an idle agy TUI safely, entering INSERT mode first when Vim mode is on."""
+async def _agy_session_matches(term, sid, expected_conv):
+    """Verify the session's foreground job is still the expected agy conversation."""
+    return (await _agy_live_session(term, sid, expected_conv))[0]
+
+
+_agy_prompt_locks: dict[str, asyncio.Lock] = {}
+
+
+def _get_agy_prompt_lock(sid: str) -> asyncio.Lock:
+    lock = _agy_prompt_locks.get(sid)
+    if lock is None:
+        if len(_agy_prompt_locks) > 256:
+            for k in [k for k, lk in _agy_prompt_locks.items() if not lk.locked()]:
+                _agy_prompt_locks.pop(k, None)
+        lock = asyncio.Lock()
+        _agy_prompt_locks[sid] = lock
+    return lock
+
+
+async def _send_agy_prompt_locked(term, sid, text, vim_mode=False):
     if vim_mode:
         await term.send_text(sid, "\x1b", broadcast=False)
         await asyncio.sleep(0.08)
@@ -629,9 +1193,21 @@ async def _send_agy_prompt(term, sid, text, vim_mode=False):
     await term.send_text(sid, "\r", broadcast=False)
 
 
+async def _send_agy_prompt(term, sid, text, vim_mode=False):
+    """Send a chat prompt to an idle agy TUI safely, entering INSERT mode first when Vim mode is on.
+    Serialized per tab `sid` so concurrent requests cannot interleave keystrokes."""
+    async with _get_agy_prompt_lock(sid):
+        await _send_agy_prompt_locked(term, sid, text, vim_mode=vim_mode)
+
+
 async def _exec_bus_register(term, sid, req, rec, notice_ref=None, fail_prefix="", hosts=()):
     """Join an unjoined tab to agent-bus. Returns "joined", "sent" (an agy tab got the command to run) or "".
     fail_prefix: what a row drop changed already, for the error message."""
+    if (isinstance(rec, dict) and rec.get("agent") == "agy" and not rec.get("agy_dir")
+            and rec.get("agent_session") and term is not None and term.exists(sid)):
+        matched, lock_dir = await _agy_live_session(term, sid, rec.get("agent_session"))
+        if matched and lock_dir:
+            rec = {**rec, "agy_dir": str(lock_dir)}
     err = await _lead_error(req, hosts) if hosts and req.get("lead_host") else None
     ok, code, msg = (False, "", err) if err else await asyncio.to_thread(bus.register_session, req, rec)
     if ok:
@@ -644,26 +1220,33 @@ async def _exec_bus_register(term, sid, req, rec, notice_ref=None, fail_prefix="
             _set_notice(notice_ref, f"Joined agent-bus as {msg}", ok=True)
         return "joined"
     if code == "no_agy_token":
-        latest = states.read_state(sid)
-        expected_conv = (rec or {}).get("agent_session")
-        payload, err = bus.validate_register(req, latest)
-        if (latest and payload and not err and latest.get("agent") == "agy"
-                and expected_conv and latest.get("agent_session") == expected_conv
-                and latest.get("state") in (states.IDLE, states.DONE)):
-            if term.exists(sid) and await _agy_session_matches(term, sid, expected_conv):
-                try:
-                    vim_mode = agents.agy_uses_vim(agents.agy_roots([latest]))
-                    await _send_agy_prompt(term, sid, bus.agy_join_prompt(payload), vim_mode=vim_mode)
-                    verb = "lead" if payload["action"] == "bus_lead" else "join"
-                    _set_notice(notice_ref, f"Sent agent-bus {verb} command to agy tab…", ok=True)
-                    log("bus_register", action=req.get("action"), session=sid, ok=True, via="agy_prompt", vim=vim_mode)
-                    return "sent"
-                except Exception as e:  # noqa: BLE001 - closed or unreachable session
-                    msg = f"could not send join prompt to agy tab: {str(e)[:120]}"
-            else:
-                msg = "agy session is no longer active in this tab; run /bus lead or /bus join in the agy tab."
+        lock = _get_agy_prompt_lock(sid)
+        if lock.locked():
+            msg = "agy tab is already receiving an agent-bus command; wait for it to finish."
         else:
-            msg = "agy tab is busy or waiting; try again when idle (or run /bus lead in that tab)."
+            async with lock:
+                latest = states.read_state(sid)
+                expected_conv = (rec or {}).get("agent_session")
+                payload, err = bus.validate_register(req, latest)
+                if (latest and payload and not err and latest.get("agent") == "agy"
+                        and expected_conv and latest.get("agent_session") == expected_conv
+                        and latest.get("state") in (states.IDLE, states.DONE)):
+                    matched, lock_dir = await _agy_live_session(term, sid, expected_conv)
+                    if matched:
+                        try:
+                            active_roots = [lock_dir] if lock_dir else agents.agy_roots([latest])
+                            vim_mode = agents.agy_uses_vim(active_roots)
+                            await _send_agy_prompt_locked(term, sid, bus.agy_join_prompt(payload), vim_mode=vim_mode)
+                            verb = "lead" if payload["action"] == "bus_lead" else "join"
+                            _set_notice(notice_ref, f"Sent agent-bus {verb} command to agy tab…", ok=True)
+                            log("bus_register", action=req.get("action"), session=sid, ok=True, via="agy_prompt", vim=vim_mode)
+                            return "sent"
+                        except Exception as e:  # noqa: BLE001 - closed or unreachable session
+                            msg = f"could not send join prompt to agy tab: {str(e)[:120]}"
+                    else:
+                        msg = "agy session is no longer active in this tab; run /bus lead or /bus join in the agy tab."
+                else:
+                    msg = "agy tab is busy or waiting; try again when idle (or run /bus lead in that tab)."
     msg = fail_prefix + (msg or "unknown error") if fail_prefix else msg
     log("bus_register", action=req.get("action"), session=sid, ok=False, error=msg)
     if msg:
@@ -682,23 +1265,35 @@ class _Side:
         far = remote.split_sid(sid)
         self.term, self.sid, self.key, self.far = term, sid, far[1] if far else sid, bool(far)
         self.host = next((h for h in hosts if far and h.name == far[0]), None)
-        self.rec, self.nodes, self.device, self.cross = None, [], "local", False
+        self.rec, self.nodes, self.device, self.cross, self.scope = None, [], "local", False, None
 
     async def error(self):
         """Why the panel may not change this session's device, or None. Reads the device name once."""
         if not self.far:
             self.device, self.cross = bus.device_settings()
+            self.scope = None
             return None
         if self.host is None or not await asyncio.to_thread(self.host.check_trust):
             return f"{self.sid.partition(':')[0]} is not a trusted device"
-        self.device, self.cross = await asyncio.to_thread(trusted.device_of, self.host)
+        if not trusted.host_allows(self.host, "team"):
+            return f'{self.host.name} does not allow "team" actions ("permissions" in config.json)'
+        cached_row = self.host.fresh_rows().get(self.key)
+        self.scope = _host_bus_scope(self.host, self.key, cached_row)
+        self.device, self.cross = await asyncio.to_thread(_device_of, self.host, self.scope)
         return None
 
     async def look(self):
         """Read the session's state (rec) and its device's agent-bus nodes as they are now."""
         if self.far:
-            rows, self.nodes = await asyncio.to_thread(self.host.look) or ({}, [])
+            rows, raw_nodes = await asyncio.to_thread(self.host.look) or ({}, [])
             self.rec = rows.get(self.key)
+            self.nodes = _scoped_host_nodes(raw_nodes, self.key, self.rec)
+            new_scope = _host_bus_scope(self.host, self.key, self.rec)
+            if new_scope != self.scope and callable(getattr(self.host, "device_of", None)):
+                self.scope = new_scope
+                self.device, self.cross = await asyncio.to_thread(_device_of, self.host, self.scope)
+            else:
+                self.scope = new_scope
         else:
             self.rec = states.read_state(self.sid) if self.term is not None and self.term.exists(self.sid) else None
             bus.clear_cache()
@@ -713,18 +1308,55 @@ class _Side:
                 return how, "", True
             ok, _, msg = await asyncio.to_thread(trusted.register, self.host, req, self.rec)
         elif self.far:
-            ok, msg = await asyncio.to_thread(trusted.run_action, self.host, req)
+            ok, msg = await asyncio.to_thread(_run_remote_bus_action, self.host, req, self.rec)
         else:
             ok, msg = await asyncio.to_thread(bus.run_action, req)
         return "joined" if ok else "", "" if ok else msg, False
 
 
+def _same_bus_store(a: _Side, b: _Side) -> bool:
+    return a.host is b.host and a.scope == b.scope
+
+
+async def _route_host_lead(req, hosts, host, own_scope, device, cross):
+    """Resolve `req['lead']` for `(host, own_scope)`, upgrading bare leads on the other scope of a
+    dual-bus `WindowsHost` (`'windows'` vs `'wsl'`) to cross-device `<lead_dev>/@<lead>`."""
+    lead, lead_host = req.get("lead"), req.get("lead_host") or None
+    if (host is not None and own_scope in ("windows", "wsl")
+            and isinstance(lead, str) and lead not in ("", "none") and "/" not in lead
+            and lead_host == host.name):
+        req_scope = req.get("lead_scope") if req.get("lead_scope") in ("windows", "wsl") else None
+        if req_scope and req_scope != own_scope:
+            other_dev, other_cross = await asyncio.to_thread(_device_of, host, req_scope)
+            if not trusted.can_cross(device, cross, other_dev, other_cross):
+                return None, trusted.NO_CROSS
+            return f"{other_dev}/@{lead}", None
+        live = [n for n in host.fresh_nodes()
+                if n.get("name") == lead and n.get("role") == "orchestrator" and n.get("gone_at") is None]
+        req_ag, req_nid = req.get("lead_agent"), req.get("lead_native_id")
+        candidates = live
+        if req_scope:
+            scoped = [n for n in candidates if n.get("scope") == req_scope]
+            if scoped:
+                candidates = scoped
+        elif req_ag and req_nid:
+            bound = [n for n in candidates if n.get("kind") == req_ag and n.get("native_id") == req_nid]
+            if bound:
+                candidates = bound
+        if candidates and not any(n.get("scope") == own_scope for n in candidates):
+            other_scope = candidates[0].get("scope")
+            other_dev, other_cross = await asyncio.to_thread(_device_of, host, other_scope)
+            if not trusted.can_cross(device, cross, other_dev, other_cross):
+                return None, trusted.NO_CROSS
+            return f"{other_dev}/@{lead}", None
+    return _lead_route(req, hosts, host, device, cross)
 async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
     """A row dropped on another row: the target becomes a lead first when it has no team, then the
     dragged session joins. Each step goes the same way as its right-click action. A step for a session
     on another device runs there, and only on a trusted one (trusted.py)."""
-    sid, target = req["session"], req.get("target_session")
-    target = target if isinstance(target, str) and target else None
+    raw_sid, raw_target = req.get("session"), req.get("target_session")
+    sid = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+    target = raw_target if isinstance(raw_target, str) and raw_target else None
     done = ""  # what changed already, for a later error
 
     def fail(text):
@@ -732,6 +1364,9 @@ async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
         _set_notice(notice_ref, done + text, ok=False)
         notify("agent-bus join failed", done + text)
 
+    if not sid:
+        fail("invalid request: missing session")
+        return
     busy = {s for s in (sid, target) if s}
     if busy & _drop_busy:
         fail("one of these sessions is still joining a team; try again when that ends")
@@ -748,16 +1383,32 @@ async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
         for s in sides:
             await s.look()
         plan, err = bus.plan_drop(req, source.rec, dest.rec if dest else None)
-        err = err or await asyncio.to_thread(bus.verify_drop, req, None, source.nodes)
         lead, promote = (plan or {}).get("lead"), (plan or {}).get("promote")
-        boss = {k: req.get(k) for k in ("lead_host", "lead_agent", "lead_native_id")}  # who must be the lead
+        boss = {k: req.get(k) for k in ("lead_host", "lead_scope", "lead_agent", "lead_native_id") if req.get(k) is not None}
+        target_agent = req.get("target_agent") or ((dest.rec or {}).get("agent") if dest else None)
+        target_sid = req.get("target_agent_session") or ((dest.rec or {}).get("agent_session") if dest else None)
+        named = lead
+        verify_req = req
         if promote and not err:
-            err = bus.verify_target(req, dest.nodes)
-            if not err and dest.host is not source.host and not trusted.can_cross(
-                    source.device, source.cross, dest.device, dest.cross):
-                err = trusted.NO_CROSS
+            err = await asyncio.to_thread(bus.verify_drop, req, None, source.nodes)
+            if not err:
+                if not (isinstance(target_agent, str) and target_agent and isinstance(target_sid, str) and target_sid):
+                    err = "cannot verify the target session"
+                else:
+                    err = bus.verify_target(req, dest.nodes)
+                    if not err and not _same_bus_store(dest, source) and not trusted.can_cross(
+                            source.device, source.cross, dest.device, dest.cross):
+                        err = trusted.NO_CROSS
         elif not err:
-            named, err = _lead_route(req, hosts, source.host, source.device, source.cross)
+            named, err = await _route_host_lead(req, hosts, source.host, source.scope, source.device, source.cross)
+            if not err:
+                verify_req = {**req, "lead": named} if "/" in named else req
+                if verify_req is not req:
+                    plan, err = bus.plan_drop(verify_req, source.rec, dest.rec if dest else None)
+                    if not err:
+                        lead = (plan or {}).get("lead")
+                if not err:
+                    err = await asyncio.to_thread(bus.verify_drop, verify_req, None, source.nodes)
         if err:
             fail(err)
             return
@@ -767,11 +1418,11 @@ async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
                 if not shown:
                     fail(f"could not make the target a lead: {err}")
                 return
-            boss = {"lead_agent": req["target_agent"], "lead_native_id": req["target_agent_session"]}
+            boss = {"lead_agent": target_agent, "lead_native_id": target_sid}
             until = time.monotonic() + (BUS_DROP_AGY_S if how == "sent" else 0)
             while True:
                 await dest.look()
-                name = bus.lead_of_session(req["target_agent"], req["target_agent_session"], dest.nodes)
+                name = bus.lead_of_session(target_agent, target_sid, dest.nodes)
                 if name or time.monotonic() >= until:
                     break
                 await asyncio.sleep(1)
@@ -779,7 +1430,7 @@ async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
                 fail("the target did not become a lead; the dragged session did not join")
                 return
             lead = f"{dest.device}/@{name}"
-            named = name if dest.host is source.host else lead
+            named = name if _same_bus_store(dest, source) else lead
             done = f"@{name} is now a lead, but the dragged session did not join: "
         join = {**plan["join"], **boss, "lead": named}
         if source.far and "/" not in join["lead"] and not join.get("lead_native_id"):  # a lead with no row
@@ -791,17 +1442,24 @@ async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
             synced = source.far or "/" not in join["lead"] or await asyncio.to_thread(bus.knows_lead, join["lead"])
             if promote or waited:  # that took time: the source can be another session by now
                 await source.look()
-                _, err = bus.plan_drop({**req, "lead": lead}, source.rec)
-                err = err or await asyncio.to_thread(bus.verify_drop, req, None, source.nodes)
+                _, err = bus.plan_drop({**req, "lead": lead} if promote else verify_req, source.rec)
+                err = err or await asyncio.to_thread(
+                    bus.verify_drop, req if promote else verify_req, None, source.nodes
+                )
                 if promote and not err:
                     await dest.look()  # the lead's own device: the source's device has no session ID of it
-                    if bus.lead_of_session(req["target_agent"], req["target_agent_session"], dest.nodes) != name:
+                    if bus.lead_of_session(target_agent, target_sid, dest.nodes) != name:
                         err = f"@{name} is not that session any more"
                 if err:
                     fail(err)
                     return
             if not promote:
-                err = await _lead_error(req, hosts, source.host.name if source.far else None)
+                check_req = {**req, "lead": named} if (req.get("lead_host") and "/" in named) else req
+                err = await _lead_error(
+                    check_req, hosts,
+                    own=(source.host.name if source.far else None),
+                    own_scope=source.scope,
+                )
                 if err:
                     fail(err)
                     return
@@ -830,18 +1488,22 @@ async def _exec_bus_drop(term, req, hosts=(), notice_ref=None):
 async def _exec_far_action(host, key, req, hosts=(), notice_ref=None):
     """A right-click action or a close on a row of a trusted device. It reads the host again first: the
     row must still be the session that the panel showed."""
-    action = req["action"]
+    action = str(req.get("action") or "")
 
     async def act():
         """(error or None, message)"""
         if host is None or not await asyncio.to_thread(host.check_trust):
             return f"{host.name if host else 'this host'} is not a trusted device", ""
+        needed_cap = "close" if action == "close" else "team"
+        if not trusted.host_allows(host, needed_cap):
+            return f'{host.name} does not allow "{needed_cap}" actions ("permissions" in config.json)', ""
         old = host.fresh_rows().get(key) or {}
         seen = await asyncio.to_thread(host.look, [old["pane"]] if old.get("pane") else ())
         if seen is None:
             return f"{host.name} did not answer", ""
-        rows, nodes = seen
+        rows, raw_nodes = seen
         row = rows.get(key)
+        nodes = _scoped_host_nodes(raw_nodes, key, row)
         on_node = action in bus.BUS_ACTIONS
         shown = (req.get("row_agent" if on_node else "agent"), req.get("row_agent_session" if on_node else "agent_session"))
         if not row or not row.get("agent_session"):
@@ -857,6 +1519,8 @@ async def _exec_far_action(host, key, req, hosts=(), notice_ref=None):
         if err:
             return err, ""
         if action == "close":
+            if _is_windows_unclosable_row(key, row, host):
+                return trusted.OUTSIDE_TMUX_CLOSE_ERR, ""
             if not old.get("pane"):  # its screen was not read: a prompt or a running turn would not show
                 return "the session is gone", ""
             if row["agent"] in ("codex", "agy") and not row.get("screen_read"):
@@ -866,26 +1530,29 @@ async def _exec_far_action(host, key, req, hosts=(), notice_ref=None):
             if row["state"] not in (states.IDLE, states.DONE):  # done: the last turn of a Codex session ended
                 return f"{row['name']} works or waits now", ""
             last = req.get("last")
-            if row["agent"] != "agy" and not (isinstance(last, (int, float)) and abs(row["since"] - last) <= 1):
-                return f"{row['name']} ran again since the list; try again", ""  # agy: its row has no time
+            if row["agent"] != "agy" or last is not None:
+                if not (_is_finite_num(last) and abs(row["since"] - last) <= 1):
+                    return f"{row['name']} ran again since the list; try again", ""
             why = await asyncio.to_thread(trusted.close_pane, host, row)
             return why, "" if why else f"Closed {row['name']} on {host.name}"
         there = dict(req)
         if req.get("lead") not in (None, "", "none"):
-            device, cross = await asyncio.to_thread(trusted.device_of, host)
-            there["lead"], err = _lead_route(req, hosts, host, device, cross)
+            scope = _host_bus_scope(host, key, row)
+            device, cross = await asyncio.to_thread(_device_of, host, scope)
+            there["lead"], err = await _route_host_lead(req, hosts, host, scope, device, cross)
             if err:
                 return err, ""
             if "/" not in there["lead"] and not req.get("lead_native_id"):
                 there.update(bus.lead_ids(there["lead"], nodes))  # the panel did not see the lead's session
-            err = await _lead_error(req, hosts, host.name)
+            check_req = {**req, "lead": there["lead"]} if (req.get("lead_host") and "/" in there["lead"]) else req
+            err = await _lead_error(check_req, hosts, own=host.name, own_scope=scope)
             if err:
                 return err, ""
         if action in bus.BUS_REGISTER_ACTIONS:
             ok, _, msg = await asyncio.to_thread(trusted.register, host, there, row)
             return (None, f"Joined agent-bus on {host.name} as {msg}") if ok else (msg, "")
-        ok, msg = await asyncio.to_thread(trusted.run_action, host, there)
-        return (None, f"Done on {host.name}: {action[4:]} @{req['node']}") if ok else (msg, "")
+        ok, msg = await asyncio.to_thread(_run_remote_bus_action, host, there, row)
+        return (None, f"Done on {host.name}: {action[4:]} @{req.get('node') or '?'}") if ok else (msg, "")
 
     err, msg = await act()
     log("far_action", host=host.name if host else None, action=action, session=req.get("session"),
@@ -896,9 +1563,10 @@ async def _exec_far_action(host, key, req, hosts=(), notice_ref=None):
 
 
 async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hidden=None, focus=None, apply=True,
-                          pins=None, offer=None, recs=None, bus_tasks=None, bus_notice=None, overlay_recs=None):
+                          pins=None, offer=None, recs=None, bus_tasks=None, bus_notice=None, overlay_recs=None,
+                          ipc_requests=None, ipc_queue=None):
     """Clicks from the hover panel: raise the tab (unbury if needed), select it and bring
-    iTerm2 to the front. The click counts as a focus, not a pin: the normal rules apply
+    iTerm2/WezTerm to the front. The click counts as a focus, not a pin: the normal rules apply
     from then on, so an idle tab is buried again after idle_park_s without focus.
     Works in dry run too: it is the person's own action.
     "pin" / "unpin" (panel right-click or row icon): a pinned tab is never parked; the rules
@@ -916,132 +1584,170 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
     buried_now = set(term.buried()) if term is not None else set()
     hidden = {} if hidden is None else hidden
     pins = load_pins() if pins is None else pins
-    for f in pending_requests():
-        try:
-            req = json.loads(f.read_text())
-        except (OSError, ValueError):
-            req = {}
-        f.unlink(missing_ok=True)
-        sid = req.get("session", "")
-        far = remote.split_sid(sid)
-        host = next((h for h in hosts if far and h.name == far[0]), None)
-        row = host.fresh_rows().get(far[1]) if host else None
-        if far and req.get("action") in ("peek", "raise"):
-            if row is None:
-                log("remote_request", session=sid, action=req.get("action"), found=False)
-            elif req["action"] == "peek":
-                write_peek_lines(sid, (await asyncio.to_thread(host.peek, row["pane"]))[-PEEK_LINES:])
-            else:
-                if await raise_remote(term, host, row, {} if remote_tabs is None else remote_tabs):
-                    last_focus[sid] = time.time()
-            continue
-        if far and req.get("action") in (*bus.BUS_ACTIONS, *bus.BUS_REGISTER_ACTIONS, bus.BUS_DROP_ACTION, "close"):
-            if req["action"] == bus.BUS_DROP_ACTION:
-                job = _exec_bus_drop(term, req, hosts, notice_ref=bus_notice)
-            else:
-                job = _exec_far_action(host, far[1], req, hosts, notice_ref=bus_notice)
-            if bus_tasks is not None:
-                task = asyncio.create_task(job)
-                bus_tasks.add(task)
-                task.add_done_callback(bus_tasks.discard)
-            else:
-                await job
-            continue
-        if req.get("action") in ("pin", "unpin") and sid:
-            (pins.add if req["action"] == "pin" else pins.discard)(sid)
-            if req["action"] == "pin":
-                hidden.pop(sid, None)  # a pinned tab shows again
-            log(req["action"], session=sid)
-            continue
-        if req.get("action") == bus.BUS_SEND_FILE_ACTION:
-            # File sends bypass requests/ and run directly from AgentHoverPanel after GUI confirmation;
-            # reject any file-send request written into the shared requests/ directory.
-            log("request_rejected", action=bus.BUS_SEND_FILE_ACTION, to=req.get("to"),
-                why="file sends must run directly from the panel after GUI confirmation")
-            continue
-        if term is None:  # run_remote_only: every other action needs a local iTerm2 tab
-            action = req.get("action")
-            log("request_dropped", action=action, session=sid, why="iTerm2 not available")
-            if action and action != "peek":  # a hover is not a click
-                text = "iTerm2 is closed or its Python API is off. Open iTerm2, then click again."
-                _set_notice(bus_notice, text, ok=False)
-                notify("agent-hover", text)
-            continue
-        if req.get("action") == "peek" and sid:
-            await write_peek(term, sid)
-            continue
-        if req.get("action") == "hide" and sid and not far:
-            rec = states.read_state(sid) or {}
-            ok = (apply and focus is not None and sid not in buried_now and bool(rec.get("state"))
-                  and await bury(term, sid, focus, ours, "hide: by hand", by_hand=True))
-            if ok:
-                hidden[sid] = rec["state"]
-                pins.discard(sid)  # hiding by hand ends a pin
-            log("hide", session=sid, ok=ok, **({} if apply else {"why": "dry run"}))
-            continue
-        if req.get("action") == "resume":
-            await open_resume_tab(term, req)
-            continue
-        if req.get("action") in ("reopen", "reopen_discard") and offer is not None:
-            ids = req.get("sessions")
-            entries = offer.pick(set(ids) if isinstance(ids, list) else None)
-            if req["action"] == "reopen":
-                handled = await reopen_tabs(term, entries, recs or {}, pins, hidden,
-                                            focus.session if focus is not None else None)
-            else:
-                handled = {(e["agent"], e["agent_session"]) for e in entries}
-                log("reopen_discard", n=len(handled))
-            offer.drop(handled)
-            continue
-        if req.get("action") == "reopen_dismiss" and offer is not None:
-            ids = req.get("sessions")
-            log("reopen_dismiss", n=offer.dismiss(set(ids) if isinstance(ids, list) else None))
-            continue
-        if req.get("action") == "close" and sid and not far:
-            why = await close_tab(term, sid, req.get("last"), ours, overlay_recs=overlay_recs)
-            log("close", session=sid, ok=why is None, **({"why": why} if why else {}))
-            continue
-        if req.get("action") in bus.BUS_ACTIONS and not far:
-            if bus_tasks is not None:
-                task = asyncio.create_task(_exec_bus_action(req, notice_ref=bus_notice, hosts=hosts))
-                bus_tasks.add(task)
-                task.add_done_callback(bus_tasks.discard)
-            else:
-                await _exec_bus_action(req, notice_ref=bus_notice, hosts=hosts)
-            continue
-        if req.get("action") == bus.BUS_DROP_ACTION and sid and not far:
-            job = _exec_bus_drop(term, req, hosts, notice_ref=bus_notice)
-            if bus_tasks is not None:
-                task = asyncio.create_task(job)
-                bus_tasks.add(task)
-                task.add_done_callback(bus_tasks.discard)
-            else:
-                await job
-            continue
-        if req.get("action") in bus.BUS_REGISTER_ACTIONS and sid and not far:
-            rec = (recs or {}).get(sid) or states.read_state(sid)
-            if bus_tasks is not None:
-                task = asyncio.create_task(_exec_bus_register(term, sid, req, rec, notice_ref=bus_notice, hosts=hosts))
-                bus_tasks.add(task)
-                task.add_done_callback(bus_tasks.discard)
-            else:
-                await _exec_bus_register(term, sid, req, rec, notice_ref=bus_notice, hosts=hosts)
-            continue
-        if req.get("action") != "raise" or not sid:
-            continue
-        hidden.pop(sid, None)
-        was_buried = sid in buried_now
-        if was_buried:
-            await term.unbury(sid, ours.pop(sid, {}), keep_selection=False)
-            save_buried(ours)
-        await term.refresh()
-        if not term.exists(sid):
-            log("raise_request", session=sid, found=False)
-            continue
-        await term.activate(sid)
-        last_focus[sid] = time.time()
-        log("raise_request", session=sid, found=True, was_buried=was_buried,
-            lag_s=round(time.time() - req.get("ts", time.time()), 2))
+    allow_file_mutating = os.environ.get("AGENT_HOVER_ALLOW_FILE_REQUESTS") == "1"
+    direct_ipc = list(ipc_requests) if ipc_requests else []
+
+    def _iter_one_by_one():
+        """Pop one IPC item or unlink one fallback file right before processing it so unstarted
+        requests remain intact in `ipc_queue` / `REQUEST_DIR` if an earlier request aborts."""
+        while direct_ipc:
+            cand = direct_ipc.pop(0)
+            if isinstance(cand, dict):
+                yield cand, True
+        while isinstance(ipc_queue, list) and ipc_queue:
+            cand = ipc_queue.pop(0)
+            if isinstance(cand, dict):
+                yield cand, True
+        for f in pending_requests():
+            try:
+                parsed = json.loads(f.read_text())
+                req_obj = parsed if isinstance(parsed, dict) else {}
+            except (OSError, ValueError):
+                req_obj = {}
+            f.unlink(missing_ok=True)
+            yield req_obj, allow_file_mutating
+
+    try:
+        for req, authenticated in _iter_one_by_one():
+            try:
+                verr = validate_ipc_request(req)
+                if verr is not None:
+                    if req:
+                        log("bad_request", error=verr, action=str(req.get("action") or "")[:64])
+                    continue
+                action = req["action"].strip()
+                sid = req.get("session") or ""
+                if action == bus.BUS_SEND_FILE_ACTION:
+                    # File sends bypass requests/ and run directly from AgentHoverPanel after GUI confirmation;
+                    # reject any file-send request written into requests/ or requests.sock.
+                    log("request_rejected", action=bus.BUS_SEND_FILE_ACTION, to=req.get("to"),
+                        why="file sends must run directly from the panel after GUI confirmation")
+                    continue
+                if not authenticated and action not in SAFE_FILE_ACTIONS:
+                    log("untrusted_ipc", source="file", peer_pid=None, action=action, session=sid)
+                    continue
+                far = remote.split_sid(sid)
+                host = next((h for h in hosts if far and h.name == far[0]), None)
+                row = host.fresh_rows().get(far[1]) if host else None
+                if far and action in ("peek", "raise"):
+                    if row is None:
+                        log("remote_request", session=sid, action=action, found=False)
+                    elif action == "peek":
+                        write_peek_lines(sid, (await asyncio.to_thread(host.peek, row["pane"]))[-PEEK_LINES:])
+                    else:
+                        if await raise_remote(term, host, row, {} if remote_tabs is None else remote_tabs):
+                            last_focus[sid] = time.time()
+                    continue
+                if far and action in (*bus.BUS_ACTIONS, *bus.BUS_REGISTER_ACTIONS, bus.BUS_DROP_ACTION, "close"):
+                    if action == bus.BUS_DROP_ACTION:
+                        job = _exec_bus_drop(term, req, hosts, notice_ref=bus_notice)
+                    else:
+                        job = _exec_far_action(host, far[1], req, hosts, notice_ref=bus_notice)
+                    if bus_tasks is not None:
+                        task = asyncio.create_task(job)
+                        bus_tasks.add(task)
+                        task.add_done_callback(bus_tasks.discard)
+                    else:
+                        await job
+                    continue
+                if action in ("pin", "unpin") and sid:
+                    (pins.add if action == "pin" else pins.discard)(sid)
+                    if action == "pin":
+                        hidden.pop(sid, None)  # a pinned tab shows again
+                    log(action, session=sid)
+                    continue
+                if term is None:  # run_remote_only: every other action needs a local iTerm2 tab
+                    log("request_dropped", action=action, session=sid, why="iTerm2 not available")
+                    if action and action != "peek":  # a hover is not a click
+                        text = "iTerm2 is closed or its Python API is off. Open iTerm2, then click again."
+                        _set_notice(bus_notice, text, ok=False)
+                        notify("agent-hover", text)
+                    continue
+                if action == "peek" and sid:
+                    await write_peek(term, sid)
+                    continue
+                if action == "hide" and sid and not far:
+                    rec = states.read_state(sid) or {}
+                    ok = (apply and focus is not None and sid not in buried_now and bool(rec.get("state"))
+                          and await bury(term, sid, focus, ours, "hide: by hand", by_hand=True))
+                    if ok:
+                        hidden[sid] = rec["state"]
+                        pins.discard(sid)  # hiding by hand ends a pin
+                    log("hide", session=sid, ok=ok, **({} if apply else {"why": "dry run"}))
+                    continue
+                if action == "resume":
+                    await open_resume_tab(term, req)
+                    continue
+                if action in ("reopen", "reopen_discard") and offer is not None:
+                    ids = req.get("sessions")
+                    entries = offer.pick(set(ids) if isinstance(ids, list) else None)
+                    if action == "reopen":
+                        handled = await reopen_tabs(term, entries, recs or {}, pins, hidden,
+                                                    focus.session if focus is not None else None)
+                    else:
+                        handled = {(e["agent"], e["agent_session"]) for e in entries}
+                        log("reopen_discard", n=len(handled))
+                    offer.drop(handled)
+                    continue
+                if action in ("reopen_dismiss", "dismiss_reopen") and offer is not None:
+                    ids = req.get("sessions")
+                    log("reopen_dismiss", n=offer.dismiss(set(ids) if isinstance(ids, list) else None))
+                    continue
+                if action == "close" and sid and not far:
+                    why = await close_tab(term, sid, req.get("last"), ours, overlay_recs=overlay_recs)
+                    log("close", session=sid, ok=why is None, **({"why": why} if why else {}))
+                    continue
+                if action in bus.BUS_ACTIONS and not far:
+                    if bus_tasks is not None:
+                        task = asyncio.create_task(_exec_bus_action(req, notice_ref=bus_notice, hosts=hosts))
+                        bus_tasks.add(task)
+                        task.add_done_callback(bus_tasks.discard)
+                    else:
+                        await _exec_bus_action(req, notice_ref=bus_notice, hosts=hosts)
+                    continue
+                if action == bus.BUS_DROP_ACTION and sid and not far:
+                    job = _exec_bus_drop(term, req, hosts, notice_ref=bus_notice)
+                    if bus_tasks is not None:
+                        task = asyncio.create_task(job)
+                        bus_tasks.add(task)
+                        task.add_done_callback(bus_tasks.discard)
+                    else:
+                        await job
+                    continue
+                if action in bus.BUS_REGISTER_ACTIONS and sid and not far:
+                    rec = (recs or {}).get(sid) or states.read_state(sid)
+                    if bus_tasks is not None:
+                        task = asyncio.create_task(_exec_bus_register(term, sid, req, rec, notice_ref=bus_notice, hosts=hosts))
+                        bus_tasks.add(task)
+                        task.add_done_callback(bus_tasks.discard)
+                    else:
+                        await _exec_bus_register(term, sid, req, rec, notice_ref=bus_notice, hosts=hosts)
+                    continue
+                if action != "raise" or not sid:
+                    continue
+                hidden.pop(sid, None)
+                was_buried = sid in buried_now
+                if was_buried:
+                    await term.unbury(sid, ours.pop(sid, {}), keep_selection=False)
+                    save_buried(ours)
+                await term.refresh()
+                if not term.exists(sid):
+                    log("raise_request", session=sid, found=False)
+                    continue
+                await term.activate(sid)
+                last_focus[sid] = time.time()
+                log("raise_request", session=sid, found=True, was_buried=was_buried,
+                    lag_s=round(time.time() - _num_ts(req.get("ts"), time.time()), 2))
+            except WezTermError as e:
+                log("wezterm_request_failed",
+                    action=str((req or {}).get("action") or "")[:64],
+                    session=str((req or {}).get("session") or "")[:64],
+                    error=str(e)[:200])
+            except (TypeError, ValueError, KeyError) as e:
+                log("bad_request", action=str((req or {}).get("action") or "")[:64], error=str(e)[:200])
+    finally:
+        if direct_ipc and isinstance(ipc_queue, list):
+            ipc_queue[0:0] = [item for item in direct_ipc if isinstance(item, dict)]
 
 
 async def close_tab(term, sid, last, ours, overlay_recs=None):
@@ -1119,6 +1825,13 @@ async def plain_shells(term, recs, skip=None):
             continue
         try:
             job, path = await term.get(p.sid, "job_name"), await term.get(p.sid, "cwd")
+            if (job or "").lstrip("-") in reopen.SHELLS:
+                with contextlib.suppress(Exception):
+                    cmdline = await term.get(p.sid, "command_line")
+                    if cmdline:
+                        refined = wezterm_cli.command_job_name(cmdline)
+                        if refined:
+                            job = refined
         except Exception:  # noqa: BLE001 - a closed session
             continue
         if (job or "").lstrip("-") in reopen.SHELLS and path:
@@ -1226,7 +1939,7 @@ def _host_transports(host):
     return names
 
 
-async def _attached_remote_target(term, host, tmux_session, wz_panes):
+async def _attached_remote_target(term, host, tmux_session, wz_panes, row_pane="", remote_tabs=None):
     """Find `('wezterm', WezPane)` or `('iterm2', session ID)` attached to `host` `tmux_session`,
     plus `(host_in_wezterm, all_attached_sessions_or_None, other_matched_ttys)`."""
     snap_fn = getattr(host, "client_snapshot", None)
@@ -1235,28 +1948,50 @@ async def _attached_remote_target(term, host, tmux_session, wz_panes):
     else:
         clients, unidentified = await asyncio.to_thread(host.clients), set()
     all_attached = None if unidentified is None else ({c[0] for c in clients} | set(unidentified))
+    iterm_term = term if (term is not None and getattr(term, "name", "iterm2") != "wezterm") else None
     iterm_ttys = {}
-    for s in term.session_ids(managed=False, minimized=False) if term is not None else ():
+    iterm_titles = {}
+    for s in iterm_term.session_ids(managed=False, minimized=False) if iterm_term is not None else ():
         try:
-            tty_val = await term.get(s, "tty")
+            tty_val = await iterm_term.get(s, "tty")
             if tty_val:
                 iterm_ttys[s] = tty_val
+                with contextlib.suppress(Exception):
+                    iterm_titles[tty_val] = await iterm_term.get(s, "title") or ""
         except Exception:  # noqa: BLE001 - a closed session
             pass
     wz_ttys = {p: p.tty for p in wz_panes if p.tty}
+    wz_titles = {p.tty: (p.title or "") for p in wz_panes if p.tty}
     if not iterm_ttys and not wz_ttys:
         return None, False, all_attached, set()
     # Query all local ssh ttys (`None`) so ControlMaster age disambiguation sees every terminal's ssh.
     local = await asyncio.to_thread(remote.local_ssh_ends, None)
-    if not clients or not local:
-        return None, False, all_attached, set()
-    by_sess = {sess: remote.match_tabs(clients, local, sess) for sess in {c[0] for c in clients}}
+    by_sess = {sess: remote.match_tabs(clients, local, sess) for sess in {c[0] for c in clients}} if (clients and local) else {}
     other_matched = {t for sess, ttys in by_sess.items() if sess != tmux_session for t in ttys}
-    other_matched |= {t for t in {*iterm_ttys.values(), *wz_ttys.values()}
-                      if remote.runs_elsewhere(host, t, clients, unidentified, local, tmux_session)}
+    if clients and local:
+        other_matched |= {t for t in {*iterm_ttys.values(), *wz_ttys.values()}
+                          if remote.runs_elsewhere(host, t, clients, unidentified, local, tmux_session)}
     wz_tty_set = set(wz_ttys.values())
     host_in_wezterm = bool(wz_tty_set) and any(t in wz_tty_set for ttys in by_sess.values() for t in ttys)
     matched_ttys = by_sess.get(tmux_session) or []
+    if (not matched_ttys and all_attached and tmux_session in all_attached
+            and not getattr(host, "direct", False)):
+        tty_titles = {**iterm_titles, **wz_titles}
+        want_tag = f"{host.name}:{tmux_session}"
+        tagged_ttys = set()
+        if isinstance(remote_tabs, dict):
+            for p_obj, pt in wz_ttys.items():
+                if remote_tabs.get(p_obj.sid) == want_tag:
+                    tagged_ttys.add(pt)
+            for s_id, st in iterm_ttys.items():
+                if remote_tabs.get(s_id) == want_tag:
+                    tagged_ttys.add(st)
+        matched_ttys = await asyncio.to_thread(
+            remote.fallback_target_ttys, host, tmux_session, tty_titles, all_attached, other_matched, row_pane,
+            tagged_ttys=tagged_ttys,
+        )
+        if any(t in wz_tty_set for t in matched_ttys):
+            host_in_wezterm = True
     if not matched_ttys:
         return None, host_in_wezterm, all_attached, other_matched
     wz_hit = next((("wezterm", p) for t in matched_ttys for p, pt in wz_ttys.items() if pt == t), None)
@@ -1267,17 +2002,26 @@ async def _attached_remote_target(term, host, tmux_session, wz_panes):
     return wz_hit or it_hit, host_in_wezterm, all_attached, other_matched
 
 
+RECONNECT_WRAPPERS = {"wez-ssh", "autossh"}
+
+
 def _tagged_pane_disposition(job, tty, host, tmux_session, all_attached, other_matched_ttys):
-    """Classify an unattached tagged pane: `'reconnect'` (plain shell), `'select'` (NAT, proxy, or
+    """Classify an unattached tagged pane: `'reconnect'` (plain interactive shell), `'activate'`
+    (reconnect wrapper such as `wez-ssh` in its reconnect sleep), `'select'` (NAT, proxy, or
     custom transport while `tmux_session` still has an attached client), or `'stale'` (unrelated
     foreground app, zero attached clients for `tmux_session`, or proven to show something else)."""
     if job in remote.SHELLS:
         return "reconnect"
-    if job not in _host_transports(host):
-        return "stale"
-    if all_attached is not None and tmux_session not in all_attached:
+    transports = _host_transports(host)
+    custom_wrappers = transports - {"ssh", "mosh", "mosh-client"}
+    is_wrapper = job in RECONNECT_WRAPPERS or job in custom_wrappers
+    if not is_wrapper and job not in transports:
         return "stale"
     if tty and tty in other_matched_ttys:
+        return "stale"
+    if is_wrapper and (all_attached is None or tmux_session not in all_attached):
+        return "activate"
+    if all_attached is not None and tmux_session not in all_attached:
         return "stale"
     return "select"
 
@@ -1295,6 +2039,16 @@ async def cancel_wz_focus_tasks(wz_state):
     if isinstance(wz_state, dict):
         wz_state.get("tasks", set()).clear()
         wz_state.get("in_flight", set()).clear()
+
+
+async def cancel_bus_tasks(bus_tasks):
+    tasks = list(bus_tasks or ())
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if isinstance(bus_tasks, set):
+        bus_tasks.clear()
 
 
 async def _probe_wezterm_ssh(sid, tty, fg_pid, hosts, remote_tabs, wz_state, probe_ts=None):
@@ -1430,9 +2184,10 @@ async def raise_remote(term, host, row, remote_tabs):
         sock_info = wezterm_cli.socket_for_sid(wezterm_cli.make_sid(wz_gui_pid, 0))
     live_wz_sids = {p.sid for p in wz_panes}
     wezterm_cli.prune_remote_tabs(remote_tabs, live_wz_sids)
+    iterm_term = term if (term is not None and getattr(term, "name", "iterm2") != "wezterm") else None
 
     target, host_in_wezterm, all_attached, other_matched = await _attached_remote_target(
-        term, host, row["tmux_session"], wz_panes,
+        iterm_term, host, row["tmux_session"], wz_panes, row_pane=row.get("pane", ""), remote_tabs=remote_tabs,
     )
     target_mode = "select" if target is not None else None
     if target is not None:
@@ -1441,8 +2196,8 @@ async def raise_remote(term, host, row, remote_tabs):
             if remote_tabs.get(obj.sid) != tag:
                 remote_tabs[obj.sid] = tag
                 wezterm_cli.save_remote_tabs(remote_tabs)
-        elif await remote_tag(term, obj, remote_tabs) != tag:
-            await term.set_tag(obj, tag)
+        elif iterm_term is not None and await remote_tag(iterm_term, obj, remote_tabs) != tag:
+            await iterm_term.set_tag(obj, tag)
             remote_tabs[obj] = tag
 
     if target is None:
@@ -1458,11 +2213,18 @@ async def raise_remote(term, host, row, remote_tabs):
             remote_tabs.pop(p.sid, None)
             wezterm_cli.save_remote_tabs(remote_tabs)
         it_tagged = None
-        for s in term.session_ids(managed=False, minimized=False) if term is not None else ():
-            if it_tagged is None and await remote_tag(term, s, remote_tabs) == tag:
-                s_job = await term.get(s, "job_name")
+        for s in iterm_term.session_ids(managed=False, minimized=False) if iterm_term is not None else ():
+            if it_tagged is None and await remote_tag(iterm_term, s, remote_tabs) == tag:
+                s_job = await iterm_term.get(s, "job_name")
+                if s_job in remote.SHELLS:
+                    try:
+                        s_cmd = await iterm_term.get(s, "command_line")
+                    except Exception:  # noqa: BLE001
+                        s_cmd = ""
+                    if s_cmd:
+                        s_job = wezterm_cli.command_job_name(s_cmd) or s_job
                 try:
-                    s_tty = await term.get(s, "tty")
+                    s_tty = await iterm_term.get(s, "tty")
                 except Exception:  # noqa: BLE001
                     s_tty = ""
                 disp = _tagged_pane_disposition(
@@ -1471,7 +2233,7 @@ async def raise_remote(term, host, row, remote_tabs):
                 if disp != "stale":
                     it_tagged = ("iterm2", s, disp)
                 else:
-                    await term.set_tag(s, "")
+                    await iterm_term.set_tag(s, "")
                     remote_tabs[s] = ""
         chosen = (it_tagged or wz_tagged) if pref == "iterm2" else (wz_tagged or it_tagged)
         if chosen is not None:
@@ -1497,6 +2259,8 @@ async def raise_remote(term, host, row, remote_tabs):
                     log("remote_raise", host=host.name, pane=row["pane"], ok=False,
                         why="wezterm send-text failed", tab=obj.sid, terminal="wezterm")
                     return False
+            elif target_mode == "activate":
+                await asyncio.to_thread(host.select, row["pane"])
             else:
                 if await asyncio.to_thread(host.select, row["pane"]) is False:
                     log("remote_raise", host=host.name, pane=row["pane"], ok=False,
@@ -1514,6 +2278,8 @@ async def raise_remote(term, host, row, remote_tabs):
                     why="no attach command", tab=obj, terminal="iterm2")
                 return False
             await term.send_text(obj, command + "\n")
+        elif target_mode == "activate":
+            await asyncio.to_thread(host.select, row["pane"])
         else:
             if await asyncio.to_thread(host.select, row["pane"]) is False:
                 log("remote_raise", host=host.name, pane=row["pane"], ok=False,
@@ -1527,7 +2293,7 @@ async def raise_remote(term, host, row, remote_tabs):
         log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="no attach command")
         return False
 
-    if pref == "wezterm" or term is None:
+    if pref == "wezterm" or iterm_term is None:
         use_wezterm = True
     elif pref == "iterm2":
         use_wezterm = False
@@ -1567,26 +2333,73 @@ async def raise_remote(term, host, row, remote_tabs):
                 return False
             log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=new_sid, terminal="wezterm")
             return True
-        if term is None or pref == "wezterm":
+        if iterm_term is None or pref == "wezterm":
             log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="wezterm spawn failed")
             return False
 
-    it_target = await new_front_tab(term)
-    await term.set_tag(it_target, tag)
+    it_target = await new_front_tab(iterm_term)
+    await iterm_term.set_tag(it_target, tag)
     remote_tabs[it_target] = tag
     await asyncio.sleep(0.5)  # let the new shell start, so it reads the typed text at its prompt
-    await term.send_text(it_target, command + "\n")
-    await term.activate(it_target)
+    await iterm_term.send_text(it_target, command + "\n")
+    await iterm_term.activate(it_target)
     log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=it_target, terminal="iterm2")
     return True
 
 
-def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at, notified, notify_reset):
+def _authorized_host_devices(hosts) -> dict[str, set[str]]:
+    """Map `{host.name: allowed_bus_device_ids}` without letting one host's auto-discovered
+    `bus_device` claim another host's `name` or configured `device` alias."""
+    out: dict[str, set[str]] = {}
+    host_list = list(hosts or ())
+    for h in host_list:
+        cfg_dev = getattr(h, "configured_device", None)
+        reserved_by_others = {
+            ident
+            for o in host_list if o is not h
+            for ident in (o.name, getattr(o, "configured_device", None))
+            if ident
+        }
+        fn = getattr(h, "authorized_devices", None)
+        raw = set(fn()) if callable(fn) else {h.name, *([cfg_dev] if cfg_dev else [])}
+        allowed = {d for d in raw if d == h.name or d == cfg_dev or d not in reserved_by_others}
+        out[h.name] = allowed
+    return out
+
+
+def _device_file_drop_permissions(hosts, host_devices: dict[str, set[str]] | None = None) -> dict[str, bool]:
+    """Map authorized remote `agent-bus` device IDs to `can_file_drop` so `bus_remote` rows
+    belonging to configured `'observe'`-only or untrusted hosts cannot accept file drops."""
+    auth = host_devices if isinstance(host_devices, dict) else _authorized_host_devices(hosts)
+    out: dict[str, bool] = {}
+    for h in hosts or ():
+        allows = trusted.host_allows(h, "file_drop")
+        for dev in auth.get(h.name, ()):
+            if isinstance(dev, str) and dev and dev != "local":
+                out[dev] = out.get(dev, True) and allows
+    return out
+
+
+def _owns_tab_id(sid: str, term_name: str) -> bool:
+    """True when local session `sid` belongs to `term_name` (`wz-*` for WezTerm, non-`wz-*` for iTerm2)."""
+    is_wz = bool(states.WEZTERM_ID_RE.fullmatch(str(sid)))
+    return is_wz if term_name == "wezterm" else not is_wz
+
+
+def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at, notified, notify_reset,
+                      device_file_drop: dict[str, bool] | None = None):
     """Panel rows of the remote hosts' agents. Claude's status file has no "done": a remote agent
     that went from working to idle shows as done until the person looks at it (focus or click)."""
+    dev_drop = _device_file_drop_permissions(hosts) if device_file_drop is None else device_file_drop
     out = []
     for rank, h in enumerate(hosts):
         fresh = h.fresh_rows(now)
+        with getattr(h, "lock", None) or contextlib.nullcontext():
+            is_trusted, bus_ok = getattr(h, "trusted", False), getattr(h, "has_bus", False)
+        caps = sorted(trusted.host_capabilities(h))
+        can_team = trusted.host_allows(h, "team")
+        can_close_host = trusted.host_allows(h, "close")
+        can_file_drop = trusted.host_allows(h, "file_drop")
         order = remote_order(rank, fresh)
         for key, r in fresh.items():
             sid = f"{h.name}:{key}"
@@ -1608,43 +2421,537 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                 notified.add((sid, resets))
                 notify("Agent can continue", f"{r['name']} ({h.name}): the usage limit is over")
                 log("limit_reset_notify", session=sid)
+            row_closable = bool(can_close_host and r.get("pane") and not _is_windows_unclosable_row(key, r, h))
+            row_bus_dev = (r.get("bus") or {}).get("device") if isinstance(r.get("bus"), dict) else None
+            if not (isinstance(row_bus_dev, str) and row_bus_dev and row_bus_dev != "local"):
+                if callable(getattr(h, "change_windows_bus", None)) and not r.get("win_native"):
+                    row_bus_dev = getattr(h, "wsl_bus_device", None) or getattr(h, "configured_device", None) or h.name
+                else:
+                    row_bus_dev = getattr(h, "effective_device", h.name)
+            row_can_file_drop = bool(can_file_drop and dev_drop.get(row_bus_dev, True))
             out.append({"session": sid, "name": r["name"], "agent": r["agent"], "state": state, "cwd": r["cwd"],
                         "detail": r.get("detail", ""), "question": r.get("question"), "resets_at": resets,
                         "since": r["since"], "last": r["since"], "buried": False, "focused": focused,
                         "pinned": sid in pins, "model": r.get("model"), "cpu": r.get("cpu"),
                         "mem_mb": r.get("mem_mb"), "hot": False, "quota": r.get("quota"), "status": r.get("status"),
-                        "bus": r.get("bus"), "trusted": h.trusted, "bus_ok": h.has_bus, "agent_session": r.get("agent_session"),
+                        "bus": r.get("bus"), "trusted": is_trusted, "bus_ok": bus_ok,
+                        "permissions": caps, "can_team": can_team,
+                        "can_close": row_closable,
+                        "can_file_drop": row_can_file_drop,
+                        "win_native": bool(r.get("win_native")),
+                        "agent_session": r.get("agent_session"),
                         "unseen": state == states.DONE and not focused and lf < r["since"],
                         "host": h.name, "place": f"{r['tmux_session']}:{r['window']}" if r["pane"] else None, "order": order[key]})
     return out
 
 
-async def restore_all(term):
-    """Newest bury first: each saved index is exact for the window as it was at that bury."""
+async def restore_all(term, filter_fn=None) -> bool:
+    """Newest bury first: each saved index is exact for the window as it was at that bury.
+    Returns True when every targeted entry was found and unburied cleanly."""
     buried = load_buried()
-    for sid, info in sorted(buried.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True):
-        await wait_keyboard_quiet(5)  # run.sh stop waits up to 120 s
+    items = [(sid, info) for sid, info in buried.items() if filter_fn is None or filter_fn(sid)]
+    if not items:
+        return True
+    all_ok = True
+    await wait_keyboard_quiet(5)  # wait at most once for the whole batch
+    for sid, info in sorted(items,
+                            key=lambda kv: _num_ts(kv[1].get("ts") if isinstance(kv[1], dict) else None, 0.0),
+                            reverse=True):
         ok = await term.unbury(sid, info)
+        if not ok:
+            all_ok = False
         log("restore", session=sid, found=ok)
-        buried.pop(sid)
-        save_buried(buried)
+        cur = load_buried()
+        cur.pop(sid, None)
+        save_buried(cur)
+    return all_ok
 
 
-def new_remote_runtime(shared_hosts=False):
-    return {"done": {}, "notified": set(), "last_focus": {}, "hosts": None, "shared_hosts": bool(shared_hosts)}
+RELOAD = "reload"
+AUTORELOAD_SETTLE_S = 2.0
+PACKAGE_DIR = Path(__file__).resolve().parent
+_pending_reload = False
+_sigusr1_managed = False
+_stop_requested = False
+VALID_TERMINALS = ("iterm2", "wezterm", "auto")
 
 
-def _acquire_remote_hosts(rt):
+def _note_usr1(_signum, _frame):
+    global _pending_reload
+    _pending_reload = True
+
+
+def install_sigusr1_fallback():
+    """Restore the process-level SIGUSR1 handler whenever an asyncio event loop detaches."""
+    if _sigusr1_managed and hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _note_usr1)
+
+
+def configured_terminal(config=None) -> str:
+    cfg = states.load_config() if config is None else config
+    raw = cfg.get("terminal") if isinstance(cfg, dict) else None
+    val = raw.strip().lower() if isinstance(raw, str) else "iterm2"
+    return val if val in VALID_TERMINALS else "iterm2"
+
+
+def wezterm_running() -> bool:
+    sock, gui_pid = wezterm_cli.gui_socket_and_pid()
+    return sock is not None and gui_pid is not None
+
+
+def validate_config(data) -> None:
+    """Validate types and bounds of `config.json` before applying live edits or passing `--check`."""
+    if not isinstance(data, dict):
+        raise TypeError("config root must be a JSON object")
+    if "terminal" in data:
+        t = data["terminal"]
+        if not isinstance(t, str) or t.strip().lower() not in VALID_TERMINALS:
+            raise ValueError('"terminal" must be "iterm2", "wezterm", or "auto"')
+    if "update_check" in data and not isinstance(data["update_check"], bool):
+        raise TypeError('"update_check" must be a boolean')
+    if "panel" in data and not isinstance(data["panel"], dict):
+        raise TypeError('"panel" must be an object')
+    if "daemon" in data:
+        d = data["daemon"]
+        if not isinstance(d, dict):
+            raise TypeError('"daemon" must be an object')
+        if "n_active" in d:
+            n = d["n_active"]
+            if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+                raise ValueError('"daemon.n_active" must be an integer >= 1')
+        for num_key in ("cap_grace_min", "idle_min", "working_park_s", "cpu_hot_pct", "cpu_hot_min"):
+            if num_key in d:
+                val = d[num_key]
+                if not _is_finite_num(val) or val < 0:
+                    raise ValueError(f'"daemon.{num_key}" must be a finite number >= 0')
+        for bool_key in ("notify_limit_reset", "reopen", "reopen_agy_bus_capture"):
+            if bool_key in d and not isinstance(d[bool_key], bool):
+                raise TypeError(f'"daemon.{bool_key}" must be a boolean')
+    if "agents" in data:
+        ag = data["agents"]
+        if not isinstance(ag, dict):
+            raise TypeError('"agents" must be an object')
+        if "extra" in ag:
+            extra = ag["extra"]
+            if not isinstance(extra, list) or not all(isinstance(x, str) and x.strip() for x in extra):
+                raise TypeError('"agents.extra" must be a list of non-empty strings')
+    if "remote" in data:
+        rem = data["remote"]
+        if not isinstance(rem, dict):
+            raise TypeError('"remote" must be an object')
+        if "terminal" in rem:
+            rt = rem["terminal"]
+            if not isinstance(rt, str) or rt.strip().lower() not in remote.REMOTE_TERMINALS:
+                raise ValueError('"remote.terminal" must be "auto", "wezterm", or "iterm2"')
+        if "trusted" in rem and not trusted.valid_rule(rem["trusted"]):
+            raise ValueError('"remote.trusted" must be true, false, "tailscale", or "tailscale-all"')
+        if "trusted_tags" in rem and rem["trusted_tags"] is not None:
+            tt = rem["trusted_tags"]
+            if not isinstance(tt, list) or not all(isinstance(x, str) and x.strip() for x in tt):
+                raise TypeError('"remote.trusted_tags" must be a list of tag strings')
+        if "permissions" in rem and not trusted.valid_permissions(rem["permissions"]):
+            raise ValueError('"remote.permissions" must be "observe", "peer", "full", or a capability list')
+        if "idle_interval_s" in rem and rem["idle_interval_s"] not in (None, False):
+            ii = rem["idle_interval_s"]
+            if not _is_finite_num(ii) or ii < 0:
+                raise ValueError('"remote.idle_interval_s" must be >= 0')
+        if "hosts" in rem:
+            hs = rem["hosts"]
+            if not isinstance(hs, list):
+                raise TypeError('"remote.hosts" must be a list')
+            seen_names: set[str] = set()
+            for i, h in enumerate(hs):
+                if not isinstance(h, dict):
+                    raise TypeError(f'"remote.hosts[{i}]" must be an object')
+                if "enabled" in h and not isinstance(h["enabled"], bool):
+                    raise TypeError(f'"remote.hosts[{i}].enabled" must be a boolean')
+                if "permissions" in h and not trusted.valid_permissions(h["permissions"]):
+                    raise ValueError(f'"remote.hosts[{i}].permissions" is invalid')
+                raw_name = h.get("name")
+                if raw_name is not None:
+                    if not isinstance(raw_name, str) or not remote.NAME_RE.fullmatch(raw_name):
+                        raise ValueError(f'"remote.hosts[{i}].name" is invalid')
+                    if raw_name in seen_names:
+                        raise ValueError(f'duplicate host name "{raw_name}" in "remote.hosts"')
+                    seen_names.add(raw_name)
+                if h.get("enabled", True) is False:
+                    continue
+                if not isinstance(raw_name, str) or not remote.NAME_RE.fullmatch(raw_name):
+                    raise ValueError(f'"remote.hosts[{i}].name" is required for enabled hosts')
+                if "device" in h and h["device"] is not None:
+                    dev = h["device"]
+                    if not isinstance(dev, str) or not remote.NAME_RE.fullmatch(dev.strip()):
+                        raise ValueError(f'"remote.hosts[{i}].device" is invalid')
+                conn = h.get("connect")
+                if not isinstance(conn, list) or not conn or not all(isinstance(x, str) and x for x in conn):
+                    raise TypeError(f'"remote.hosts[{i}].connect" must be a non-empty list of strings')
+                if "share_connection" in h and not isinstance(h["share_connection"], bool):
+                    raise TypeError(f'"remote.hosts[{i}].share_connection" must be a boolean')
+                if "attach" in h and h["attach"] is not None and not isinstance(h["attach"], str):
+                    raise TypeError(f'"remote.hosts[{i}].attach" must be a string')
+                if "terminal" in h:
+                    ht = h["terminal"]
+                    if not isinstance(ht, str) or ht.strip().lower() not in remote.REMOTE_TERMINALS:
+                        raise ValueError(f'"remote.hosts[{i}].terminal" must be "auto", "wezterm", or "iterm2"')
+                if "interval_s" in h:
+                    iv = h["interval_s"]
+                    if not _is_finite_num(iv) or iv < 1:
+                        raise ValueError(f'"remote.hosts[{i}].interval_s" must be >= 1')
+                if "idle_interval_s" in h and h["idle_interval_s"] not in (None, False):
+                    hiv = h["idle_interval_s"]
+                    if not _is_finite_num(hiv) or hiv < 0:
+                        raise ValueError(f'"remote.hosts[{i}].idle_interval_s" must be >= 0')
+                if "trusted" in h and not trusted.valid_rule(h["trusted"]):
+                    raise ValueError(f'"remote.hosts[{i}].trusted" is invalid')
+                if "trusted_tags" in h and h["trusted_tags"] is not None:
+                    htt = h["trusted_tags"]
+                    if not isinstance(htt, list) or not all(isinstance(x, str) and x.strip() for x in htt):
+                        raise TypeError(f'"remote.hosts[{i}].trusted_tags" must be a list of strings')
+                if "wsl" in h and h["wsl"] is not None:
+                    from agent_hover import windows_host
+                    if not windows_host.valid_wsl(h["wsl"]):
+                        raise ValueError(f'"remote.hosts[{i}].wsl" is invalid')
+
+
+def _active_config_path() -> Path:
+    return states.CONFIG_FILE if states.CONFIG_FILE != states._ORIG_CONFIG_FILE else (states.HOME / "config.json")
+
+
+class ConfigWatcher:
+    """Watch `~/.agent-hover/config.json` `(st_ino, st_mtime_ns, st_size)` once per tick.
+    Logs `config_error` once per broken file signature and keeps the last valid config."""
+
+    def __init__(self, initial=None, log_fn=None):
+        self.log = log_fn or log
+        self.path = _active_config_path()
+        self.sig = self._stat_sig(self.path)
+        self.bad_sig = None
+        if isinstance(initial, dict):
+            self.config = dict(initial)
+        else:
+            loaded = states.load_config()
+            try:
+                validate_config(loaded)
+                self.config = loaded
+            except (TypeError, ValueError, KeyError, AttributeError) as e:
+                self.bad_sig = self.sig
+                self.log("config_error", path=str(self.path), error=str(e)[:200])
+                self.config = {}
+
+    @staticmethod
+    def _stat_sig(path: Path):
+        try:
+            st = path.stat()
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "err"
+
+    def poll(self) -> tuple[bool, dict]:
+        p = _active_config_path()
+        sig = self._stat_sig(p)
+        if p == self.path and sig == self.sig:
+            return False, self.config
+        self.path = p
+        if sig == "err":
+            return False, self.config
+        if sig is None:
+            changed = bool(self.config)
+            self.sig = None
+            self.bad_sig = None
+            self.config = {}
+            return changed, self.config
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            validate_config(data)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            self.sig = sig
+            if self.bad_sig != sig:
+                self.bad_sig = sig
+                self.log("config_error", path=str(p), error=str(e)[:200])
+            return False, self.config
+        changed = data != self.config
+        self.sig = sig
+        self.bad_sig = None
+        self.config = data
+        return changed, self.config
+
+
+def _host_sig(h):
+    fn = getattr(h, "config_signature", None)
+    if callable(fn):
+        return fn()
+    return (type(h).__name__, getattr(h, "name", ""), tuple(getattr(h, "connect", ())))
+
+
+def reconcile_remote_hosts(current_hosts, config, log_fn=None, start=True, async_stop=True):
+    """Reconcile live remote `Host` objects against `config`:
+    keep unchanged hosts running with their existing mux connections and cached state;
+    mark removed/disabled/reconfigured old hosts stopped synchronously in 0 ms and offload blocking
+    `ssh -O exit` mux teardown to a daemon thread so the 1 s event loop never stalls."""
+    say = log_fn or log
+    desired = remote.load_hosts(config, log=say)
+    old_by_name = {h.name: h for h in (current_hosts or ())}
+    desired_by_name = {h.name: h for h in desired}
+    to_stop = []
+    for name, old_h in old_by_name.items():
+        new_h = desired_by_name.get(name)
+        if new_h is None or _host_sig(old_h) != _host_sig(new_h):
+            mark_fn = getattr(old_h, "mark_stopped", None)
+            if callable(mark_fn):
+                mark_fn()
+            to_stop.append(old_h)
+    for old_h in to_stop:
+        if async_stop:
+            threading.Thread(
+                target=old_h.stop, name=f"remote-stop-{getattr(old_h, 'name', '?')}", daemon=True,
+            ).start()
+        else:
+            old_h.stop()
+    out = []
+    for new_h in desired:
+        old_h = old_by_name.get(new_h.name)
+        stopped_ev = getattr(old_h, "stopped", None) if old_h is not None else None
+        still_alive = (old_h is not None
+                       and not getattr(old_h, "_stopped", False)
+                       and not (stopped_ev is not None and stopped_ev.is_set()))
+        if still_alive and _host_sig(old_h) == _host_sig(new_h):
+            out.append(old_h)
+        else:
+            if start:
+                new_h.start()
+            out.append(new_h)
+    return out
+
+
+def verify_daemon_check(python_exe=None, timeout=10.0) -> tuple[bool, str]:
+    """Run `python -m agent_hover.daemon --check` in a clean subprocess before auto-reloading."""
+    exe = python_exe or sys.executable
+    try:
+        proc = subprocess.Popen(
+            [exe, "-m", "agent_hover.daemon", "--check"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(REPO), env={**os.environ, "AGENT_HOVER_AUTORELOAD": "0"},
+            start_new_session=True,
+        )
+    except OSError as e:
+        return False, str(e)
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        remote._kill_and_reap(proc)
+        return False, "timeout"
+    out_s = out_b.decode("utf-8", "replace")
+    err_s = err_b.decode("utf-8", "replace")
+    ok = proc.returncode == 0 and "agent-hover: ready" in out_s
+    return ok, (err_s.strip() or out_s.strip())[-200:]
+
+
+def _package_py_snapshot(pkg_dir: Path = PACKAGE_DIR) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    for folder in (pkg_dir, pkg_dir / "backends"):
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    if entry.name.endswith(".py") and not entry.name.startswith("."):
+                        try:
+                            st = entry.stat()
+                            snap[entry.path] = (st.st_mtime_ns, st.st_size)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    return snap
+
+
+class CodeReloadWatcher:
+    """Watch `agent_hover/**/*.py` for settled edits (`2.0 s`) and validate `--check` before auto-reloading."""
+
+    def __init__(self, pkg_dir: Path = PACKAGE_DIR, settle_s: float = AUTORELOAD_SETTLE_S,
+                 checker=verify_daemon_check, log_fn=None):
+        self.pkg_dir = pkg_dir
+        self.settle_s = settle_s
+        self.checker = checker
+        self.log = log_fn or log
+        self.baseline = _package_py_snapshot(pkg_dir)
+        self.changed_snap = None
+        self.changed_at = None
+        self.failed_snap = None
+
+    @staticmethod
+    def enabled() -> bool:
+        return os.environ.get("AGENT_HOVER_AUTORELOAD", "1") != "0"
+
+    def _ready_to_verify(self, now_mono: float | None = None) -> dict[str, tuple[int, int]] | None:
+        if not self.enabled():
+            return None
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        cur = _package_py_snapshot(self.pkg_dir)
+        if cur == self.baseline:
+            self.changed_snap = None
+            self.changed_at = None
+            self.failed_snap = None
+            return None
+        if cur != self.changed_snap:
+            self.changed_snap = cur
+            self.changed_at = now_m
+            self.failed_snap = None
+            return None
+        if self.changed_at is None or (now_m - self.changed_at) < self.settle_s:
+            return None
+        if self.failed_snap == cur:
+            return None
+        return cur
+
+    def poll(self, now_mono: float | None = None) -> bool:
+        cur = self._ready_to_verify(now_mono)
+        if cur is None:
+            return False
+        ok, detail = self.checker()
+        if ok:
+            return True
+        self.failed_snap = cur
+        self.log("autoreload_check_failed", error=str(detail)[:200])
+        return False
+
+    async def poll_async(self, now_mono: float | None = None) -> bool:
+        cur = self._ready_to_verify(now_mono)
+        if cur is None:
+            return False
+        ok, detail = await asyncio.to_thread(self.checker)
+        if ok:
+            return True
+        self.failed_snap = cur
+        self.log("autoreload_check_failed", error=str(detail)[:200])
+        return False
+
+
+RELOAD_BUS_DRAIN_TIMEOUT_S = 95.0  # covers 60s agy promotion + 90s cross-device sync in _exec_bus_drop
+MAX_RELOAD_IPC_FD_BYTES = 1048576
+
+
+def _consume_reload_ipc_fd(fd: int | None) -> list[dict]:
+    """Read and immediately close an unlinked inherited `--reload-ipc-fd` across `os.execv`."""
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        return []
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+        while total <= MAX_RELOAD_IPC_FD_BYTES:
+            buf = os.read(fd, min(65536, MAX_RELOAD_IPC_FD_BYTES + 1 - total))
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+    except OSError:
+        return []
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    if total > MAX_RELOAD_IPC_FD_BYTES or not chunks:
+        return []
+    try:
+        raw = json.loads(b"".join(chunks).decode("utf-8", "strict"))
+    except (UnicodeDecodeError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict) and validate_ipc_request(item) is None]
+
+
+def _open_reload_ipc_fd(items: list[dict] | None) -> int | None:
+    """Write validated leftover IPC requests into an unlinked anonymous temporary file descriptor."""
+    valid = [item for item in (items or ()) if isinstance(item, dict) and validate_ipc_request(item) is None]
+    if not valid:
+        return None
+    payload = json.dumps(valid, allow_nan=False).encode("utf-8")
+    if len(payload) > MAX_RELOAD_IPC_FD_BYTES:
+        return None
+    tmpf = tempfile.TemporaryFile(mode="w+b")
+    try:
+        tmpf.write(payload)
+        tmpf.flush()
+        os.lseek(tmpf.fileno(), 0, os.SEEK_SET)
+        fd = os.dup(tmpf.fileno())
+    finally:
+        tmpf.close()
+    try:
+        os.set_inheritable(fd, True)
+        return fd
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+
+def _strip_internal_reload_flags(argv: list[str]) -> list[str]:
+    """Strip one-shot reload flags (`--keep-buried`, `--reload-ipc-fd`) before `os.execv`."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--keep-buried":
+            i += 1
+            continue
+        if arg == "--reload-ipc-fd":
+            i += 2
+            continue
+        if arg.startswith("--reload-ipc-fd="):
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
+def _get_shared_code_watcher(rt: dict | None) -> CodeReloadWatcher:
+    if isinstance(rt, dict):
+        cw = rt.get("code_watcher")
+        if isinstance(cw, CodeReloadWatcher):
+            return cw
+        cw = CodeReloadWatcher(log_fn=log)
+        rt["code_watcher"] = cw
+        return cw
+    return CodeReloadWatcher(log_fn=log)
+
+
+def _has_active_bus_tasks(bus_tasks: set) -> bool:
+    return any(not t.done() for t in list(bus_tasks))
+
+
+def new_remote_runtime(shared_hosts=False, initial_ipc: list[dict] | None = None):
+    return {
+        "done": {},
+        "notified": set(),
+        "last_focus": {},
+        "hosts": None,
+        "shared_hosts": bool(shared_hosts),
+        "cfg_watcher": None,
+        "code_watcher": None,
+        "ipc_queue": list(initial_ipc) if initial_ipc else [],
+        "iterm_retry_after": 0.0,
+        "wz_retry_after": 0.0,
+    }
+
+
+def _acquire_remote_hosts(rt, config=None):
     """Return `(hosts, owns_hosts)`. When `rt['shared_hosts']` is True (`run_reconnecting`),
-    hosts start once and keep scanning across mode transitions and failed iTerm2 connect retries."""
+    hosts persist across mode transitions and reconcile against `config` on every transition."""
+    cfg = states.load_config() if config is None else config
     if rt is not None and rt.get("shared_hosts"):
-        if not rt.get("hosts"):  # none yet, or none in config.json at the last look
-            hosts = remote.load_hosts(states.load_config(), log=log)
+        cur = rt.get("hosts")
+        if cur is None:
+            hosts = remote.load_hosts(cfg, log=log)
             for h in hosts:
                 h.start()
             rt["hosts"] = hosts
+        else:
+            rt["hosts"] = reconcile_remote_hosts(cur, cfg, log_fn=log, start=True)
         return rt["hosts"], False
-    hosts = remote.load_hosts(states.load_config(), log=log)
+    hosts = remote.load_hosts(cfg, log=log)
     for h in hosts:
         h.start()
     return hosts, True
@@ -1658,26 +2965,64 @@ def stop_remote_runtime(rt):
         rt["hosts"] = None
 
 
-async def run(conn, args, remote_rt=None):
-    term = await ITerm2Backend.connect(conn, ONLY_WINDOWS)
+async def run(conn, args, remote_rt=None, term=None):
+    global _pending_reload
+    if term is None:
+        term = await ITerm2Backend.connect(conn, ONLY_WINDOWS)
     if args.restore:
-        await restore_all(term)
-        return
+        return await restore_all(term)
+    rt = new_remote_runtime() if remote_rt is None else remote_rt
+    cfg_watcher = rt.get("cfg_watcher")
+    if not isinstance(cfg_watcher, ConfigWatcher):
+        cfg_watcher = ConfigWatcher(log_fn=log)
+        rt["cfg_watcher"] = cfg_watcher
+    apply_config(args, cfg_watcher.config)
     cfg = Config(n_active=args.n, idle_park_s=args.idle_min * 60, working_park_s=args.working_park_s,
                  cap_grace_s=args.cap_grace_min * 60)
     focus = Focus()
     await focus.refresh(term)
 
     stop = asyncio.Event()
+    reload_ev = asyncio.Event()
+    switch_terminal_ev = asyncio.Event()
+    stop_requested = [False]
+    reload_reason = ["sigusr1"]
+    reload_requested_at = [0.0]
+    switch_requested_at = [0.0]
+    bus_tasks = set()
     loop = asyncio.get_running_loop()
+
+    def _request_stop():
+        global _pending_reload
+        _pending_reload = False
+        stop_requested[0] = True
+        reload_requested_at[0] = 0.0
+        switch_requested_at[0] = 0.0
+        reload_ev.clear()
+        switch_terminal_ev.clear()
+        stop.set()
+
+    def _request_reload():
+        if stop_requested[0]:
+            return
+        if not reload_requested_at[0]:
+            reload_requested_at[0] = time.monotonic()
+        if not _has_active_bus_tasks(bus_tasks):
+            reload_ev.set()
+            stop.set()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, _request_stop)
+    if hasattr(signal, "SIGUSR1"):
+        loop.add_signal_handler(signal.SIGUSR1, _request_reload)
+    if _pending_reload:
+        _pending_reload = False
+        _request_reload()
 
     started = time.time()
     # Last focus and state start of each tab, from before a restart (activity.py): a tab with
     # them keeps its real last activity, so a restart does not make every tab look recent.
     saved_focus, saved_since = activity.load(started)
-    rt = new_remote_runtime() if remote_rt is None else remote_rt
     merged_focus = dict(saved_focus)
     for k, ts_val in rt["last_focus"].items():
         if ts_val > merged_focus.get(k, 0.0):
@@ -1690,6 +3035,8 @@ async def run(conn, args, remote_rt=None):
     hidden = load_hidden()  # session -> its state when the person hid it (panel): buried until that changes
     # The sessions open before a restart: saved each change; offered once at a start (reopen.py).
     saver, offer = reopen.Recorder(), reopen.Offer()
+    last_saved_sessions = None
+    ours = load_buried()
     # Time the Mac slept (lid closed): idle times leave it out (sleeps.py).
     slept = sleeps.Sleeps()
     last_sleep = sleeps.kernel_last_sleep()
@@ -1697,8 +3044,9 @@ async def run(conn, args, remote_rt=None):
         slept.add(*last_sleep)
     slept.observe(time.time())
     offer.expire(started)
-    reopen_on = not (isinstance(states.load_config().get("daemon"), dict)
-                     and states.load_config()["daemon"].get("reopen") is False)
+    init_cfg = cfg_watcher.config
+    daemon_cfg = init_cfg.get("daemon") if isinstance(init_cfg.get("daemon"), dict) else {}
+    reopen_on = daemon_cfg.get("reopen") is not False
     reopen_at = started + reopen.CHECK_AFTER_S if reopen_on and saver.prev else None
     deferring = False  # automatic unburies wait while the person types
     since = dict(saved_since)  # session -> (state, time the daemon first saw that state)
@@ -1711,26 +3059,63 @@ async def run(conn, args, remote_rt=None):
     agy_ts, claude_ts = 0.0, 0.0
     quotas, quota_ts = {}, 0.0  # session -> usage limits of its agent (quota.py)
     subs, agy_tasks, subs_ts, held, listed = {}, {}, 0.0, set(), []  # session -> its subagents / agy tasks (subagents.py)
+    real, recs, where = {}, {}, {}
     statuses = {}  # session -> model, effort and context use of its agent session (quota.py)
-    daemon_cfg = states.load_config().get("daemon")
-    notify_reset = not (isinstance(daemon_cfg, dict) and daemon_cfg.get("notify_limit_reset") is False)
-    update_on = states.load_config().get("update_check") is True
+    notify_reset = daemon_cfg.get("notify_limit_reset") is not False
+    update_on = init_cfg.get("update_check") is True
     update = load_update() if update_on else {}
     update_ts = update.get("checked", 0.0) if isinstance(update.get("checked"), (int, float)) else 0.0
     seed_checked, seed_ts = {}, 0.0
-    hosts, owns_hosts = _acquire_remote_hosts(rt)
+    hosts, owns_hosts = _acquire_remote_hosts(rt, config=init_cfg)
+    code_watcher = _get_shared_code_watcher(rt)
+    shared_ipc_queue = rt.setdefault("ipc_queue", [])
+    ipc_server = RequestSocketServer(log_fn=log, queue=shared_ipc_queue)
+    await ipc_server.start()
     remote_tabs = wezterm_cli.load_remote_tabs()
     remote_done, remote_notified = rt["done"], rt["notified"]
     wz_focus = new_wz_focus_state()
-    bus_tasks = set()
     bus_notice = [None]
-    log("start", apply=args.apply, n=cfg.n_active, cap_grace_s=cfg.cap_grace_s, idle_park_s=cfg.idle_park_s,
-        working_park_s=cfg.working_park_s, remote=[h.name for h in hosts])
+    term_name = getattr(term, "name", "iterm2")
+    log("start", apply=args.apply, terminal=term_name, n=cfg.n_active, cap_grace_s=cfg.cap_grace_s,
+        idle_park_s=cfg.idle_park_s, working_park_s=cfg.working_park_s, remote=[h.name for h in hosts])
     try:
         while not stop.is_set():
             now = time.time()
             t0 = time.monotonic()
             parts = {}  # seconds per part of this tick, logged only when the tick is slow
+            cfg_changed, live_cfg = cfg_watcher.poll()
+            if cfg_changed:
+                agents_changed = apply_config(args, live_cfg)
+                if agents_changed:
+                    seed_checked.clear()
+                    seed_ts = 0.0
+                cfg = Config(n_active=args.n, idle_park_s=args.idle_min * 60, working_park_s=args.working_park_s,
+                             cap_grace_s=args.cap_grace_min * 60)
+                d_cfg = live_cfg.get("daemon") if isinstance(live_cfg.get("daemon"), dict) else {}
+                notify_reset = d_cfg.get("notify_limit_reset") is not False
+                reopen_on = d_cfg.get("reopen") is not False
+                if not reopen_on:
+                    reopen_at = None
+                was_update_on, update_on = update_on, (live_cfg.get("update_check") is True)
+                if update_on and not was_update_on:
+                    update = load_update()
+                    update_ts = update.get("checked", 0.0) if isinstance(update.get("checked"), (int, float)) else 0.0
+                hosts = reconcile_remote_hosts(hosts, live_cfg, log_fn=log, start=True)
+                if rt is not None and rt.get("shared_hosts"):
+                    rt["hosts"] = hosts
+                log("config_reloaded", n=cfg.n_active, cap_grace_s=cfg.cap_grace_s,
+                    idle_park_s=cfg.idle_park_s, working_park_s=cfg.working_park_s,
+                    remote=[h.name for h in hosts])
+                want_term = configured_terminal(live_cfg)
+                if want_term in ("iterm2", "wezterm") and want_term != term_name and rt.get("shared_hosts"):
+                    if not switch_requested_at[0]:
+                        switch_requested_at[0] = time.monotonic()
+                    if not _has_active_bus_tasks(bus_tasks):
+                        switch_terminal_ev.set()
+                        stop.set()
+                        break
+                else:
+                    switch_requested_at[0] = 0.0
             found = slept.observe(now)
             if found:
                 log("slept", start=round(found[0], 1), end=round(found[1], 1), s=round(found[1] - found[0]))
@@ -1742,7 +3127,8 @@ async def run(conn, args, remote_rt=None):
                 await seed_agents(term, states.read_states(), seed_checked)
                 live = {*term.session_ids(managed=False), *term.buried()}
                 if live:  # an empty list may be an iTerm2 hiccup: delete nothing then
-                    for sid in states.prune_states(live):
+                    keep = live | {k for k in states.read_states() if not _owns_tab_id(k, term_name)}
+                    for sid in states.prune_states(keep):
                         log("state_pruned", session=sid)
                 parts["seed"] = time.monotonic() - t
                 seed_ts = now
@@ -1762,7 +3148,10 @@ async def run(conn, args, remote_rt=None):
             ours = load_buried()
 
             # The person unburied one of ours by hand: pin it until its state changes.
+            # Preserve entries belonging to the other local terminal backend (`wz-*` vs iTerm2 UUID).
             for sid in list(ours):
+                if not _owns_tab_id(sid, term_name):
+                    continue
                 if sid not in buried_now:
                     ours.pop(sid)
                     if sid in recs:
@@ -1777,11 +3166,12 @@ async def run(conn, args, remote_rt=None):
             # A restored tab has a new ID: move its marks to it (by agent session).
             live = set(where) | buried_now
             if live:  # an empty list may be an iTerm2 hiccup: move or drop nothing then
-                pins.sync(real, live, now, keep=remote.split_sid)
-                hidden.sync(real, live, now, moved=rest_state_moved)
+                pins.sync(real, live, now, keep=lambda k: bool(remote.split_sid(k)) or not _owns_tab_id(k, term_name))
+                hidden.sync(real, live, now, moved=rest_state_moved,
+                            keep=lambda k: not _owns_tab_id(k, term_name))
             for sid in list(hidden):
-                if sid not in live or sid not in real:
-                    continue  # gone, or not found again yet (sync drops it after marks.GONE_S); no record yet (reopen)
+                if not _owns_tab_id(sid, term_name) or sid not in live or sid not in real:
+                    continue  # other backend, gone, or not found again yet; no record yet (reopen)
                 state = real.get(sid, {}).get("state")
                 if state != hidden[sid]:
                     hidden.pop(sid)  # it waits, ends its turn, or starts work: show it by the rules
@@ -1789,10 +3179,11 @@ async def run(conn, args, remote_rt=None):
                         pinned[sid] = state  # a turn that ends in idle (seeded Claude, Codex abort): show it too
                     log("hide_end", session=sid, state=state)
 
-            if pending_requests():
+            if ipc_server.has_pending() or pending_requests():
                 t = time.monotonic()
                 await handle_requests(term, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
-                                      offer, real, bus_tasks=bus_tasks, bus_notice=bus_notice, overlay_recs=recs)
+                                      offer, real, bus_tasks=bus_tasks, bus_notice=bus_notice, overlay_recs=recs,
+                                      ipc_queue=shared_ipc_queue)
                 parts["requests"] = time.monotonic() - t
                 await term.refresh()
                 await focus.refresh(term)
@@ -1803,10 +3194,12 @@ async def run(conn, args, remote_rt=None):
                 last_focus[focus.session] = now
             tabs, release = [], []
             for sid in ours:
+                if not _owns_tab_id(sid, term_name):
+                    continue
                 if sid not in recs or recs[sid].get("state") == states.ENDED:
                     release.append(sid)  # agent gone or state unknown: give the tab back
             for sid, r in recs.items():
-                if r.get("state") == states.ENDED or sid in release:
+                if not _owns_tab_id(sid, term_name) or r.get("state") == states.ENDED or sid in release:
                     continue
                 selected = False
                 if sid in where:
@@ -1883,11 +3276,12 @@ async def run(conn, args, remote_rt=None):
                 if e:
                     saved.append(e)
             saved.sort(key=lambda e: (order.get(e["window"], len(order)), e["window"], e["index"]))
+            last_saved_sessions = saved
             saver.update(saved, now)
             offer.expire(now)
             if offer.sessions:  # reopened by hand (search, Closed): a hook event in this run
                 offer.drop({(recs[s].get("agent"), recs[s].get("agent_session")) for s in listed
-                            if recs[s].get("ts", 0) > started})
+                            if _num_ts(recs[s].get("ts"), 0.0) > started})
             if reopen_at is not None and now >= reopen_at:
                 reopen_at = None
                 live_keys = {(recs[s].get("agent"), recs[s].get("agent_session")) for s in listed}
@@ -1901,7 +3295,7 @@ async def run(conn, args, remote_rt=None):
                 if found:
                     update = found
                     tmp = UPDATE_FILE.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(update))
+                    tmp.write_text(_dumps_json(update))
                     tmp.replace(UPDATE_FILE)
                 log("update_check", ok=found is not None, available=bool(found and found["available"]))
             if now - codex_ts > CODEX_SCAN_S:
@@ -1964,7 +3358,7 @@ async def run(conn, args, remote_rt=None):
                     if not (shown_working or by_us or fresh_pending):
                         continue
                     idle = agents.agy_idle(root, tree)
-                    if (real_working and not by_us and not fresh_pending and now - rec.get("ts", now) > AGY_IDLE_S
+                    if (real_working and not by_us and not fresh_pending and now - _num_ts(rec.get("ts"), now) > AGY_IDLE_S
                             and idle and (states.read_state(sid) or {}).get("ts") == rec.get("ts")):
                         # No Stop seen (or a late PostToolUse after it), and agy says the turn is over.
                         rec = {**rec, "state": states.DONE, "detail": "", "event": "agy_idle", "ts": now}
@@ -2008,6 +3402,7 @@ async def run(conn, args, remote_rt=None):
             if now - usage_ts > USAGE_SCAN_S:
                 t = time.monotonic()
                 table = await asyncio.to_thread(process_table)
+                agents.prune_pid_caches(set(table), now)
                 children = child_map(table)
                 for sid in listed:
                     pid = job_pids[sid] = as_pid(await term.get(sid, "job_pid")) if term.exists(sid) else None
@@ -2059,7 +3454,9 @@ async def run(conn, args, remote_rt=None):
                 states.prune_codex_subagents(now)
                 quotas = row_quotas(listed, recs, statuses, models, codex_q)
             if hosts:
-                if focus.session and focus.app_active and term.exists(focus.session):
+                if term_name == "wezterm":
+                    focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
+                elif focus.session and focus.app_active and term.exists(focus.session):
                     focus_tag = await remote_tag(term, focus.session, remote_tabs)
                 elif not focus.app_active:
                     focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
@@ -2067,14 +3464,19 @@ async def run(conn, args, remote_rt=None):
                     focus_tag = ""
             else:
                 focus_tag = ""
-            orders = tab_order(term.window_ids(), {sid: (p.window_id, p.tab_index, p.pane_index) for sid, p in where.items()}, ours)
+            owned_ours = {k: v for k, v in ours.items() if _owns_tab_id(k, term_name)}
+            orders = tab_order(term.window_ids(), {sid: (p.window_id, p.tab_index, p.pane_index) for sid, p in where.items()}, owned_ours)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
             bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
             bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
             bus_info = bus.match_rows(listed, recs, bus_nodes)
-            bus.attach_remote_presence(far_rows, bus_remote_raw)
-            bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
+            host_devs = _authorized_host_devices(hosts)
+            bus.attach_remote_presence(far_rows, bus_remote_raw, host_devices=host_devs)
+            bus_remote = bus.panel_remote_sessions(
+                bus_remote_raw, far_rows,
+                device_file_drop=_device_file_drop_permissions(hosts, host_devs),
+            )
             bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
             bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
             write_panel([{"session": sid, "name": names.get(sid) or Path(recs[sid].get("cwd") or "?").name,
@@ -2138,26 +3540,98 @@ async def run(conn, args, remote_rt=None):
             if tick_s > SLOW_TICK_S:
                 log("slow_tick", s=round(tick_s, 2), parts={k: round(v, 2) for k, v in parts.items()},
                     sessions=len(where), buried=len(buried_now))
+            if not stop_requested[0] and switch_requested_at[0] and (
+                not _has_active_bus_tasks(bus_tasks)
+                or time.monotonic() - switch_requested_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S
+            ):
+                switch_terminal_ev.set()
+                stop.set()
+                break
+            if not stop_requested[0] and reload_requested_at[0] and (
+                not _has_active_bus_tasks(bus_tasks)
+                or time.monotonic() - reload_requested_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S
+            ):
+                reload_ev.set()
+                stop.set()
+                break
+            if (not stop_requested[0] and not reload_ev.is_set()
+                    and not reload_requested_at[0] and not switch_requested_at[0]
+                    and not _has_active_bus_tasks(bus_tasks) and await code_watcher.poll_async()):
+                if not stop_requested[0]:
+                    reload_reason[0] = "autoreload"
+                    reload_ev.set()
+                    stop.set()
+                break
             for _ in range(int(TICK_S / 0.2)):  # wake early for a panel click
                 try:
                     await asyncio.wait_for(stop.wait(), 0.2)
                 except asyncio.TimeoutError:
                     pass
-                if stop.is_set() or pending_requests():
+                if not stop_requested[0] and switch_requested_at[0] and (
+                    not _has_active_bus_tasks(bus_tasks)
+                    or time.monotonic() - switch_requested_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S
+                ):
+                    switch_terminal_ev.set()
+                    stop.set()
+                if not stop_requested[0] and reload_requested_at[0] and (
+                    not _has_active_bus_tasks(bus_tasks)
+                    or time.monotonic() - reload_requested_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S
+                ):
+                    reload_ev.set()
+                    stop.set()
+                if stop.is_set() or ipc_server.has_pending() or pending_requests():
                     break
     finally:  # also when run_watched cancels this task: iTerm2 went away
+        if hasattr(signal, "SIGUSR1"):
+            with contextlib.suppress(Exception):
+                loop.remove_signal_handler(signal.SIGUSR1)
+            install_sigusr1_fallback()
+        await ipc_server.close()
+        is_explicit_stop = stop_requested[0]
+        if not is_explicit_stop and reload_ev.is_set() and ipc_server.has_pending():
+            with contextlib.suppress(Exception):
+                await handle_requests(term, ours, last_focus, hosts, remote_tabs, hidden, focus, args.apply, pins,
+                                      offer, real, bus_tasks=None, bus_notice=bus_notice, overlay_recs=recs,
+                                      ipc_queue=shared_ipc_queue)
+        if not is_explicit_stop and (reload_ev.is_set() or switch_terminal_ev.is_set()) and bus_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait(list(bus_tasks), timeout=RELOAD_BUS_DRAIN_TIMEOUT_S)
         await cancel_wz_focus_tasks(wz_focus)
+        await cancel_bus_tasks(bus_tasks)
         if owns_hosts:
             for h in hosts:
                 h.stop()
         rt["last_focus"].update(last_focus)
-        try:  # the next start (an update, a restart) goes on with these times
-            activity.save(last_focus, since, time.time())
+        end_now = time.time()
+        try:  # the next start (an update, a reload, a restart) goes on with these times
+            activity.save(last_focus, since, end_now)
         except OSError:
             pass
-    if args.apply:
-        await restore_all(term)
+        if not is_explicit_stop and reload_ev.is_set():
+            if last_saved_sessions is not None:
+                saver.data["heartbeat"] = end_now
+                with contextlib.suppress(OSError):
+                    reopen.save(saver.path, saver.data)
+            if ours is not None:
+                with contextlib.suppress(OSError):
+                    save_buried(ours)
+    is_explicit_stop = stop_requested[0]
+    reloading = reload_ev.is_set() and not is_explicit_stop
+    switching = switch_terminal_ev.is_set() and not is_explicit_stop
+    keep_buried = reloading or bool(getattr(args, "keep_buried", False))
+    if args.apply and not keep_buried:
+        await restore_all(term, filter_fn=(
+            (lambda k: bool(states.WEZTERM_ID_RE.fullmatch(str(k)))) if term_name == "wezterm"
+            else (lambda k: not states.WEZTERM_ID_RE.fullmatch(str(k)))
+        ))
+    if reloading:
+        log("reload", reason=reload_reason[0], keep_buried=True)
+        return RELOAD
+    if switching:
+        log("terminal_switched", was=term_name)
+        return "terminal-switched"
     log("stop")
+    return "stopped"
 
 
 LOST = "iterm2-lost"  # run_watched's result when the iTerm2 connection closed
@@ -2189,12 +3663,16 @@ async def run_watched(conn, args, remote_rt=None):
 
 
 def drop_signal_handlers():
-    """Remove the SIGTERM and SIGINT handlers that run() set on this loop. The iterm2 library
-    makes a new loop for the next connect and never closes this one: a handler left here
-    swallows SIGTERM, so "./run.sh stop" could not stop a daemon that waits for iTerm2."""
+    """Remove the SIGTERM, SIGINT, and SIGUSR1 handlers that run() set on this loop. The iterm2
+    library makes a new loop for the next connect and never closes this one: a handler left here
+    swallows signals, so "./run.sh stop" or "./run.sh reload" could miss a waiting daemon.
+    Immediately restores the process-level SIGUSR1 handler so `remove_signal_handler` never
+    leaves SIGUSR1 at fatal SIG_DFL."""
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    sigs = (signal.SIGTERM, signal.SIGINT, *([signal.SIGUSR1] if hasattr(signal, "SIGUSR1") else []))
+    for sig in sigs:
         loop.remove_signal_handler(sig)
+    install_sigusr1_fallback()
 
 
 LOGIN_WATCH_S = 5.0  # how often the login watch looks at loginwindow
@@ -2258,22 +3736,116 @@ def try_run_iterm2_once(args, runner=None, remote_rt=None):
     except Exception as e:  # noqa: BLE001 - fall back to remote_only
         log("iterm2_connect_deferred", error=repr(e)[:160])
         return False, None
+    finally:
+        install_sigusr1_fallback()
 
 
-async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0, remote_rt=None):
-    """Keep remote tmux rows (`gpubox`) and WezTerm interactions live while iTerm2 is unavailable.
+def _remote_only_backend_handoff(
+    config,
+    check_iterm=None,
+    check_wezterm=None,
+    *,
+    now_mono: float | None = None,
+    iterm_retry_after: float = 0.0,
+    wz_retry_after: float = 0.0,
+) -> str | None:
+    """Return `'iterm2-ready'` or `'wezterm-ready'` when the live configured local terminal backend
+    is ready and past its own independent retry cooldown."""
+    now_m = time.monotonic() if now_mono is None else now_mono
+    it_fn = iterm2_connectable if check_iterm is None else check_iterm
+    wz_fn = wezterm_running if check_wezterm is None else check_wezterm
+    it_allowed = now_m >= iterm_retry_after
+    wz_allowed = now_m >= wz_retry_after
+    term_pref = configured_terminal(config)
+    if term_pref == "wezterm":
+        return "wezterm-ready" if (wz_allowed and wz_fn()) else None
+    if term_pref == "auto":
+        if it_allowed and it_fn():
+            return "iterm2-ready"
+        if wz_allowed and wz_fn():
+            return "wezterm-ready"
+        return None
+    return "iterm2-ready" if (it_allowed and it_fn()) else None
 
-    Hands off (`'iterm2-ready'`) once `check_iterm()` is True and `time.monotonic() >= retry_after`;
-    returns `'stopped'` on SIGTERM/SIGINT.
+
+async def run_remote_only(
+    args,
+    check_iterm=None,
+    retry_after=0.0,
+    remote_rt=None,
+    check_wezterm=None,
+    *,
+    iterm_retry_after: float | None = None,
+    wz_retry_after: float | None = None,
+):
+    """Keep remote tmux rows (`gpubox`) and WezTerm interactions live while iTerm2/WezTerm is unavailable.
+
+    Hands off (`'iterm2-ready'` / `'wezterm-ready'`) once the configured local backend becomes available
+    and past its own retry deadline; returns `'stopped'` on SIGTERM/SIGINT, or `RELOAD` on SIGUSR1 / auto-reload.
     """
+    global _pending_reload
     rt = new_remote_runtime() if remote_rt is None else remote_rt
-    hosts, owns_hosts = _acquire_remote_hosts(rt)
+    eff_it_retry = (
+        iterm_retry_after
+        if iterm_retry_after is not None
+        else (float(rt["iterm_retry_after"]) if "iterm_retry_after" in rt and retry_after == 0.0 else retry_after)
+    )
+    eff_wz_retry = (
+        wz_retry_after
+        if wz_retry_after is not None
+        else (float(rt["wz_retry_after"]) if "wz_retry_after" in rt and retry_after == 0.0 else retry_after)
+    )
+    if remote_rt is not None:
+        if iterm_retry_after is None and "iterm_retry_after" in remote_rt:
+            eff_it_retry = float(remote_rt["iterm_retry_after"])
+        if wz_retry_after is None and "wz_retry_after" in remote_rt:
+            eff_wz_retry = float(remote_rt["wz_retry_after"])
+    cfg_watcher = rt.get("cfg_watcher")
+    if not isinstance(cfg_watcher, ConfigWatcher):
+        cfg_watcher = ConfigWatcher(log_fn=log)
+        rt["cfg_watcher"] = cfg_watcher
+    init_cfg = cfg_watcher.config
+    hosts, owns_hosts = _acquire_remote_hosts(rt, config=init_cfg)
     if not hosts:
         return "no-hosts"
+    code_watcher = _get_shared_code_watcher(rt)
+    shared_ipc_queue = rt.setdefault("ipc_queue", [])
+    ipc_server = RequestSocketServer(log_fn=log, queue=shared_ipc_queue)
+    await ipc_server.start()
     stop = asyncio.Event()
+    reload_ev = asyncio.Event()
+    stop_requested = [False]
+    clean_handoff = [False]
+    handoff_started_at = [0.0]
+    reload_reason = ["sigusr1"]
+    reload_requested_at = [0.0]
+    bus_notice, bus_tasks = [None], set()
     loop = asyncio.get_running_loop()
+
+    def _request_stop():
+        global _pending_reload
+        _pending_reload = False
+        stop_requested[0] = True
+        reload_requested_at[0] = 0.0
+        reload_ev.clear()
+        stop.set()
+
+    def _request_reload():
+        if stop_requested[0]:
+            return
+        if not reload_requested_at[0]:
+            reload_requested_at[0] = time.monotonic()
+        if not _has_active_bus_tasks(bus_tasks):
+            reload_ev.set()
+            stop.set()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, _request_stop)
+    if hasattr(signal, "SIGUSR1"):
+        loop.add_signal_handler(signal.SIGUSR1, _request_reload)
+    if _pending_reload:
+        _pending_reload = False
+        _request_reload()
     started = time.time()
     saved_focus, saved_since = activity.load(started)
     last_focus = dict(saved_focus)
@@ -2288,24 +3860,53 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
     if last_sleep:
         slept.add(*last_sleep)
     slept.observe(started)
-    daemon_cfg = states.load_config().get("daemon")
-    notify_reset = not (isinstance(daemon_cfg, dict) and daemon_cfg.get("notify_limit_reset") is False)
-    update_on = states.load_config().get("update_check") is True
+    daemon_cfg = init_cfg.get("daemon") if isinstance(init_cfg.get("daemon"), dict) else {}
+    notify_reset = daemon_cfg.get("notify_limit_reset") is not False
+    update_on = init_cfg.get("update_check") is True
     update = load_update() if update_on else {}
     remote_tabs = wezterm_cli.load_remote_tabs()
     wz_focus = new_wz_focus_state()
-    bus_notice, bus_tasks = [None], set()
     log("start_remote_only", apply=args.apply, remote=[h.name for h in hosts])
     try:
         while not stop.is_set():
-            if time.monotonic() >= retry_after and check_iterm():
-                log("iterm2_detected")
-                return "iterm2-ready"
             now = time.time()
+            cfg_changed, live_cfg = cfg_watcher.poll()
+            if cfg_changed:
+                apply_config(args, live_cfg)
+                d_cfg = live_cfg.get("daemon") if isinstance(live_cfg.get("daemon"), dict) else {}
+                notify_reset = d_cfg.get("notify_limit_reset") is not False
+                update_on = live_cfg.get("update_check") is True
+                update = load_update() if update_on else {}
+                hosts = reconcile_remote_hosts(hosts, live_cfg, log_fn=log, start=True)
+                if rt is not None and rt.get("shared_hosts"):
+                    rt["hosts"] = hosts
+                log("config_reloaded", remote=[h.name for h in hosts])
+                if not hosts:
+                    clean_handoff[0] = True
+                    return "no-hosts"
+            now_m = time.monotonic()
+            handoff = _remote_only_backend_handoff(
+                cfg_watcher.config,
+                check_iterm,
+                check_wezterm,
+                now_mono=now_m,
+                iterm_retry_after=eff_it_retry,
+                wz_retry_after=eff_wz_retry,
+            )
+            if handoff:
+                if not handoff_started_at[0]:
+                    handoff_started_at[0] = now_m
+                if not _has_active_bus_tasks(bus_tasks) or (now_m - handoff_started_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S):
+                    clean_handoff[0] = True
+                    log("iterm2_detected" if handoff == "iterm2-ready" else "wezterm_detected")
+                    return handoff
+            else:
+                handoff_started_at[0] = 0.0
             slept.observe(now)
-            if pending_requests():
+            if ipc_server.has_pending() or pending_requests():
                 await handle_requests(None, {}, last_focus, hosts, remote_tabs, apply=args.apply, pins=pins,
-                                      bus_notice=bus_notice, bus_tasks=bus_tasks)
+                                      bus_notice=bus_notice, bus_tasks=bus_tasks,
+                                      ipc_queue=shared_ipc_queue)
             focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
@@ -2318,8 +3919,12 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
                     pass
             bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
             bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
-            bus.attach_remote_presence(far_rows, bus_remote_raw)
-            bus_remote = bus.panel_remote_sessions(bus_remote_raw, far_rows)
+            host_devs = _authorized_host_devices(hosts)
+            bus.attach_remote_presence(far_rows, bus_remote_raw, host_devices=host_devs)
+            bus_remote = bus.panel_remote_sessions(
+                bus_remote_raw, far_rows,
+                device_file_drop=_device_file_drop_permissions(hosts, host_devs),
+            )
             bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
             bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
             write_panel(far_rows, args.apply, update=bool(update_on and update.get("available")),
@@ -2330,15 +3935,50 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
                         bus_available=bool(bus.bus_cli()),
                         bus_remote=bus_remote, bus_root=bus_root,
                         bus_notice=bus_notice[0])
+            if not stop_requested[0] and reload_requested_at[0] and (
+                not _has_active_bus_tasks(bus_tasks)
+                or time.monotonic() - reload_requested_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S
+            ):
+                reload_ev.set()
+                stop.set()
+                break
+            if (not stop_requested[0] and not reload_ev.is_set()
+                    and not reload_requested_at[0] and not _has_active_bus_tasks(bus_tasks)
+                    and await code_watcher.poll_async()):
+                if not stop_requested[0]:
+                    reload_reason[0] = "autoreload"
+                    reload_ev.set()
+                    stop.set()
+                break
             for _ in range(int(TICK_S / 0.2)):
                 try:
                     await asyncio.wait_for(stop.wait(), 0.2)
                 except asyncio.TimeoutError:
                     pass
-                if stop.is_set() or pending_requests():
+                if not stop_requested[0] and reload_requested_at[0] and (
+                    not _has_active_bus_tasks(bus_tasks)
+                    or time.monotonic() - reload_requested_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S
+                ):
+                    reload_ev.set()
+                    stop.set()
+                if stop.is_set() or ipc_server.has_pending() or pending_requests():
                     break
     finally:
+        if hasattr(signal, "SIGUSR1"):
+            with contextlib.suppress(Exception):
+                loop.remove_signal_handler(signal.SIGUSR1)
+            install_sigusr1_fallback()
+        await ipc_server.close()
+        is_explicit_stop = stop_requested[0]
+        if not is_explicit_stop and reload_ev.is_set() and ipc_server.has_pending():
+            with contextlib.suppress(Exception):
+                await handle_requests(None, {}, last_focus, hosts, remote_tabs, apply=args.apply, pins=pins,
+                                      bus_notice=bus_notice, bus_tasks=None, ipc_queue=shared_ipc_queue)
+        if not is_explicit_stop and (reload_ev.is_set() or clean_handoff[0]) and bus_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait(list(bus_tasks), timeout=RELOAD_BUS_DRAIN_TIMEOUT_S)
         await cancel_wz_focus_tasks(wz_focus)
+        await cancel_bus_tasks(bus_tasks)
         if owns_hosts:
             for h in hosts:
                 h.stop()
@@ -2347,65 +3987,290 @@ async def run_remote_only(args, check_iterm=iterm2_connectable, retry_after=0.0,
             activity.save(last_focus, saved_since, time.time())
         except OSError:
             pass
+    if reload_ev.is_set() and not stop_requested[0]:
+        log("reload", reason=reload_reason[0], keep_buried=True)
+        return RELOAD
     log("stop")
     return "stopped"
 
 
-def run_reconnecting(args):
-    """Connect to iTerm2 (or serve remote hosts via WezTerm while iTerm2 is closed or its API is off)."""
-    retry_after = 0.0
-    remote_rt = new_remote_runtime(shared_hosts=True)
+async def _run_wezterm_once(args, remote_rt=None):
+    """Connect `WezTermBackend` and run the main daemon loop until WezTerm closes or stop/reload fires."""
+    try:
+        wz_term = await WezTermBackend.connect(ONLY_WINDOWS)
+    except WezTermError as e:
+        log("wezterm_connect_deferred", error=repr(e)[:160])
+        return False, None
+    try:
+        return True, await run(None, args, remote_rt=remote_rt, term=wz_term)
+    except WezTermError as e:
+        log("wezterm_lost_error", error=repr(e)[:200])
+        return True, LOST
+
+
+def try_run_wezterm_once(args, remote_rt=None):
+    try:
+        return asyncio.run(_run_wezterm_once(args, remote_rt=remote_rt))
+    finally:
+        install_sigusr1_fallback()
+
+
+def run_reconnecting(args, *, inherited_ipc: list[dict] | None = None, reload_ipc_out: list[dict] | None = None):
+    """Connect to the configured local terminal (`"iterm2"`, `"wezterm"`, or `"auto"`), or serve
+    remote hosts while the terminal is closed, keeping `config.json` and `SIGUSR1`/auto-reload watched."""
+    global _pending_reload, _stop_requested
+    iterm_retry_after = 0.0
+    wz_retry_after = 0.0
+    remote_rt = new_remote_runtime(shared_hosts=True, initial_ipc=inherited_ipc)
+    cfg_watcher = ConfigWatcher(log_fn=log)
+    remote_rt["cfg_watcher"] = cfg_watcher
+    code_watcher = _get_shared_code_watcher(remote_rt)
+    outcome = None
     try:
         while True:
-            if not _acquire_remote_hosts(remote_rt)[0]:
-                if iterm2_backend.run_until_complete(lambda conn: run_watched(conn, args, remote_rt=remote_rt), retry=True) != LOST:
-                    return
+            if _stop_requested:
+                outcome = "stopped"
+                return outcome
+            if _pending_reload:
+                _pending_reload = False
+                outcome = RELOAD
+                return outcome
+            cfg_changed, live_cfg = cfg_watcher.poll()
+            if cfg_changed:
+                apply_config(args, live_cfg)
+            hosts, _ = _acquire_remote_hosts(remote_rt, config=live_cfg)
+            term_pref = configured_terminal(live_cfg)
+            now_mono = time.monotonic()
+            iterm_ready = (now_mono >= iterm_retry_after) and iterm2_connectable()
+            wz_ready = (now_mono >= wz_retry_after) and wezterm_running()
+            want_wezterm = term_pref == "wezterm" or (
+                term_pref == "auto" and not iterm_ready and wz_ready
+            )
+            if want_wezterm:
+                if wz_ready:
+                    connected, res = try_run_wezterm_once(args, remote_rt=remote_rt)
+                    if not connected:
+                        if _pending_reload:
+                            _pending_reload = False
+                            outcome = RELOAD
+                            return outcome
+                        wz_retry_after = time.monotonic() + ITERM_RETRY_COOLDOWN_S
+                        continue
+                    if res == "terminal-switched":
+                        iterm_retry_after = 0.0
+                        wz_retry_after = 0.0
+                        continue
+                    if res != LOST:
+                        outcome = res
+                        return outcome
+                    if _pending_reload:
+                        _pending_reload = False
+                        outcome = RELOAD
+                        return outcome
+                    log("wezterm_lost")
+                    time.sleep(WATCH_S)
+                    continue
+                if hosts:
+                    remote_rt["iterm_retry_after"] = iterm_retry_after
+                    remote_rt["wz_retry_after"] = wz_retry_after
+                    try:
+                        ended = asyncio.run(
+                            run_remote_only(args, retry_after=wz_retry_after, remote_rt=remote_rt)
+                        )
+                    finally:
+                        install_sigusr1_fallback()
+                    if ended in ("stopped", RELOAD):
+                        outcome = ended
+                        return outcome
+                    if ended == "no-hosts":
+                        time.sleep(WATCH_S)
+                        continue
+                    if ended == "iterm2-ready":
+                        iterm_retry_after = 0.0
+                    else:
+                        wz_retry_after = 0.0
+                    continue
+                if code_watcher.poll():
+                    outcome = RELOAD
+                    return outcome
+                time.sleep(WATCH_S)
+                continue
+
+            if not hosts:
+                if iterm2_backend.run_until_complete is not _ORIG_RUN_UNTIL_COMPLETE:
+                    try:
+                        res = iterm2_backend.run_until_complete(
+                            lambda conn: run_watched(conn, args, remote_rt=remote_rt), retry=True,
+                        )
+                    finally:
+                        install_sigusr1_fallback()
+                    if res == "terminal-switched":
+                        continue
+                    if res != LOST:
+                        outcome = res
+                        return outcome
+                    if _pending_reload:
+                        _pending_reload = False
+                        outcome = RELOAD
+                        return outcome
+                    log("iterm2_lost")
+                    time.sleep(WATCH_S)
+                    continue
+                if not iterm_ready:
+                    if code_watcher.poll():
+                        outcome = RELOAD
+                        return outcome
+                    time.sleep(WATCH_S)
+                    continue
+                connected, res = try_run_iterm2_once(args, remote_rt=remote_rt)
+                if not connected:
+                    if _pending_reload:
+                        _pending_reload = False
+                        outcome = RELOAD
+                        return outcome
+                    iterm_retry_after = time.monotonic() + ITERM_RETRY_COOLDOWN_S
+                    continue
+                if res == "terminal-switched":
+                    iterm_retry_after = 0.0
+                    wz_retry_after = 0.0
+                    continue
+                if res != LOST:
+                    outcome = res
+                    return outcome
+                if _pending_reload:
+                    _pending_reload = False
+                    outcome = RELOAD
+                    return outcome
                 log("iterm2_lost")
                 time.sleep(WATCH_S)
                 continue
-            if time.monotonic() < retry_after or not iterm2_connectable():
-                ended = asyncio.run(run_remote_only(args, retry_after=retry_after, remote_rt=remote_rt))
-                if ended == "stopped":
-                    return
+
+            if not iterm_ready:
+                remote_rt["iterm_retry_after"] = iterm_retry_after
+                remote_rt["wz_retry_after"] = wz_retry_after
+                eff_retry = (
+                    min(iterm_retry_after, wz_retry_after)
+                    if term_pref == "auto" and wezterm_running()
+                    else iterm_retry_after
+                )
+                try:
+                    ended = asyncio.run(
+                        run_remote_only(args, retry_after=eff_retry, remote_rt=remote_rt)
+                    )
+                finally:
+                    install_sigusr1_fallback()
+                if ended in ("stopped", RELOAD):
+                    outcome = ended
+                    return outcome
+                if ended in ("terminal-switched", "wezterm-ready"):
+                    if ended == "terminal-switched":
+                        iterm_retry_after = 0.0
+                    wz_retry_after = 0.0
+                    continue
                 if ended == "no-hosts":  # never loop without a pause
                     time.sleep(WATCH_S)
                     continue
-                retry_after = 0.0
+                iterm_retry_after = 0.0
             connected, res = try_run_iterm2_once(args, remote_rt=remote_rt)
             if not connected:
-                retry_after = time.monotonic() + ITERM_RETRY_COOLDOWN_S
+                if _pending_reload:
+                    _pending_reload = False
+                    outcome = RELOAD
+                    return outcome
+                iterm_retry_after = time.monotonic() + ITERM_RETRY_COOLDOWN_S
+                continue
+            if res == "terminal-switched":
+                iterm_retry_after = 0.0
+                wz_retry_after = 0.0
                 continue
             if res != LOST:
-                return
+                outcome = res
+                return outcome
+            if _pending_reload:
+                _pending_reload = False
+                outcome = RELOAD
+                return outcome
             log("iterm2_lost")
             time.sleep(WATCH_S)
     finally:
+        if outcome == RELOAD and remote_rt.get("ipc_queue"):
+            if reload_ipc_out is not None:
+                reload_ipc_out.extend(remote_rt["ipc_queue"])
+            remote_rt["ipc_queue"].clear()
         stop_remote_runtime(remote_rt)
 
 
 DAEMON_DEFAULTS = {"n":("n_active", 5), "cap_grace_min": ("cap_grace_min", 5.0), "idle_min": ("idle_min", 20.0),
                    "working_park_s": ("working_park_s", 0.0),
                    "cpu_hot_pct": ("cpu_hot_pct", 50.0), "cpu_hot_min": ("cpu_hot_min", 2.0)}
+_added_extra_agents: set[str] = set()
 
 
-def apply_config(args, config):
-    """Fill the options not given as flags from config.json, then the built-in defaults.
-    Also add config "agents": {"extra": [...]} to the agent names that seeding looks for."""
+def apply_config(args, config, update_globals=True) -> bool:
+    """Fill options not explicitly passed as CLI flags from config.json (supporting live reload),
+    and reconcile config "agents": {"extra": [...]} against `agents.AGENTS`.
+    Returns True when `agents.AGENTS` changed."""
+    cli_set = getattr(args, "_cli_set", None)
+    if cli_set is None:
+        cli_set = frozenset(attr for attr in DAEMON_DEFAULTS if getattr(args, attr, None) is not None)
+        args._cli_set = cli_set
     daemon_cfg = config.get("daemon") if isinstance(config.get("daemon"), dict) else {}
     for attr, (key, default) in DAEMON_DEFAULTS.items():
-        if getattr(args, attr) is None:
+        if attr not in cli_set:
             value = daemon_cfg.get(key, default)
-            setattr(args, attr, value if isinstance(value, (int, float)) else default)
+            if attr == "n":
+                ok = isinstance(value, int) and not isinstance(value, bool) and value >= 1
+            else:
+                ok = _is_finite_num(value) and value >= 0
+            setattr(args, attr, value if ok else default)
+    if not update_globals:
+        return False
+    before_agents = tuple(agents.AGENTS)
     agents_cfg = config.get("agents") if isinstance(config.get("agents"), dict) else {}
-    for name in agents_cfg.get("extra") or []:
-        if isinstance(name, str) and name and name not in agents.AGENTS:
+    want_extra = [name for name in (agents_cfg.get("extra") or []) if isinstance(name, str) and name]
+    _added_extra_agents.intersection_update(agents.AGENTS)
+    for old_extra in list(_added_extra_agents):
+        if old_extra not in want_extra:
+            while old_extra in agents.AGENTS:
+                agents.AGENTS.remove(old_extra)
+            _added_extra_agents.discard(old_extra)
+    for name in want_extra:
+        if name not in agents.AGENTS:
             agents.AGENTS.append(name)
+            _added_extra_agents.add(name)
+    return tuple(agents.AGENTS) != before_agents
 
 
-def main():
+def exec_reload(lock_file, orig_argv, leftover_ipc: list[dict] | None = None):
+    """Release `daemon.lock` and replace the current process image via `os.execv` (zero-flash reload).
+    Any authenticated leftover IPC items are passed via an unlinked anonymous file descriptor
+    (`--reload-ipc-fd <fd>`), never via a named file on disk."""
+    if lock_file is not None:
+        with contextlib.suppress(OSError, ValueError):
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError, ValueError):
+            lock_file.close()
+    clean_argv = _strip_internal_reload_flags(list(orig_argv))
+    ipc_fd = _open_reload_ipc_fd(leftover_ipc)
+    if ipc_fd is not None:
+        clean_argv.extend(["--reload-ipc-fd", str(ipc_fd)])
+    try:
+        os.execv(sys.executable, [sys.executable, "-m", "agent_hover.daemon", *clean_argv])
+    except BaseException:
+        if ipc_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(ipc_fd)
+        raise
+
+
+def build_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--apply", action="store_true", help="really bury and unbury (default: dry run)")
     p.add_argument("--restore", action="store_true", help="unbury every session this tool buried, then exit")
+    p.add_argument("--check", action="store_true", help="verify imports and config, print ready, and exit 0")
+    p.add_argument("--keep-buried", action="store_true",
+                   help="skip restore_all on exit so hidden tabs stay buried (for zero-flash reload)")
+    p.add_argument("--reload-ipc-fd", type=int, default=None, help=argparse.SUPPRESS)
     # Defaults come from config.json "daemon" (see config.example.json); a flag overrides it.
     p.add_argument("--n", type=int, help="max visible agent tabs (default 5)")
     p.add_argument("--cap-grace-min", type=float,
@@ -2418,23 +4283,122 @@ def main():
     p.add_argument("--cpu-hot-min", type=float, help="... for this many minutes (default 2)")
     p.add_argument("--only-window", action="append", default=[],
                    help="manage only this iTerm2 window id (repeatable; for tests)")
-    args = p.parse_args()
+    return p
+
+
+def run_startup_check() -> int:
+    """Dry-run startup imports (`windows_host`, `wezterm_backend`) and config validation for `--check`."""
+    try:
+        from agent_hover import windows_host as _wh  # noqa: F401
+        from agent_hover.backends import wezterm_backend as _wb  # noqa: F401
+        cfg_path = _active_config_path()
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        else:
+            data = {}
+        validate_config(data)
+        probe_args = build_parser().parse_args([])
+        apply_config(probe_args, data, update_globals=False)
+        remote.load_hosts(data, log=lambda *a, **k: None, start=False)
+    except Exception as e:  # noqa: BLE001
+        print(f"agent-hover: check failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    print("agent-hover: ready")
+    return 0
+
+
+def restore_buried(args) -> int:
+    """`--restore`: dispatch `wz-*` buried entries to `WezTermBackend` and UUIDs to `ITerm2Backend`.
+    Returns 0 when all buried sessions are restored, or 1 on backend/unbury failure."""
+    buried = load_buried()
+    if not buried:
+        return 0
+    wz_keys = [k for k in buried if states.WEZTERM_ID_RE.fullmatch(str(k))]
+    it_keys = [k for k in buried if not states.WEZTERM_ID_RE.fullmatch(str(k))]
+    failed = False
+    if wz_keys:
+        async def _restore_wz():
+            wz_term = await WezTermBackend.connect(ONLY_WINDOWS)
+            return await restore_all(wz_term, filter_fn=lambda k: bool(states.WEZTERM_ID_RE.fullmatch(str(k))))
+
+        try:
+            if not asyncio.run(_restore_wz()):
+                failed = True
+        except Exception as e:  # noqa: BLE001
+            log("restore_wezterm_failed", error=str(e)[:160])
+            failed = True
+    if it_keys:
+        it_ok = [False]
+
+        try:
+            if not wz_keys:
+                async def _run_it(conn):
+                    res = await run(conn, args)
+                    it_ok[0] = (res is not False)
+
+                iterm2_backend.run_until_complete(_run_it)
+            else:
+                async def _restore_it(conn):
+                    it_term = await ITerm2Backend.connect(conn, ONLY_WINDOWS)
+                    it_ok[0] = bool(await restore_all(
+                        it_term,
+                        filter_fn=lambda k: not states.WEZTERM_ID_RE.fullmatch(str(k)),
+                    ))
+
+                iterm2_backend.run_until_complete(_restore_it)
+            if not it_ok[0]:
+                failed = True
+        except Exception as e:  # noqa: BLE001
+            log("restore_iterm2_failed", error=str(e)[:160])
+            failed = True
+    if load_buried():
+        failed = True
+    return 1 if failed else 0
+
+
+def main(argv=None):
+    global _pending_reload, _sigusr1_managed, _stop_requested
+    orig_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(orig_argv)
+    inherited_ipc = _consume_reload_ipc_fd(args.reload_ipc_fd) if args.reload_ipc_fd is not None else []
+    orig_argv = _strip_internal_reload_flags(orig_argv)
+    if args.check:
+        rc = run_startup_check()
+        if rc != 0:
+            sys.exit(rc)
+        return 0
     apply_config(args, states.load_config())
     ONLY_WINDOWS.update(args.only_window)
     # One daemon (or restore) at a time: two would both edit buried.json.
     states.HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     states.HOME.chmod(0o700)  # state and logs hold commands and questions: this user only
     lock = open(states.HOME / "daemon.lock", "w")
+    lock_held = False
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit("agent-hover daemon already running (lock held). Use ./run.sh stop first.")
-    if args.restore:
-        iterm2_backend.run_until_complete(lambda conn: run(conn, args))
-    else:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_held = True
+        except BlockingIOError:
+            sys.exit("agent-hover daemon already running (lock held). Use ./run.sh stop first.")
+        if args.restore:
+            return restore_buried(args)
+        _pending_reload = False
+        _stop_requested = False
+        if hasattr(signal, "SIGUSR1"):
+            _sigusr1_managed = True
+            install_sigusr1_fallback()
         start_login_watch()
-        run_reconnecting(args)
+        reload_leftover: list[dict] = []
+        if run_reconnecting(args, inherited_ipc=inherited_ipc, reload_ipc_out=reload_leftover) == RELOAD:
+            exec_reload(lock, orig_argv, leftover_ipc=reload_leftover)
+        return 0
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            if not lock.closed:
+                if lock_held:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.close()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

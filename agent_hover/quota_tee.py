@@ -15,8 +15,10 @@ session status file names the account, so the panel shows each row its own accou
 """
 import fcntl
 import json
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -196,6 +198,76 @@ def save(agent, raw):
         pass
 
 
+COMMAND_TIMEOUT_S = 5.0
+
+
+def _kill_and_reap(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def run_downstream(command, raw, timeout=None):
+    """Run downstream status-line command in its own process group with piped stdout/stderr and a hard timeout.
+    Piping stdout/stderr prevents detached `setsid()` grandchildren from inheriting `quota_tee.py`'s parent pipes."""
+    if timeout is None:
+        raw_env_t = os.environ.get("AGENT_HOVER_QUOTA_TEE_TIMEOUT_S", "").strip()
+        try:
+            env_t = float(raw_env_t) if raw_env_t else COMMAND_TIMEOUT_S
+            timeout = env_t if math.isfinite(env_t) and env_t > 0 else COMMAND_TIMEOUT_S
+        except ValueError:
+            timeout = COMMAND_TIMEOUT_S
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError:
+        return 0
+    try:
+        out, err = proc.communicate(input=raw, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        _kill_and_reap(proc)
+        return 0
+    if out:
+        try:
+            sys.stdout.buffer.write(out)
+            sys.stdout.buffer.flush()
+        except OSError:
+            pass
+    if err:
+        try:
+            sys.stderr.buffer.write(err)
+            sys.stderr.buffer.flush()
+        except OSError:
+            pass
+    return proc.returncode
+
+
 def main():
     args = sys.argv[1:]
     agent = args[0] if args else ""
@@ -204,11 +276,11 @@ def main():
     save(agent, raw)
     if not command:
         return 0
-    try:
-        return subprocess.run(command, input=raw).returncode
-    except OSError:
-        return 0
+    return run_downstream(command, raw)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit(0)

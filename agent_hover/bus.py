@@ -20,7 +20,18 @@ from pathlib import Path
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
 NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 REMOTE_LEAD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}/@[a-z0-9][a-z0-9_-]{0,31}$")
+WEZTERM_SID_RE = re.compile(r"^wz-(\d+)-(\d+)$")
 BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm", "bus_team")
+
+
+def term_slot_for(sid: str | None) -> str | None:
+    """agent-bus terminal slot for a local panel session ID (`wezterm:<gui_pid>:<pane_id>` or `iterm:<uuid>`)."""
+    if not isinstance(sid, str) or not sid:
+        return None
+    m = WEZTERM_SID_RE.fullmatch(sid)
+    if m:
+        return f"wezterm:{m.group(1)}:{m.group(2)}"
+    return f"iterm:{sid}"
 BUS_REGISTER_ACTIONS = ("bus_lead", "bus_join")
 BUS_DROP_ACTION = "bus_drop"
 BUS_SEND_FILE_ACTION = "bus_send_file"
@@ -258,14 +269,14 @@ def _clean_bus_info(raw) -> tuple[dict | None, bool]:
     return b, bad
 
 
-def attach_remote_presence(far_rows: list[dict], remote_sessions: list[dict]) -> None:
+def attach_remote_presence(far_rows: list[dict], remote_sessions: list[dict],
+                           host_devices: dict[str, set[str] | str] | None = None) -> None:
     """Attach exact local bus.db remote_sessions metadata onto matching SSH remote rows.
 
     Always copies each row's `bus` dict and clears stale `remote_presence` so cached SSH scan dicts
     are never mutated and expired presence disappears immediately. Removes fields that the panel cannot
-    decode (the SSH data is from another host). A host can speak only for the device that has its name in
-    config.json: else it could claim the address of another device, and a file drop on its row would go
-    there. Rejects matches when kind, role,
+    decode (the SSH data is from another host). A host can speak only for its authorized device ID(s)
+    (`host.bus_device`, `host.configured_device`, or `host.name`). Rejects matches when kind, role,
     or normalized lead conflicts between the SSH row and local bus.db presence. Rejects every row of an
     address that more than one row claims: a Windows PC and its WSL can each have a bus with the PC's
     device name and the same node names, and the published session is then only one of them.
@@ -299,7 +310,9 @@ def attach_remote_presence(far_rows: list[dict], remote_sessions: list[dict]) ->
             b["presence_conflict"] = True
             continue
         dev = b.get("device")
-        if not dev or dev == "local" or dev != host or claims.get((dev, f"@{b['name']}"), 0) > 1:
+        raw_allowed = host_devices.get(host) if isinstance(host_devices, dict) and host in host_devices else host
+        allowed_devs = {raw_allowed} if isinstance(raw_allowed, str) else set(raw_allowed or ())
+        if not dev or dev == "local" or dev not in allowed_devs or claims.get((dev, f"@{b['name']}"), 0) > 1:
             b["presence_conflict"] = True
             continue
         s = by_key.get((dev, f"@{b['name']}"))
@@ -349,7 +362,8 @@ def attach_remote_presence(far_rows: list[dict], remote_sessions: list[dict]) ->
         }
 
 
-def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()) -> list[dict]:
+def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = (),
+                          device_file_drop: dict[str, bool] | None = None) -> list[dict]:
     """Project live remote_sessions for panel.json, skipping any already shown via SSH remote hosts."""
     if not remote_sessions:
         return []
@@ -365,7 +379,7 @@ def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()
     for s in remote_sessions:
         if (s["device"], s["address"]) in covered:
             continue
-        out.append({
+        entry = {
             "device": s["device"],
             "address": s["address"],
             "kind": s["kind"],
@@ -374,7 +388,10 @@ def panel_remote_sessions(remote_sessions: list[dict], far_rows: list[dict] = ()
             "cwd": s.get("cwd") or "",
             "state": s.get("state") or "?",
             "updated_at": float(s.get("updated_at") or 0.0),
-        })
+        }
+        if isinstance(device_file_drop, dict) and s["device"] in device_file_drop:
+            entry["can_file_drop"] = bool(device_file_drop[s["device"]])
+        out.append(entry)
     return out
 
 
@@ -497,7 +514,7 @@ def match_rows(listed, recs, nodes, slot_for=None) -> dict[str, dict]:
     """
     if not nodes:
         return {}
-    slot_for = slot_for or (lambda sid: f"iterm:{sid}")
+    slot_for = slot_for or term_slot_for
     by_native = {}
     slot_candidates: dict[tuple[str, str], list[dict]] = {}
     team_names: dict[str, str] = {}
@@ -773,8 +790,28 @@ try:
             print(json.dumps({"ok": False, "error": f"@{lead} is {why} now; try again"}))
             raise SystemExit(0)
     if kind == "agy":
-        tf = adapters.agy.agy_token_file(b.root, native_id)
-        if not tf.is_file() or not adapters.agy.token_alive(adapters.agy.read_env_file(tf)):
+        from pathlib import Path as _Path
+        agy_mod = adapters.agy
+        vals = None
+        raw_dir = req.get("agy_dir")
+        cli_dirs = [_Path(raw_dir)] if isinstance(raw_dir, str) and raw_dir and _Path(raw_dir).is_dir() else None
+        if hasattr(agy_mod, "resolve_token"):
+            vals = agy_mod.resolve_token(b.root, native_id, cli_dirs=cli_dirs) if cli_dirs else agy_mod.resolve_token(b.root, native_id)
+            if not vals and cli_dirs:
+                vals = agy_mod.resolve_token(b.root, native_id)
+        if not vals and hasattr(agy_mod, "discover_daemon"):
+            cand = agy_mod.discover_daemon(native_id, cli_dirs=cli_dirs) if cli_dirs else agy_mod.discover_daemon(native_id)
+            if not cand and cli_dirs:
+                cand = agy_mod.discover_daemon(native_id)
+            if cand and agy_mod.token_alive(cand):
+                vals = cand
+        if not vals:
+            tf = agy_mod.agy_token_file(b.root, native_id)
+            if tf.is_file():
+                cand = agy_mod.read_env_file(tf)
+                if agy_mod.token_alive(cand):
+                    vals = cand
+        if not vals:
             print(json.dumps({"ok": False, "code": "no_agy_token", "error": "agy token not captured yet"}))
             raise SystemExit(0)
     raw = [f"{kind}:{native_id}"]
@@ -834,10 +871,12 @@ def validate_register(req: dict, rec: dict | None) -> tuple[dict | None, str | N
         "agent": agent,
         "agent_session": aid.strip(),
         "cwd": rec.get("cwd") or "",
-        "term_slot": f"iterm:{sid}" if sid else None,
+        "term_slot": term_slot_for(sid) if sid else None,
         "name": name,
         "lead": lead,
     }
+    if agent == "agy" and isinstance(rec.get("agy_dir"), str) and rec["agy_dir"]:
+        payload["agy_dir"] = rec["agy_dir"]
     boss = [req.get("lead_agent"), req.get("lead_native_id")]
     if lead and lead != "none" and "/" not in lead and all(isinstance(x, str) and x for x in boss):
         payload["lead_session"] = boss  # the lead must still be this session
