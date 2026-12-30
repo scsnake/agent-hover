@@ -104,25 +104,99 @@ def codex_quota_file(path, tail_bytes=262144):
     return codex_quota(states._file_part(path, tail_bytes, tail=True), mtime)
 
 
-def agy_quota(model=None, account=None, model_id=None):
+def _bucket_prefix(key):
+    if key.endswith("-5h"):
+        return key[:-3]
+    if key.endswith("-weekly"):
+        return key[:-7]
+    return ""
+
+
+def _valid_agy_bucket(b):
+    return isinstance(b, dict) and isinstance(b.get("remaining"), (int, float)) and not isinstance(b.get("remaining"), bool)
+
+
+def _window_from_bucket(label, b):
+    return {
+        "label": label,
+        "used": round((1 - b["remaining"]) * 1000) / 10,
+        "resets_at": b.get("resets_at"),
+    }
+
+
+def _windows_for_quota_bucket(buckets, qb):
+    prefix = _bucket_prefix(qb)
+    if prefix:
+        parts = prefix.split("-")
+        own_prefix = f"{parts[0]}-{parts[1]}-" if len(parts) >= 2 else ""
+        windows = []
+        for span, label in (("5h", "5h"), ("weekly", "7d")):
+            b = buckets.get(f"{prefix}-{span}")
+            if _valid_agy_bucket(b):
+                windows.append(_window_from_bucket(label, b))
+            elif own_prefix:
+                # Dedicated model bucket (e.g. gemini-argon-wtu-weekly): check for a sibling
+                # with a different middle token (e.g. gemini-argon-5h) without matching family-5h.
+                alts = [bv for bk, bv in buckets.items()
+                        if bk.startswith(own_prefix) and bk.endswith(f"-{span}") and _valid_agy_bucket(bv)]
+                if alts:
+                    windows.append(_window_from_bucket(label, min(alts, key=lambda x: x["remaining"])))
+        return windows
+    b = buckets.get(qb)
+    if _valid_agy_bucket(b):
+        label = (qb.rsplit("-", 1)[-1] or qb)[:12]
+        return [_window_from_bucket(label, b)]
+    return []
+
+
+def _bucket_is_disabled(disabled, qb):
+    if not disabled:
+        return False
+    if qb in disabled:
+        return True
+    prefix = _bucket_prefix(qb)
+    return bool(prefix and (f"{prefix}-5h" in disabled or f"{prefix}-weekly" in disabled))
+
+
+def agy_quota(model=None, account=None, model_id=None, quota_bucket=None):
     """The 5 h and weekly windows that apply to a model (the row's, else the status line's).
-    A model with buckets of its own (gemini-argon-...-weekly) uses only those; any other model
-    uses its family's (gemini-5h, gemini-weekly). Orchestrator uses Gemini quota; other
-    non-Gemini models are the "3p" family."""
+    Prefers agy 1.6.5+'s model.quota_bucket when present (resolving sibling 5h/weekly windows
+    from the same bucket prefix); an explicit empty string means agy 1.6.5+ reported no
+    governing bucket (custom model or no match). Otherwise falls back to matching model names
+    against dedicated buckets (gemini-argon-...-weekly) or family buckets (gemini/3p)."""
     data = _load("agy", account)
     if not data or not isinstance(data.get("buckets"), dict):
         return None
+    buckets = data["buckets"]
+    disabled = {str(k) for k in (data.get("disabled") or ()) if isinstance(k, str)}
+    if quota_bucket is None and not model and not model_id and "quota_bucket" in data:
+        quota_bucket = data.get("quota_bucket")
+    forced_family = None
+    if isinstance(quota_bucket, str):
+        qb = quota_bucket.strip()
+        if not qb:
+            return None
+        windows = _windows_for_quota_bucket(buckets, qb)
+        if windows:
+            return {"windows": windows, "ts": data.get("ts")}
+        if _bucket_is_disabled(disabled, qb):
+            return None
+        # If a named bucket disappeared from agy.json, keep any fallback inside its own family.
+        if qb.startswith("gemini-"):
+            forced_family = "gemini"
+        elif qb.startswith("3p-"):
+            forced_family = "3p"
     if model or model_id:
         names = [str(x).lower() for x in (model, model_id) if x]
     else:
         names = [str(x).lower() for x in (data.get("model"), data.get("display_name")) if x]
     if not names:
         return None
-    family = "gemini" if any(n.startswith(("gemini", "orchestrator")) for n in names) else "3p"
+    family = forced_family or ("gemini" if any(n.startswith(("gemini", "orchestrator")) for n in names) else "3p")
     words = {w for n in names for w in re.split(r"[^a-z0-9.]+", n) if w}
     mine = []
-    for key, b in data["buckets"].items():
-        if key.startswith(family + "-") and isinstance(b, dict) and isinstance(b.get("remaining"), (int, float)):
+    for key, b in buckets.items():
+        if key.startswith(family + "-") and _valid_agy_bucket(b):
             mine.append((key, key[len(family) + 1:].split("-")[0], b))
     own = [x for x in mine if x[1] not in ("5h", "weekly") and x[1] in words]
     use = own or [x for x in mine if x[1] in ("5h", "weekly")]
@@ -131,8 +205,7 @@ def agy_quota(model=None, account=None, model_id=None):
         fits = [b for key, _, b in use if key.endswith("-" + span)]
         if fits:
             b = min(fits, key=lambda b: b["remaining"])
-            windows.append({"label": label, "used": round((1 - b["remaining"]) * 1000) / 10,
-                            "resets_at": b.get("resets_at")})
+            windows.append(_window_from_bucket(label, b))
     return {"windows": windows, "ts": data.get("ts")} if windows else None
 
 

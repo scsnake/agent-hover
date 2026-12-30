@@ -35,6 +35,26 @@ QUOTA_DIR = HOME / "quota"
 STATUS_DIR = HOME / "status"
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,63}")
 ACCOUNT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+
+
+def _has_quota_bucket_support(data):
+    ver = data.get("version")
+    if not isinstance(ver, str):
+        return False
+    m = VERSION_RE.match(ver.strip())
+    return bool(m and tuple(int(x) for x in m.groups()) >= (1, 6, 5))
+
+
+def _has_loaded_agy_quota(data):
+    """True when agy sent a loaded quota dict (active or explicitly disabled buckets), not empty/unloaded."""
+    quota = data.get("quota")
+    if not isinstance(quota, dict):
+        return False
+    return any(
+        isinstance(v, dict) and (v.get("disabled") is True or num(v.get("remaining_fraction")) is not None)
+        for v in quota.values()
+    )
 
 
 def account():
@@ -68,19 +88,34 @@ def picked(agent, data, now):
         if not isinstance(quota, dict):
             return None
         buckets = {}
+        disabled = []
         for key, v in quota.items():
-            if isinstance(v, dict) and num(v.get("remaining_fraction")) is not None:
+            if not isinstance(v, dict):
+                continue
+            k = str(key)[:80]
+            if v.get("disabled") is True:
+                disabled.append(k)
+            elif num(v.get("remaining_fraction")) is not None:
                 left = num(v.get("reset_in_seconds"))
-                buckets[str(key)[:80]] = {"remaining": num(v["remaining_fraction"]),
-                                          "resets_at": now + left if left is not None else None}
+                buckets[k] = {"remaining": num(v["remaining_fraction"]),
+                              "resets_at": now + left if left is not None else None}
+        if not buckets and not disabled:
+            return None
         model = data.get("model") if isinstance(data.get("model"), dict) else {}
         model_id = model.get("id") or ""
         display = model.get("display_name") or ""
         name = model_id or display
         out = {"buckets": buckets, "model": str(name)[:120], "ts": now}
+        if disabled:
+            out["disabled"] = sorted(set(disabled))
         if display and display != name:
             out["display_name"] = str(display)[:120]
-        return out if buckets else None
+        qb = model.get("quota_bucket")
+        if isinstance(qb, str) and qb.strip():
+            out["quota_bucket"] = qb.strip()[:80]
+        elif _has_quota_bucket_support(data) and name:
+            out["quota_bucket"] = ""
+        return out
     return None
 
 
@@ -149,6 +184,11 @@ def session_status(data, now, agent="", acct=None):
         mid = model.get("id")
         if isinstance(mid, str) and mid.strip():
             status["model_id"] = mid.strip()[:80]
+        qb = model.get("quota_bucket")
+        if isinstance(qb, str) and qb.strip():
+            status["quota_bucket"] = qb.strip()[:80]
+        elif _has_quota_bucket_support(data) and status["model"] and _has_loaded_agy_quota(data):
+            status["quota_bucket"] = ""
         status["subagents"] = agy_subagents(data)
         if data.get("tool_confirmation_pending") is True:
             status["tool_confirmation_pending"] = True

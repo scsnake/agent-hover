@@ -170,8 +170,17 @@ def row_quotas(listed, recs, statuses, models, codex_q):
             st = statuses.get(sid) or {}
             row_model = models.get(sid, (0, None))[1]
             st_model, st_model_id = st.get("model"), st.get("model_id")
-            if not row_model or row_model in (st_model, st_model_id):
-                out[sid] = quota.agy_quota(st_model or row_model, accounts[sid], model_id=st_model_id)
+            st_ts, rec_ts = st.get("ts"), recs[sid].get("ts")
+            st_newer = (
+                isinstance(st_ts, (int, float)) and not isinstance(st_ts, bool)
+                and isinstance(rec_ts, (int, float)) and not isinstance(rec_ts, bool)
+                and st_ts > rec_ts
+            )
+            if not row_model or row_model in (st_model, st_model_id) or (st_newer and (st_model or st_model_id)):
+                out[sid] = quota.agy_quota(
+                    st_model or row_model, accounts[sid],
+                    model_id=st_model_id, quota_bucket=st.get("quota_bucket"),
+                )
             else:
                 out[sid] = quota.agy_quota(row_model, accounts[sid])
         else:

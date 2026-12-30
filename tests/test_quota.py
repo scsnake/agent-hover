@@ -296,3 +296,194 @@ def test_tee_saves_agy_transcript_task_count_and_agent_state(tmp_path, monkeypat
     cst = quota.session_status("claude", csid)
     assert "transcript_path" not in cst and "task_count" not in cst and "agent_state" not in cst
 
+
+def test_agy_1_6_5_quota_bucket_resolution(tmp_path, monkeypatch):
+    from agent_hover import daemon
+    sid = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6"
+    payload = {
+        "session_id": sid,
+        "version": "1.6.5",
+        "model": {
+            "id": "gemini-pro-orchestrator",
+            "display_name": "Orchestrator (Claude)",
+            "quota_bucket": "3p-weekly",
+        },
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.75, "reset_in_seconds": 600},
+            "gemini-weekly": {"remaining_fraction": 0.5, "reset_in_seconds": 86400},
+            "3p-5h": {"remaining_fraction": 0.9, "reset_in_seconds": 1200},
+            "3p-weekly": {"remaining_fraction": 0.6, "reset_in_seconds": 72000},
+            "3p-disabled-5h": {"remaining_fraction": 0.1, "reset_in_seconds": 100, "disabled": True},
+            "gemini-argon-wtu-weekly": {"remaining_fraction": 0.2, "reset_in_seconds": 7200},
+            "gemini-daily": {"remaining_fraction": 0.3, "reset_in_seconds": 3600},
+        },
+    }
+    assert run_tee(tmp_path, "agy", payload).returncode == 0
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+    st = quota.session_status("agy", sid)
+    assert st["quota_bucket"] == "3p-weekly"
+    saved_q = json.loads((tmp_path / "quota" / "agy.json").read_text())
+    assert "3p-disabled-5h" not in saved_q["buckets"]
+    # Orchestrator with 3p planner resolves 3p sibling windows via model.quota_bucket, not gemini.
+    assert [(w["label"], w["used"]) for w in quota.agy_quota()["windows"]] == [("5h", 10.0), ("7d", 40.0)]
+    recs = {"T1": {"agent": "agy", "agent_session": sid}}
+    q = daemon.row_quotas(["T1"], recs, {"T1": st}, {"T1": (1.0, "Orchestrator (Claude)")}, None)
+    assert [(w["label"], w["used"]) for w in q["T1"]["windows"]] == [("5h", 10.0), ("7d", 40.0)]
+    # Explicit model arg ignores another tab's saved quota_bucket in agy.json.
+    assert [(w["label"], w["used"]) for w in quota.agy_quota("Gemini Neon (High)")["windows"]] == [
+        ("5h", 25.0), ("7d", 50.0)
+    ]
+    # Newer row_model differing from stale status does not use stale quota_bucket.
+    q_switched = daemon.row_quotas(["T1"], recs, {"T1": st}, {"T1": (1.0, "Gemini Neon (High)")}, None)
+    assert [(w["label"], w["used"]) for w in q_switched["T1"]["windows"]] == [("5h", 25.0), ("7d", 50.0)]
+    # Dedicated model bucket via quota_bucket picks only that bucket group.
+    q_argon = quota.agy_quota("opaque-id", quota_bucket="gemini-argon-wtu-weekly")
+    assert [(w["label"], w["used"]) for w in q_argon["windows"]] == [("7d", 80.0)]
+    # Non-5h/weekly bucket key renders directly with its short suffix label.
+    q_daily = quota.agy_quota("opaque-id", quota_bucket="gemini-daily")
+    assert [(w["label"], w["used"]) for w in q_daily["windows"]] == [("daily", 70.0)]
+    # Stale/missing quota_bucket falls back to the model-name heuristic.
+    q_stale = quota.agy_quota("Gemini Neon (High)", quota_bucket="removed-bucket-weekly")
+    assert [(w["label"], w["used"]) for w in q_stale["windows"]] == [("5h", 25.0), ("7d", 50.0)]
+
+
+def test_agy_1_6_5_omitted_quota_bucket_custom_model_vs_unloaded(tmp_path, monkeypatch):
+    from agent_hover import daemon
+    sid_custom = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6"
+    sid_new = "b7eb87ee-8095-4037-8ecd-48ea2ca692ea"
+    sid_old = "d80d1af4-96fd-42bc-9aca-bf1de4130e11"
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+
+    # agy 1.6.5+ with loaded quota + custom model omits model.quota_bucket -> no quota shown.
+    custom_payload = {
+        "session_id": sid_custom,
+        "version": "1.6.5",
+        "model": {"id": "gemini-api://my-model", "display_name": "My Custom"},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.8, "reset_in_seconds": 600},
+            "3p-5h": {"remaining_fraction": 0.9, "reset_in_seconds": 600},
+        },
+    }
+    assert run_tee(tmp_path, "agy", custom_payload).returncode == 0
+    st_custom = quota.session_status("agy", sid_custom)
+    assert st_custom["quota_bucket"] == ""
+    assert quota.agy_quota() is None
+    recs = {"T1": {"agent": "agy", "agent_session": sid_custom}}
+    assert daemon.row_quotas(["T1"], recs, {"T1": st_custom}, {}, None)["T1"] is None
+
+    # agy 1.6.5+ new tab before its own quota loads (empty quota) keeps heuristic fallback on cached agy.json.
+    unloaded_payload = {
+        "session_id": sid_new,
+        "version": "1.6.5",
+        "model": {"id": "gemini-4-neon-high", "display_name": "Gemini Neon (High)"},
+        "quota": {},
+    }
+    assert run_tee(tmp_path, "agy", unloaded_payload).returncode == 0
+    st_new = quota.session_status("agy", sid_new)
+    assert "quota_bucket" not in st_new
+    recs2 = {"T2": {"agent": "agy", "agent_session": sid_new}}
+    q_new = daemon.row_quotas(["T2"], recs2, {"T2": st_new}, {}, None)["T2"]
+    assert [(w["label"], w["used"]) for w in q_new["windows"]] == [("5h", 20.0)]
+
+    # agy 1.6.4 omits model.quota_bucket -> falls back to heuristic.
+    old_payload = {
+        "session_id": sid_old,
+        "version": "1.6.4",
+        "model": {"id": "claude-opus-5-5-high", "display_name": "Claude Opus 5.5 (High)"},
+        "quota": {"3p-5h": {"remaining_fraction": 0.9, "reset_in_seconds": 600}},
+    }
+    assert run_tee(tmp_path, "agy", old_payload).returncode == 0
+    st_old = quota.session_status("agy", sid_old)
+    assert "quota_bucket" not in st_old
+    assert [(w["label"], w["used"]) for w in quota.agy_quota()["windows"]] == [("5h", 10.0)]
+
+
+def test_agy_1_6_5_disabled_quota_clears_cache_and_blocks_wrong_family_fallback(tmp_path, monkeypatch):
+    sid = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6"
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+
+    # 1. Start with active gemini + 3p buckets.
+    active_payload = {
+        "session_id": sid,
+        "version": "1.6.5",
+        "model": {"id": "gemini-4-neon-high", "display_name": "Gemini Neon (High)", "quota_bucket": "gemini-5h"},
+        "quota": {"gemini-5h": {"remaining_fraction": 0.2, "reset_in_seconds": 600}},
+    }
+    assert run_tee(tmp_path, "agy", active_payload).returncode == 0
+    assert [(w["label"], w["used"]) for w in quota.agy_quota()["windows"]] == [("5h", 80.0)]
+
+    # 2. All buckets become disabled -> cached agy.json is cleared (stale 80% does not linger).
+    all_disabled = {
+        "session_id": sid,
+        "version": "1.6.5",
+        "model": {"id": "gemini-4-neon-high", "display_name": "Gemini Neon (High)"},
+        "quota": {"gemini-5h": {"remaining_fraction": 0.2, "reset_in_seconds": 600, "disabled": True}},
+    }
+    assert run_tee(tmp_path, "agy", all_disabled).returncode == 0
+    assert quota.agy_quota() is None
+    st = quota.session_status("agy", sid)
+    assert st["quota_bucket"] == ""
+    assert quota.agy_quota("Gemini Neon (High)", quota_bucket=st["quota_bucket"]) is None
+
+    # 3. Disabled 3p buckets while gemini is active: Orchestrator (Claude) with quota_bucket="3p-weekly"
+    #    must return None instead of falling back to "orchestrator" -> gemini.
+    partial_disabled = {
+        "session_id": sid,
+        "version": "1.6.5",
+        "model": {"id": "gemini-4-neon-high", "display_name": "Gemini Neon (High)", "quota_bucket": "gemini-5h"},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.75, "reset_in_seconds": 600},
+            "3p-5h": {"remaining_fraction": 0.9, "reset_in_seconds": 600, "disabled": True},
+            "3p-weekly": {"remaining_fraction": 0.6, "reset_in_seconds": 3600, "disabled": True},
+        },
+    }
+    assert run_tee(tmp_path, "agy", partial_disabled).returncode == 0
+    assert quota.agy_quota("Orchestrator (Claude)", quota_bucket="3p-weekly") is None
+    # Missing 3p bucket (not in disabled list) still stays inside 3p family and never shows gemini.
+    assert quota.agy_quota("Orchestrator (Claude)", quota_bucket="3p-special-weekly") is None
+
+
+def test_agy_1_6_5_row_quotas_timestamp_ordering_and_asymmetric_dedicated_sibling(tmp_path, monkeypatch):
+    from agent_hover import daemon
+    sid = "458b21a3-3f6f-4e0d-ad44-ccab8caef0c6"
+    monkeypatch.setattr(quota, "QUOTA_DIR", tmp_path / "quota")
+    monkeypatch.setattr(quota, "STATUS_DIR", tmp_path / "status")
+
+    payload = {
+        "session_id": sid,
+        "version": "1.6.5",
+        "model": {"id": "claude-opus-5-5-high", "display_name": "Claude Opus 5.5 (High)", "quota_bucket": "3p-weekly"},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.75, "reset_in_seconds": 600},
+            "gemini-argon-5h": {"remaining_fraction": 0.85, "reset_in_seconds": 600},
+            "gemini-argon-wtu-weekly": {"remaining_fraction": 0.2, "reset_in_seconds": 7200},
+            "3p-5h": {"remaining_fraction": 0.9, "reset_in_seconds": 600},
+            "3p-weekly": {"remaining_fraction": 0.6, "reset_in_seconds": 7200},
+        },
+    }
+    assert run_tee(tmp_path, "agy", payload).returncode == 0
+    st = quota.session_status("agy", sid)
+
+    # Idle /model switch: status (Claude, ts=200) is newer than hook record (Gemini, ts=100) -> use status.
+    st_newer = {**st, "ts": 200.0}
+    recs_old = {"T1": {"agent": "agy", "agent_session": sid, "ts": 100.0}}
+    q_idle = daemon.row_quotas(["T1"], recs_old, {"T1": st_newer}, {"T1": (150.0, "Gemini Neon (High)")}, None)
+    assert [(w["label"], w["used"]) for w in q_idle["T1"]["windows"]] == [("5h", 10.0), ("7d", 40.0)]
+
+    # Idle /model switch to custom model (quota_bucket=""): newer status returns None instead of old model's quota.
+    st_custom = {**st, "model": "My Custom", "model_id": "gemini-api://custom", "quota_bucket": "", "ts": 200.0}
+    q_custom = daemon.row_quotas(["T1"], recs_old, {"T1": st_custom}, {"T1": (150.0, "Gemini Neon (High)")}, None)
+    assert q_custom["T1"] is None
+
+    # Hook ran after switch (rec ts=300 >= status ts=200): hook's row_model wins over stale status.
+    recs_new = {"T1": {"agent": "agy", "agent_session": sid, "ts": 300.0}}
+    q_hook = daemon.row_quotas(["T1"], recs_new, {"T1": st_newer}, {"T1": (300.0, "Gemini Neon (High)")}, None)
+    assert [(w["label"], w["used"]) for w in q_hook["T1"]["windows"]] == [("5h", 25.0)]
+
+    # Asymmetric dedicated sibling: gemini-argon-wtu-weekly also finds gemini-argon-5h without matching gemini-5h.
+    q_asym = quota.agy_quota("opaque-id", quota_bucket="gemini-argon-wtu-weekly")
+    assert [(w["label"], w["used"]) for w in q_asym["windows"]] == [("5h", 15.0), ("7d", 80.0)]
+
