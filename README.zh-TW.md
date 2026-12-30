@@ -183,6 +183,7 @@
 
 **在主機上執行什麼：** 每 `interval_s` 秒，背景程式透過 `connect` 執行一段唯讀的 shell 腳本。`./run.sh remote script` 會印出它。它只讀取：
 
+- 主機與 tmux 伺服器識別資訊：`hostname`、登入使用者名稱（`id -un`）、`WSL_DISTRO_NAME`（若有）、`/etc/machine-id` 的 SHA-256（或 `cksum`）雜湊值，以及 tmux socket 路徑。
 - `tmux list-panes`：窗格、所在視窗與標題。
 - `ps`：哪些窗格在執行 `claude`、`codex` 或 `agy`，以及 CPU 與記憶體。每行指令只送出前兩個字。
 - `~/.claude/sessions/*.json`：Claude Code 為每個執行中 session 寫的狀態檔（busy、idle 或 waiting；資料夾；tmux 窗格）。
@@ -253,7 +254,7 @@ Windows 電腦上的 Claude Code 工作階段也能顯示，不論是否在 WSL 
 
 3. 測試：`./run.sh remote check office`，然後重新啟動背景程式。
 
-背景程式每隔 `interval_s` 秒（這裡預設 10）在電腦上執行一段唯讀的 PowerShell 腳本，可用 `./run.sh remote script office` 印出。它讀取 Claude 的狀態檔與程序清單，只傳回 Claude 的資料。WSL 系統已在執行時，才會接著在裡面執行 Linux 主機用的腳本。掃描絕不會啟動 WSL，因為透過 ssh 啟動的 WSL，其中的 Windows 程式沒有桌面。
+背景程式每隔 `interval_s` 秒（這裡預設 10）在電腦上執行一段唯讀的 PowerShell 腳本，可用 `./run.sh remote script office` 印出。它讀取 Claude 的狀態檔與程序清單，只傳回 Claude 的資料。WSL 系統已在執行時，才會接著在裡面執行 Linux 主機用的腳本。若你也將這個 WSL 系統另外加為獨立的 Linux 主機項目（例如透過獨立的 SSH 連接埠），可在 Windows 項目設定 `"wsl_agents": false`，讓它只讀取 WSL 的 tmux 窗格來對應 Windows 工作階段，避免重複列出 WSL 內部的代理程式與 `agent-bus` 節點。掃描絕不會啟動 WSL，因為透過 ssh 啟動的 WSL，其中的 Windows 程式沒有桌面。
 
 **預覽與點擊需要 tmux。** WSL 看不到 tmux 窗格裡是哪個 Windows 程式，所以要由窗格裡的 shell 標明。`win-pwsh` 腳本、tmux 按鍵設定與讓 WSL 持續執行的設定，見英文版 [A Windows PC](README.md#a-windows-pc)。
 

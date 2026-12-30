@@ -1043,7 +1043,7 @@ def _host_bus_scope(host, key: str = "", row: dict | None = None) -> str | None:
     """Return `'windows'` or `'wsl'` for `WindowsHost` (which has two separate `bus.db` stores), else None."""
     if host is None or not callable(getattr(host, "change_windows_bus", None)):
         return None
-    if _row_windows_scope(key, row) == "windows":
+    if getattr(host, "wsl_agents", True) is False or _row_windows_scope(key, row) == "windows":
         return "windows"
     return "wsl" if getattr(host, "wsl", None) else "windows"
 
@@ -1109,7 +1109,11 @@ async def _lead_error(req, hosts, own=None, own_scope=None):
     elif device and getattr(host, "bus_device", None) == device and getattr(host, "wsl_bus_device", None) != device:
         lead_scope = "windows"
     elif callable(getattr(host, "change_windows_bus", None)):
-        lead_scope = "wsl" if getattr(host, "wsl", None) else "windows"
+        lead_scope = (
+            "wsl"
+            if (getattr(host, "wsl", None) and getattr(host, "wsl_agents", True) is not False)
+            else "windows"
+        )
     else:
         lead_scope = None
     if lead_host == own and lead_scope == own_scope and not device:
@@ -1287,8 +1291,8 @@ class _Side:
         if self.far:
             rows, raw_nodes = await asyncio.to_thread(self.host.look) or ({}, [])
             self.rec = rows.get(self.key)
-            self.nodes = _scoped_host_nodes(raw_nodes, self.key, self.rec)
             new_scope = _host_bus_scope(self.host, self.key, self.rec)
+            self.nodes = _scoped_host_nodes(raw_nodes, self.key, self.rec, explicit_scope=new_scope)
             if new_scope != self.scope and callable(getattr(self.host, "device_of", None)):
                 self.scope = new_scope
                 self.device, self.cross = await asyncio.to_thread(_device_of, self.host, self.scope)
@@ -1503,7 +1507,7 @@ async def _exec_far_action(host, key, req, hosts=(), notice_ref=None):
             return f"{host.name} did not answer", ""
         rows, raw_nodes = seen
         row = rows.get(key)
-        nodes = _scoped_host_nodes(raw_nodes, key, row)
+        nodes = _scoped_host_nodes(raw_nodes, key, row, explicit_scope=_host_bus_scope(host, key, row))
         on_node = action in bus.BUS_ACTIONS
         shown = (req.get("row_agent" if on_node else "agent"), req.get("row_agent_session" if on_node else "agent_session"))
         if not row or not row.get("agent_session"):
@@ -1635,7 +1639,9 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
                     elif action == "peek":
                         write_peek_lines(sid, (await asyncio.to_thread(host.peek, row["pane"]))[-PEEK_LINES:])
                     else:
-                        if await raise_remote(term, host, row, {} if remote_tabs is None else remote_tabs):
+                        if await raise_remote(
+                            term, host, row, {} if remote_tabs is None else remote_tabs, hosts=hosts,
+                        ):
                             last_focus[sid] = time.time()
                     continue
                 if far and action in (*bus.BUS_ACTIONS, *bus.BUS_REGISTER_ACTIONS, bus.BUS_DROP_ACTION, "close"):
@@ -1939,7 +1945,7 @@ def _host_transports(host):
     return names
 
 
-async def _attached_remote_target(term, host, tmux_session, wz_panes, row_pane="", remote_tabs=None):
+async def _attached_remote_target(term, host, tmux_session, wz_panes, row_pane="", remote_tabs=None, *, hosts=()):
     """Find `('wezterm', WezPane)` or `('iterm2', session ID)` attached to `host` `tmux_session`,
     plus `(host_in_wezterm, all_attached_sessions_or_None, other_matched_ttys)`."""
     snap_fn = getattr(host, "client_snapshot", None)
@@ -1964,31 +1970,152 @@ async def _attached_remote_target(term, host, tmux_session, wz_panes, row_pane="
     wz_titles = {p.tty: (p.title or "") for p in wz_panes if p.tty}
     if not iterm_ttys and not wz_ttys:
         return None, False, all_attached, set()
+    now_ts = time.time()
+    sibling_hosts = [
+        cand for cand in (hosts or ())
+        if cand is not host and _hosts_share_tmux_session(cand, host, tmux_session, now_ts)
+    ]
     # Query all local ssh ttys (`None`) so ControlMaster age disambiguation sees every terminal's ssh.
     local = await asyncio.to_thread(remote.local_ssh_ends, None)
-    by_sess = {sess: remote.match_tabs(clients, local, sess) for sess in {c[0] for c in clients}} if (clients and local) else {}
+    all_cand_ttys = set(local or ()) | {*iterm_ttys.values(), *wz_ttys.values()}
+    cand_panel_ttys = {*iterm_ttys.values(), *wz_ttys.values()}
+    tty_cmds = await asyncio.to_thread(remote.local_tty_commands, all_cand_ttys) if all_cand_ttys else {}
+    cached_cmds_fn = lambda cands: {t: tty_cmds.get(t, []) for t in cands}
+
+    def _compute_fast_conflicts():
+        if not all_cand_ttys:
+            return set(), set()
+        h_bad = remote.conflicting_wsl_ttys(host, all_cand_ttys, tty_cmds_fn=cached_cmds_fn, include_user=False)
+        a_bad = remote.conflicting_wsl_ttys(host, all_cand_ttys, tty_cmds_fn=cached_cmds_fn, include_user=True)
+        for sib in sibling_hosts:
+            if h_bad:
+                h_bad &= remote.conflicting_wsl_ttys(
+                    sib, h_bad, tty_cmds_fn=cached_cmds_fn, include_user=False,
+                )
+            if a_bad:
+                a_bad &= remote.conflicting_wsl_ttys(
+                    sib, a_bad, tty_cmds_fn=cached_cmds_fn, include_user=True,
+                )
+        return h_bad, (a_bad | h_bad)
+
+    hard_bad_ttys, all_bad_ttys = await asyncio.to_thread(_compute_fast_conflicts)
+    by_sess = {
+        sess: remote.match_tabs(
+            clients, local, sess, excluded_ttys=hard_bad_ttys, ambiguous_excluded_ttys=all_bad_ttys,
+        )
+        for sess in {c[0] for c in clients}
+    } if (clients and local) else {}
     other_matched = {t for sess, ttys in by_sess.items() if sess != tmux_session for t in ttys}
-    if clients and local:
-        other_matched |= {t for t in {*iterm_ttys.values(), *wz_ttys.values()}
-                          if remote.runs_elsewhere(host, t, clients, unidentified, local, tmux_session)}
     wz_tty_set = set(wz_ttys.values())
-    host_in_wezterm = bool(wz_tty_set) and any(t in wz_tty_set for ttys in by_sess.values() for t in ttys)
-    matched_ttys = by_sess.get(tmux_session) or []
-    if (not matched_ttys and all_attached and tmux_session in all_attached
-            and not getattr(host, "direct", False)):
+    host_in_wezterm = bool(wz_tty_set) and any(
+        t in wz_tty_set and t not in hard_bad_ttys for ttys in by_sess.values() for t in ttys
+    )
+    matched_ttys = [t for t in (by_sess.get(tmux_session) or []) if t not in hard_bad_ttys]
+    pref = getattr(host, "terminal", "auto")
+    if matched_ttys:
+        wz_direct = next((("wezterm", p) for t in matched_ttys for p, pt in wz_ttys.items() if pt == t), None)
+        it_direct = next((("iterm2", s) for t in matched_ttys for s, st in iterm_ttys.items() if st == t), None)
+        direct_hit = (it_direct or wz_direct) if pref == "iterm2" else (wz_direct or it_direct)
+        if direct_hit is not None:
+            other_matched |= all_bad_ttys
+            return direct_hit, host_in_wezterm, all_attached, other_matched
+
+    # Direct TCP matching did not find an open panel tab: resolve destinations and fallback/tagged conflicts
+    # only when an attached client can be selected or a tagged pane for `want_tags` exists.
+    stale_sibs = _stale_potential_siblings(host, sibling_hosts, hosts, now_ts)
+    want_tags = {f"{host.name}:{tmux_session}", *(f"{sib.name}:{tmux_session}" for sib in sibling_hosts)}
+    tagged_ttys: set[str] = set()
+    if isinstance(remote_tabs, dict):
+        for p_obj, pt in wz_ttys.items():
+            if remote_tabs.get(p_obj.sid) in want_tags and pt:
+                tagged_ttys.add(pt)
+    for s_id, st in iterm_ttys.items():
+        if not st:
+            continue
+        it_tag = (
+            (await remote_tag(iterm_term, s_id, remote_tabs))
+            if iterm_term is not None
+            else (remote_tabs.get(s_id, "") if isinstance(remote_tabs, dict) else "")
+        )
+        if it_tag in want_tags:
+            tagged_ttys.add(st)
+    eff_all_bad = set(all_bad_ttys)
+    if stale_sibs and tagged_ttys and (eff_all_bad & tagged_ttys):
+        for st_sib in stale_sibs:
+            rem_tagged_bad = eff_all_bad & tagged_ttys
+            if not rem_tagged_bad:
+                break
+            still_bad = await asyncio.to_thread(
+                remote.conflicting_wsl_ttys, st_sib, rem_tagged_bad, tty_cmds_fn=cached_cmds_fn, include_user=True,
+            )
+            eff_all_bad -= (rem_tagged_bad - still_bad)
+    other_matched |= eff_all_bad
+    has_custom_attach = (
+        callable(getattr(host, "default_attach", None))
+        and getattr(host, "attach", None) != host.default_attach()
+    )
+    has_attached_session = bool(all_attached and tmux_session in all_attached)
+    run_fallback = bool(
+        has_attached_session
+        and (not getattr(host, "direct", False) or has_custom_attach or bool(sibling_hosts))
+    )
+    sess_check_ttys = all_cand_ttys if run_fallback else tagged_ttys
+    raw_dest_ttys = (
+        cand_panel_ttys
+        if run_fallback
+        else (tagged_ttys if (all_attached is None or tmux_session in all_attached) else set())
+    )
+    dest_check_ttys = (raw_dest_ttys - tagged_ttys) if stale_sibs else raw_dest_ttys
+    dest_cache: dict = {}
+    if sess_check_ttys or dest_check_ttys:
+        with getattr(host, "lock", None) or contextlib.nullcontext():
+            host_rows = list((getattr(host, "rows", None) or {}).values())
+        clicked_row = next(
+            (
+                r for r in host_rows
+                if isinstance(r, dict)
+                and r.get("tmux_session") == tmux_session
+                and (not row_pane or r.get("pane") == row_pane)
+            ),
+            None,
+        )
+
+        def _compute_deferred_conflicts():
+            w_sess = (
+                remote.conflicting_session_ttys(
+                    host, tmux_session, sess_check_ttys, tty_cmds_fn=cached_cmds_fn,
+                    sibling_hosts=sibling_hosts, all_attached=all_attached,
+                )
+                if sess_check_ttys else set()
+            )
+            b_dest = (
+                remote.conflicting_dest_ttys(
+                    host, tmux_session, dest_check_ttys, tty_cmds_fn=cached_cmds_fn,
+                    dest_cache=dest_cache, sibling_hosts=sibling_hosts,
+                )
+                if dest_check_ttys else set()
+            )
+            elsewhere = (
+                {
+                    t for t in dest_check_ttys
+                    if remote.runs_elsewhere(
+                        host, t, clients, unidentified, local, tmux_session,
+                        tty_cmds_fn=cached_cmds_fn, row=clicked_row,
+                        dest_cache=dest_cache, sibling_hosts=sibling_hosts,
+                    )
+                }
+                if (clients and local and dest_check_ttys) else set()
+            )
+            return w_sess | b_dest | elsewhere
+
+        other_matched |= await asyncio.to_thread(_compute_deferred_conflicts)
+
+    if not matched_ttys and run_fallback:
         tty_titles = {**iterm_titles, **wz_titles}
-        want_tag = f"{host.name}:{tmux_session}"
-        tagged_ttys = set()
-        if isinstance(remote_tabs, dict):
-            for p_obj, pt in wz_ttys.items():
-                if remote_tabs.get(p_obj.sid) == want_tag:
-                    tagged_ttys.add(pt)
-            for s_id, st in iterm_ttys.items():
-                if remote_tabs.get(s_id) == want_tag:
-                    tagged_ttys.add(st)
         matched_ttys = await asyncio.to_thread(
             remote.fallback_target_ttys, host, tmux_session, tty_titles, all_attached, other_matched, row_pane,
-            tagged_ttys=tagged_ttys,
+            tty_cmds_fn=cached_cmds_fn, tagged_ttys=tagged_ttys,
+            sibling_hosts=sibling_hosts, dest_cache=dest_cache,
         )
         if any(t in wz_tty_set for t in matched_ttys):
             host_in_wezterm = True
@@ -1996,7 +2123,6 @@ async def _attached_remote_target(term, host, tmux_session, wz_panes, row_pane="
         return None, host_in_wezterm, all_attached, other_matched
     wz_hit = next((("wezterm", p) for t in matched_ttys for p, pt in wz_ttys.items() if pt == t), None)
     it_hit = next((("iterm2", s) for t in matched_ttys for s, st in iterm_ttys.items() if st == t), None)
-    pref = getattr(host, "terminal", "auto")
     if pref == "iterm2":
         return it_hit or wz_hit, host_in_wezterm, all_attached, other_matched
     return wz_hit or it_hit, host_in_wezterm, all_attached, other_matched
@@ -2005,14 +2131,23 @@ async def _attached_remote_target(term, host, tmux_session, wz_panes, row_pane="
 RECONNECT_WRAPPERS = {"wez-ssh", "autossh"}
 
 
-def _tagged_pane_disposition(job, tty, host, tmux_session, all_attached, other_matched_ttys):
+def _paired_host_transports(host, tmux_session: str, hosts, now: float) -> set[str]:
+    transports = set(_host_transports(host))
+    if tmux_session:
+        for cand in (hosts or ()):
+            if cand is not host and _hosts_share_tmux_session(cand, host, tmux_session, now):
+                transports |= _host_transports(cand)
+    return transports
+
+
+def _tagged_pane_disposition(job, tty, host, tmux_session, all_attached, other_matched_ttys, *, extra_transports=()):
     """Classify an unattached tagged pane: `'reconnect'` (plain interactive shell), `'activate'`
     (reconnect wrapper such as `wez-ssh` in its reconnect sleep), `'select'` (NAT, proxy, or
     custom transport while `tmux_session` still has an attached client), or `'stale'` (unrelated
     foreground app, zero attached clients for `tmux_session`, or proven to show something else)."""
     if job in remote.SHELLS:
         return "reconnect"
-    transports = _host_transports(host)
+    transports = _host_transports(host) | set(extra_transports or ())
     custom_wrappers = transports - {"ssh", "mosh", "mosh-client"}
     is_wrapper = job in RECONNECT_WRAPPERS or job in custom_wrappers
     if not is_wrapper and job not in transports:
@@ -2059,23 +2194,79 @@ async def _probe_wezterm_ssh(sid, tty, fg_pid, hosts, remote_tabs, wz_state, pro
         matched_tag = None
         old_host, _, old_sess = remote_tabs.get(sid, "").partition(":")
         old_all_attached, old_elsewhere = "unprobed", False
+        old_probe_ctx = None
         online_hosts = [h for h in hosts if getattr(h, "online", True) or getattr(h, "ts", 0.0) == 0.0]
+        probe_ttys = set(local or ()) | ({tty} if tty else set())
+        tty_cmds = await asyncio.to_thread(remote.local_tty_commands, probe_ttys) if (online_hosts and probe_ttys) else {}
+        cached_cmds_fn = lambda cands: {t: tty_cmds.get(t, []) for t in cands}
         for h in online_hosts:
             snap_fn = getattr(h, "client_snapshot", None)
             if callable(snap_fn):
                 clients, unidentified = await asyncio.to_thread(snap_fn)
             else:
                 clients, unidentified = await asyncio.to_thread(h.clients), set()
+            hard_bad, all_bad = await asyncio.to_thread(
+                lambda h_cur=h: (
+                    remote.conflicting_wsl_ttys(h_cur, probe_ttys, tty_cmds_fn=cached_cmds_fn, include_user=False),
+                    remote.conflicting_wsl_ttys(h_cur, probe_ttys, tty_cmds_fn=cached_cmds_fn, include_user=True),
+                )
+            ) if probe_ttys else (set(), set())
             if h.name == old_host:
                 old_all_attached = None if unidentified is None else ({c[0] for c in clients} | set(unidentified))
-                old_elsewhere = remote.runs_elsewhere(h, tty, clients, unidentified, local, old_sess)
-            if tty in local:
+                old_probe_ctx = (h, clients, unidentified, all_bad)
+            if local and tty in local and tty not in hard_bad:
                 for tmux_session in sorted({c[0] for c in clients}):
-                    if tty in remote.match_tabs(clients, local, tmux_session):
+                    if tty in remote.match_tabs(
+                        clients, local, tmux_session, excluded_ttys=hard_bad, ambiguous_excluded_ttys=all_bad,
+                    ):
                         matched_tag = f"{h.name}:{tmux_session}"
                         break
             if matched_tag:
                 break
+        if (
+            not matched_tag
+            and old_probe_ctx is not None
+            and isinstance(old_all_attached, set)
+            and old_sess in old_all_attached
+        ):
+            h_old, c_old, u_old, ab_old = old_probe_ctx
+            old_sibs = [
+                cand for cand in (hosts or ())
+                if cand is not h_old and _hosts_share_tmux_session(cand, h_old, old_sess, verified_at)
+            ]
+            stale_old_sibs = _stale_potential_siblings(h_old, old_sibs, hosts, verified_at)
+            probe_dest_cache: dict = {}
+
+            def _check_old_elsewhere():
+                eff_bad = set(ab_old)
+                if (old_sibs or stale_old_sibs) and tty and tty in eff_bad:
+                    if any(
+                        tty not in remote.conflicting_wsl_ttys(
+                            sib, {tty}, tty_cmds_fn=cached_cmds_fn, include_user=True,
+                        )
+                        for sib in (*old_sibs, *stale_old_sibs)
+                    ):
+                        eff_bad.discard(tty)
+                if tty and tty in eff_bad:
+                    return True
+                if tty and tty in remote.conflicting_session_ttys(
+                    h_old, old_sess, {tty}, tty_cmds_fn=cached_cmds_fn,
+                    sibling_hosts=old_sibs, all_attached=old_all_attached,
+                ):
+                    return True
+                if stale_old_sibs:
+                    return False
+                if tty and tty in remote.conflicting_dest_ttys(
+                    h_old, old_sess, {tty}, tty_cmds_fn=cached_cmds_fn,
+                    dest_cache=probe_dest_cache, sibling_hosts=old_sibs,
+                ):
+                    return True
+                return remote.runs_elsewhere(
+                    h_old, tty, c_old, u_old, local, old_sess,
+                    tty_cmds_fn=cached_cmds_fn, dest_cache=probe_dest_cache, sibling_hosts=old_sibs,
+                )
+
+            old_elsewhere = await asyncio.to_thread(_check_old_elsewhere)
         cur_pid, _ = await asyncio.to_thread(wezterm_cli.tty_foreground_process, tty)
         if cur_pid != fg_pid:
             return
@@ -2146,8 +2337,13 @@ async def wezterm_focus_tag(hosts, remote_tabs, wz_state, now, background=True):
     if job != "ssh":
         if not tag:
             return ""
-        tag_host = next((h for h in hosts if h.name == tag.partition(":")[0]), None)
-        return tag if (tag_host is not None and job in _host_transports(tag_host)) else ""
+        t_hname, _, t_sess = tag.partition(":")
+        tag_host = next((h for h in hosts if h.name == t_hname), None)
+        return (
+            tag
+            if (tag_host is not None and job in _paired_host_transports(tag_host, t_sess, hosts, now))
+            else ""
+        )
     probe_key = (pane.sid, fg_pid)
     every = WZ_REVALIDATE_S if tag else WZ_PROBE_S
     can_probe = pane.sid not in wz_state["in_flight"] and now - wz_state["probed_at"].get(probe_key, 0.0) >= every
@@ -2166,7 +2362,7 @@ async def wezterm_focus_tag(hosts, remote_tabs, wz_state, now, background=True):
     return tag if valid else ""
 
 
-async def raise_remote(term, host, row, remote_tabs):
+async def raise_remote(term, host, row, remote_tabs, *, hosts=()):
     """A click on a remote row. A local tab (WezTerm or iTerm2) already attached to that host and
     tmux session (found by its ssh connection, or opened here before): select the row's window and
     pane there (tmux), or attach again if the connection ended. Else open a new tab in the target
@@ -2176,6 +2372,15 @@ async def raise_remote(term, host, row, remote_tabs):
         log("remote_raise", host=host.name, pane="", ok=False, why="not in tmux")
         return False
     tag = f"{host.name}:{row['tmux_session']}"
+    now_ts = time.time()
+    sibling_hosts = [
+        cand for cand in (hosts or ())
+        if cand is not host and _hosts_share_tmux_session(cand, host, row["tmux_session"], now_ts)
+    ]
+    tag_owners = [(tag, host), *((f"{sib.name}:{row['tmux_session']}", sib) for sib in sibling_hosts)]
+    valid_tags = {t_name for t_name, _ in tag_owners}
+    host_own_transports = _host_transports(host)
+    paired_transports = _paired_host_transports(host, row["tmux_session"], hosts, now_ts)
     pref = getattr(host, "terminal", "auto")
     sock, gui_pid = wezterm_cli.gui_socket_and_pid()
     sock_info = (sock, gui_pid) if (sock is not None and gui_pid is not None) else None
@@ -2187,58 +2392,82 @@ async def raise_remote(term, host, row, remote_tabs):
     iterm_term = term if (term is not None and getattr(term, "name", "iterm2") != "wezterm") else None
 
     target, host_in_wezterm, all_attached, other_matched = await _attached_remote_target(
-        iterm_term, host, row["tmux_session"], wz_panes, row_pane=row.get("pane", ""), remote_tabs=remote_tabs,
+        iterm_term, host, row["tmux_session"], wz_panes,
+        row_pane=row.get("pane", ""), remote_tabs=remote_tabs, hosts=hosts,
     )
     target_mode = "select" if target is not None else None
+    chosen_job = ""
     if target is not None:
         kind, obj = target
         if kind == "wezterm":
-            if remote_tabs.get(obj.sid) != tag:
-                remote_tabs[obj.sid] = tag
-                wezterm_cli.save_remote_tabs(remote_tabs)
-        elif iterm_term is not None and await remote_tag(iterm_term, obj, remote_tabs) != tag:
-            await iterm_term.set_tag(obj, tag)
-            remote_tabs[obj] = tag
+            cur_t = remote_tabs.get(obj.sid, "")
+            if cur_t != tag:
+                w_job = (await asyncio.to_thread(wezterm_cli.tty_foreground_job, obj.tty)) if cur_t in valid_tags else ""
+                if not (cur_t in valid_tags and w_job and w_job not in remote.SHELLS and w_job not in host_own_transports):
+                    remote_tabs[obj.sid] = tag
+                    wezterm_cli.save_remote_tabs(remote_tabs)
+                chosen_job = w_job
+        elif iterm_term is not None:
+            cur_it = await remote_tag(iterm_term, obj, remote_tabs)
+            if cur_it != tag:
+                it_job = (await iterm_term.get(obj, "job_name")) if cur_it in valid_tags else ""
+                if not (cur_it in valid_tags and it_job and it_job not in remote.SHELLS and it_job not in host_own_transports):
+                    await iterm_term.set_tag(obj, tag)
+                    remote_tabs[obj] = tag
+                chosen_job = it_job or ""
 
     if target is None:
         wz_tagged = None
-        for p in wz_panes:
-            if remote_tabs.get(p.sid) != tag:
-                continue
-            p_job = await asyncio.to_thread(wezterm_cli.tty_foreground_job, p.tty)
-            disp = _tagged_pane_disposition(p_job, p.tty, host, row["tmux_session"], all_attached, other_matched)
-            if disp != "stale":
-                wz_tagged = ("wezterm", p, disp)
+        for want_t, tag_owner in tag_owners:
+            if wz_tagged is not None:
                 break
-            remote_tabs.pop(p.sid, None)
-            wezterm_cli.save_remote_tabs(remote_tabs)
-        it_tagged = None
-        for s in iterm_term.session_ids(managed=False, minimized=False) if iterm_term is not None else ():
-            if it_tagged is None and await remote_tag(iterm_term, s, remote_tabs) == tag:
-                s_job = await iterm_term.get(s, "job_name")
-                if s_job in remote.SHELLS:
-                    try:
-                        s_cmd = await iterm_term.get(s, "command_line")
-                    except Exception:  # noqa: BLE001
-                        s_cmd = ""
-                    if s_cmd:
-                        s_job = wezterm_cli.command_job_name(s_cmd) or s_job
-                try:
-                    s_tty = await iterm_term.get(s, "tty")
-                except Exception:  # noqa: BLE001
-                    s_tty = ""
+            for p in wz_panes:
+                if remote_tabs.get(p.sid) != want_t:
+                    continue
+                p_job = await asyncio.to_thread(wezterm_cli.tty_foreground_job, p.tty)
                 disp = _tagged_pane_disposition(
-                    s_job, s_tty, host, row["tmux_session"], all_attached, other_matched,
+                    p_job, p.tty, tag_owner, row["tmux_session"], all_attached, other_matched,
+                    extra_transports=paired_transports,
                 )
                 if disp != "stale":
-                    it_tagged = ("iterm2", s, disp)
-                else:
-                    await iterm_term.set_tag(s, "")
-                    remote_tabs[s] = ""
+                    wz_tagged = ("wezterm", p, disp, p_job or "")
+                    break
+                if tag_owner is host:
+                    remote_tabs.pop(p.sid, None)
+                    wezterm_cli.save_remote_tabs(remote_tabs)
+        it_tagged = None
+        it_sids = list(iterm_term.session_ids(managed=False, minimized=False)) if iterm_term is not None else []
+        for want_t, tag_owner in tag_owners:
+            if it_tagged is not None:
+                break
+            for s in it_sids:
+                if it_tagged is None and await remote_tag(iterm_term, s, remote_tabs) == want_t:
+                    s_job = await iterm_term.get(s, "job_name")
+                    if s_job in remote.SHELLS:
+                        try:
+                            s_cmd = await iterm_term.get(s, "command_line")
+                        except Exception:  # noqa: BLE001
+                            s_cmd = ""
+                        if s_cmd:
+                            s_job = wezterm_cli.command_job_name(s_cmd) or s_job
+                    try:
+                        s_tty = await iterm_term.get(s, "tty")
+                    except Exception:  # noqa: BLE001
+                        s_tty = ""
+                    disp = _tagged_pane_disposition(
+                        s_job, s_tty, tag_owner, row["tmux_session"], all_attached, other_matched,
+                        extra_transports=paired_transports,
+                    )
+                    if disp != "stale":
+                        it_tagged = ("iterm2", s, disp, s_job or "")
+                    elif tag_owner is host:
+                        await iterm_term.set_tag(s, "")
+                        remote_tabs[s] = ""
         chosen = (it_tagged or wz_tagged) if pref == "iterm2" else (wz_tagged or it_tagged)
         if chosen is not None:
             target = (chosen[0], chosen[1])
             target_mode = chosen[2]
+            chosen_job = chosen[3]
 
     command = host.attach_command(row)
     if target is not None:
@@ -2266,6 +2495,18 @@ async def raise_remote(term, host, row, remote_tabs):
                     log("remote_raise", host=host.name, pane=row["pane"], ok=False,
                         why="remote select failed", tab=obj.sid, terminal="wezterm")
                     return False
+            cur_wz_tag = remote_tabs.get(obj.sid, "")
+            keep_sib_transport = (
+                target_mode != "reconnect"
+                and cur_wz_tag in valid_tags
+                and cur_wz_tag != tag
+                and bool(chosen_job)
+                and chosen_job not in remote.SHELLS
+                and chosen_job not in host_own_transports
+            )
+            if cur_wz_tag != tag and not keep_sib_transport:
+                remote_tabs[obj.sid] = tag
+                wezterm_cli.save_remote_tabs(remote_tabs)
             if not await wezterm_cli.activate_pane(obj.pane_id, sock_info=bound_sock, require_socket=True):
                 log("remote_raise", host=host.name, pane=row["pane"], ok=False,
                     why="wezterm activate-pane failed", tab=obj.sid, terminal="wezterm")
@@ -2285,6 +2526,18 @@ async def raise_remote(term, host, row, remote_tabs):
                 log("remote_raise", host=host.name, pane=row["pane"], ok=False,
                     why="remote select failed", tab=obj, terminal="iterm2")
                 return False
+        cur_it_tag = await remote_tag(iterm_term, obj, remote_tabs) if iterm_term is not None else ""
+        keep_it_transport = (
+            target_mode != "reconnect"
+            and cur_it_tag in valid_tags
+            and cur_it_tag != tag
+            and bool(chosen_job)
+            and chosen_job not in remote.SHELLS
+            and chosen_job not in host_own_transports
+        )
+        if iterm_term is not None and cur_it_tag != tag and not keep_it_transport:
+            await iterm_term.set_tag(obj, tag)
+            remote_tabs[obj] = tag
         await term.activate(obj)
         log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=obj, terminal="iterm2")
         return True
@@ -2298,8 +2551,9 @@ async def raise_remote(term, host, row, remote_tabs):
     elif pref == "iterm2":
         use_wezterm = False
     else:
+        host_prefixes = (f"{host.name}:", *(f"{sib.name}:" for sib in sibling_hosts))
         wz_has_host = host_in_wezterm or any(
-            remote_tabs.get(sid, "").startswith(f"{host.name}:") for sid in live_wz_sids
+            remote_tabs.get(sid, "").startswith(host_prefixes) for sid in live_wz_sids
         )
         wz_front = bool(wz_gui_pid) and await asyncio.to_thread(wezterm_cli.is_frontmost)
         use_wezterm = bool(wz_has_host or wz_front)
@@ -2386,11 +2640,165 @@ def _owns_tab_id(sid: str, term_name: str) -> bool:
     return is_wz if term_name == "wezterm" else not is_wz
 
 
+def _tmux_server_pids(skeys: dict[str, set[str]]) -> set[str]:
+    out: set[str] = set()
+    for ks in (skeys or {}).values():
+        for k in ks:
+            if isinstance(k, str) and k.startswith("tmux-"):
+                parts = k.split("-", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    out.add(parts[1])
+    return out
+
+
+def _host_tmux_pairing_info(h, now: float):
+    fn_pair = getattr(h, "tmux_identity_for_pairing", None)
+    if callable(fn_pair):
+        return fn_pair(now)
+    fn_fresh = getattr(h, "fresh_tmux_topology", None)
+    if callable(fn_fresh):
+        topo = fn_fresh(now)
+        return (True, *topo) if topo is not None else None
+    return None
+
+
+def _stale_potential_siblings(h_target, active_siblings, hosts, now: float) -> list:
+    """Candidate sibling hosts whose pairing state with `h_target` is temporarily unknown
+    (e.g. wake from sleep before both hosts rescan, or transient sibling scan timeout)."""
+    if h_target is None or not hosts or remote._host_uses_container_wrapper(h_target):
+        return []
+    active_ids = {id(s) for s in (active_siblings or ())}
+    target_fresh = _host_tmux_pairing_info(h_target, now) is not None
+    with getattr(h_target, "lock", None) or contextlib.nullcontext():
+        t_mid = (getattr(h_target, "tmux_machine_id", "") or "").strip().lower()
+        t_host = (getattr(h_target, "tmux_host", "") or "").strip().lower().split(".")[0]
+        t_ts = float(getattr(h_target, "tmux_ts", 0.0) or 0.0)
+    t_has_wsl = bool(getattr(h_target, "wsl", None))
+    out = []
+    for cand in hosts:
+        if cand is h_target or id(cand) in active_ids or remote._host_uses_container_wrapper(cand):
+            continue
+        cand_fresh = _host_tmux_pairing_info(cand, now) is not None
+        if target_fresh and cand_fresh:
+            continue
+        with getattr(cand, "lock", None) or contextlib.nullcontext():
+            c_mid = (getattr(cand, "tmux_machine_id", "") or "").strip().lower()
+            c_host = (getattr(cand, "tmux_host", "") or "").strip().lower().split(".")[0]
+            c_ts = float(getattr(cand, "tmux_ts", 0.0) or 0.0)
+        if t_mid and c_mid:
+            if t_mid == c_mid:
+                out.append(cand)
+            continue
+        if t_host and c_host and t_host == c_host:
+            out.append(cand)
+            continue
+        if (t_ts == 0.0 or c_ts == 0.0) and (t_has_wsl or bool(getattr(cand, "wsl", None))):
+            out.append(cand)
+    return out
+
+
+def _hosts_share_tmux_session(h, tag_host, tag_sess: str, now: float) -> bool:
+    """True when `h` and `tag_host` scan the same live WSL/Linux tmux server and share `tag_sess`."""
+    if tag_host is None or not tag_sess:
+        return False
+    info_h = _host_tmux_pairing_info(h, now)
+    info_t = _host_tmux_pairing_info(tag_host, now)
+    if not info_h or not info_t:
+        return False
+    if h is tag_host:
+        return True
+    _, _, h_thost, h_mid, h_skeys, _ = info_h
+    _, _, t_thost, t_mid, t_skeys, _ = info_t
+    if not h_thost or not t_thost or h_thost.split(".")[0] != t_thost.split(".")[0]:
+        return False
+    if (h_mid or t_mid) and h_mid != t_mid:
+        return False
+    d_h = remote._expected_wsl_distro(h)
+    d_t = remote._expected_wsl_distro(tag_host)
+    if d_h and d_t and d_h != d_t:
+        return False
+    u_h = remote._expected_wsl_user(h)
+    u_t = remote._expected_wsl_user(tag_host)
+    if u_h and u_t and u_h != u_t:
+        return False
+    if remote._host_uses_container_wrapper(h) or remote._host_uses_container_wrapper(tag_host):
+        return False
+    if not (_tmux_server_pids(h_skeys) & _tmux_server_pids(t_skeys)):
+        return False
+    if h_mid:
+        return True
+    if remote._connect_uses_nested_transport(h) or remote._connect_uses_nested_transport(tag_host):
+        return False
+    c_h = h.cached_ssh_destinations() if callable(getattr(h, "cached_ssh_destinations", None)) else set()
+    c_t = tag_host.cached_ssh_destinations() if callable(getattr(tag_host, "cached_ssh_destinations", None)) else set()
+    h_ep = {(str(d[1]), str(d[2]), str(d[3]) if len(d) > 3 else "") for d in c_h if isinstance(d, tuple) and len(d) >= 3 and d[1]}
+    t_ep = {(str(d[1]), str(d[2]), str(d[3]) if len(d) > 3 else "") for d in c_t if isinstance(d, tuple) and len(d) >= 3 and d[1]}
+    fn_cfg_h = getattr(h, "configured_ssh_endpoints", None)
+    fn_cfg_t = getattr(tag_host, "configured_ssh_endpoints", None)
+    raw_cfg_h = fn_cfg_h(tag_sess) if callable(fn_cfg_h) else set()
+    raw_cfg_t = fn_cfg_t(tag_sess) if callable(fn_cfg_t) else set()
+    cfg_h = {(str(e[0]), str(e[1]), str(e[2]) if len(e) > 2 else "") for e in raw_cfg_h if isinstance(e, tuple) and len(e) >= 2 and e[0]}
+    cfg_t = {(str(e[0]), str(e[1]), str(e[2]) if len(e) > 2 else "") for e in raw_cfg_t if isinstance(e, tuple) and len(e) >= 2 and e[0]}
+    h_proxies = {e[2] for e in (h_ep or cfg_h)}
+    t_proxies = {e[2] for e in (t_ep or cfg_t)}
+    if h_proxies and t_proxies and not (h_proxies & t_proxies):
+        return False
+    with getattr(h, "lock", None) or contextlib.nullcontext():
+        sd_h = (getattr(h, "scanned_wsl_distro", "") or "").strip().lower()
+    with getattr(tag_host, "lock", None) or contextlib.nullcontext():
+        sd_t = (getattr(tag_host, "scanned_wsl_distro", "") or "").strip().lower()
+    needs_dynamic_union = (
+        getattr(h, "_attach_dest_row_dependent", False)
+        or getattr(tag_host, "_attach_dest_row_dependent", False)
+        or not getattr(h, "_attach_dest_resolved", True)
+        or not getattr(tag_host, "_attach_dest_resolved", True)
+    )
+    is_win_wsl_pair = callable(getattr(h, "change_windows_bus", None)) != callable(
+        getattr(tag_host, "change_windows_bus", None)
+    )
+    if is_win_wsl_pair and sd_h and sd_t and sd_h == sd_t:
+        h_hp = {(e[0], e[2]) for e in h_ep}
+        t_hp = {(e[0], e[2]) for e in t_ep}
+        cfg_h_hp = {(e[0], e[2]) for e in cfg_h}
+        cfg_t_hp = {(e[0], e[2]) for e in cfg_t}
+        if h_hp and t_hp:
+            if h_hp & t_hp:
+                return True
+            if needs_dynamic_union:
+                return bool((h_hp | cfg_h_hp) & (t_hp | cfg_t_hp))
+            return False
+        return bool(cfg_h_hp and cfg_t_hp and (cfg_h_hp & cfg_t_hp))
+    if h_ep and t_ep:
+        if h_ep & t_ep:
+            return True
+        if needs_dynamic_union:
+            return bool((h_ep | cfg_h) & (t_ep | cfg_t))
+        return False
+    return bool(cfg_h and cfg_t and (cfg_h & cfg_t))
+
+
 def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at, notified, notify_reset,
                       device_file_drop: dict[str, bool] | None = None):
     """Panel rows of the remote hosts' agents. Claude's status file has no "done": a remote agent
     that went from working to idle shows as done until the person looks at it (focus or click)."""
     dev_drop = _device_file_drop_permissions(hosts) if device_file_drop is None else device_file_drop
+    tag_host_name, _, tag_sess = focus_tag.partition(":") if focus_tag else ("", "", "")
+    tag_host = next((cand for cand in hosts if cand.name == tag_host_name), None) if tag_host_name else None
+    shared_hosts: list = []
+    shared_active_keys: set[str] | None = None
+    if tag_host is not None and tag_sess:
+        shared_topos = []
+        for cand in hosts:
+            if _hosts_share_tmux_session(cand, tag_host, tag_sess, now):
+                shared_hosts.append(cand)
+                topo_c = cand.fresh_tmux_topology(now) if callable(getattr(cand, "fresh_tmux_topology", None)) else None
+                if topo_c is not None:
+                    shared_topos.append(topo_c)
+        if shared_topos:
+            newest_topo = max(shared_topos, key=lambda t: t[0])
+            shared_active_keys = newest_topo[4].get(tag_sess, set())
+        else:
+            shared_hosts = []
     out = []
     for rank, h in enumerate(hosts):
         fresh = h.fresh_rows(now)
@@ -2401,6 +2809,12 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
         can_close_host = trusted.host_allows(h, "close")
         can_file_drop = trusted.host_allows(h, "file_drop")
         order = remote_order(rank, fresh)
+        in_shared_group = shared_active_keys is not None and any(cand is h for cand in shared_hosts)
+        has_fresh_active = (
+            (h.fresh_tmux_topology(now) is not None)
+            if (getattr(h, "_tracks_tmux_topology", False) and callable(getattr(h, "fresh_tmux_topology", None)))
+            else True
+        )
         for key, r in fresh.items():
             sid = f"{h.name}:{key}"
             state = r["state"]
@@ -2408,7 +2822,18 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                 done_at[sid] = None
             elif state == states.IDLE and sid in done_at and done_at[sid] is None:
                 done_at[sid] = r["since"]  # seen working, now idle: the turn is done
-            focused = bool(focus_tag) and focus_tag == f"{h.name}:{r['tmux_session']}" and r["active"]
+            if in_shared_group:
+                row_tkey = remote.tmux_key(r.get("tmux_pid"), r.get("pane")) or (
+                    key if isinstance(key, str) and key.startswith("tmux-") else None
+                )
+                focused = bool(r.get("pane") and r.get("tmux_session") == tag_sess and row_tkey in shared_active_keys)
+            else:
+                focused = (
+                    has_fresh_active
+                    and bool(focus_tag)
+                    and focus_tag == f"{h.name}:{r['tmux_session']}"
+                    and bool(r["active"])
+                )
             if focused:
                 last_focus[sid] = now
             lf = last_focus.setdefault(sid, started if r["since"] < started - 60 else 0.0)
@@ -2611,6 +3036,8 @@ def validate_config(data) -> None:
                     from agent_hover import windows_host
                     if not windows_host.valid_wsl(h["wsl"]):
                         raise ValueError(f'"remote.hosts[{i}].wsl" is invalid')
+                if "wsl_agents" in h and not isinstance(h["wsl_agents"], bool):
+                    raise TypeError(f'"remote.hosts[{i}].wsl_agents" must be a boolean')
 
 
 def _active_config_path() -> Path:

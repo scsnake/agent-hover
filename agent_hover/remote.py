@@ -31,8 +31,11 @@ A Windows PC ("os": "windows"): see windows_host.py.
   python -m agent_hover.remote check NAME        run it once on a host and print the rows
 """
 import argparse
+import contextlib
+import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import signal
@@ -42,6 +45,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from agent_hover import agents, bus, quota, states, trusted
 
@@ -413,12 +417,17 @@ def local_ssh_ends(ttys=None):
     return ends
 
 
-def match_tabs(clients, local, tmux_session):
+def match_tabs(clients, local, tmux_session, excluded_ttys=None, ambiguous_excluded_ttys=None):
     """All local ttys where a tmux client of `tmux_session` runs (in client order, deduplicated).
 
     Pass `local` containing all local ssh ttys (`local_ssh_ends(None)`) when multiple terminals run
     so shared ControlMaster connections disambiguate by ssh session age (`AGE_SLACK_S`).
+    `excluded_ttys` filters out server/socket/distro/nested conflicts without reducing ControlMaster
+    multiplicity; `ambiguous_excluded_ttys` (e.g. command-line user mismatches) applies only when
+    disambiguating shared ControlMaster endpoints so a unique TCP `(ip, port)` proof is preserved.
     """
+    excluded = set(excluded_ttys or ())
+    ambig_excluded = excluded | set(ambiguous_excluded_ttys or ())
     out = []
     for session, ip, port, age in clients:
         if session != tmux_session:
@@ -427,10 +436,12 @@ def match_tabs(clients, local, tmux_session):
         tabs = {tty: ends[end] for tty, ends in local.items() if end in ends}
         tty = None
         if len(tabs) == 1 and sum((c[1], c[2]) == end for c in clients) == 1:
-            tty = next(iter(tabs))
+            cand = next(iter(tabs))
+            if cand not in excluded:
+                tty = cand
         else:
             near = [(abs(a - age), t) for t, a in tabs.items()
-                    if age is not None and a is not None and abs(a - age) <= AGE_SLACK_S]
+                    if t not in ambig_excluded and age is not None and a is not None and abs(a - age) <= AGE_SLACK_S]
             if near:
                 tty = min(near)[1]
         if tty and tty not in out:
@@ -438,7 +449,283 @@ def match_tabs(clients, local, tmux_session):
     return out
 
 
-def runs_elsewhere(host, tty, clients, unidentified, local, tmux_session):
+def _session_row_probes(host, tmux_session: str = "", row: dict | None = None) -> list[dict]:
+    probes: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    if isinstance(row, dict) and row.get("pane"):
+        w_s = str(row.get("window", "0"))
+        pair = (str(row["pane"]), w_s)
+        seen_pairs.add(pair)
+        probes.append({
+            "pane": str(row["pane"]),
+            "window": w_s if w_s.isdigit() else "0",
+            "tmux_session": tmux_session or str(row.get("tmux_session", "")),
+        })
+    with getattr(host, "lock", None) or contextlib.nullcontext():
+        rows_snap = list((getattr(host, "rows", None) or {}).values())
+    for r in rows_snap:
+        if not isinstance(r, dict) or not r.get("pane"):
+            continue
+        if tmux_session and r.get("tmux_session") != tmux_session:
+            continue
+        w_s = str(r.get("window", "0"))
+        pair = (str(r["pane"]), w_s)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            probes.append({
+                "pane": str(r["pane"]),
+                "window": w_s if w_s.isdigit() else "0",
+                "tmux_session": str(r.get("tmux_session", tmux_session)),
+            })
+    return probes
+
+
+def _resolve_argv_cached(resolver, argv: list[str], dest_cache: dict | None = None) -> tuple | None:
+    if dest_cache is None:
+        return resolver(argv)
+    key = ("argv", tuple(argv))
+    if key not in dest_cache:
+        dest_cache[key] = resolver(argv)
+    return dest_cache[key]
+
+
+def _dest_network_route(dest: tuple | None) -> tuple[str, str, str] | None:
+    """Network route `(hostname, port, proxy)` of a resolved SSH destination, excluding login user."""
+    if not isinstance(dest, tuple) or len(dest) < 3 or not dest[1]:
+        return None
+    return (str(dest[1]), str(dest[2]), str(dest[3]) if len(dest) > 3 else "")
+
+
+def _host_primary_dest(host, resolver, dest_cache: dict | None = None) -> tuple | None:
+    if callable(getattr(host, "ssh_destination", None)):
+        try:
+            return host.ssh_destination(dest_resolver=resolver, dest_cache=dest_cache)
+        except TypeError:
+            if dest_cache is not None and resolver is not ssh_destination:
+                p_key = ("primary_dest", id(host), tuple(getattr(host, "user_connect", ()) or ()))
+                if p_key not in dest_cache:
+                    dest_cache[p_key] = host.ssh_destination(dest_resolver=resolver)
+                return dest_cache[p_key]
+            return host.ssh_destination(dest_resolver=resolver)
+    return _resolve_argv_cached(resolver, list(getattr(host, "user_connect", ()) or ()), dest_cache)
+
+
+def _fresh_or_seeded_primary_dest(h_c, resolver, cache: dict) -> tuple | None:
+    """Honor manually seeded unit-test `_ssh_dest_cache` (`_ssh_dest_ts == 0.0`), while refreshing
+    live `ssh -G` destinations via `cache` so `~/.ssh/config` edits take effect immediately."""
+    if resolver is ssh_destination:
+        with getattr(h_c, "lock", None) or contextlib.nullcontext():
+            seeded = getattr(h_c, "_ssh_dest_cache", None)
+            ts_val = getattr(h_c, "_ssh_dest_ts", 0.0)
+        if seeded is not None and ts_val == 0.0:
+            return seeded
+        u_conn = list(getattr(h_c, "user_connect", ()) or ())
+        if not u_conn:
+            return _host_primary_dest(h_c, resolver, cache)
+        if Path(u_conn[0]).name.lower() not in ("ssh", "tailscale"):
+            return None
+        fresh = _resolve_argv_cached(resolver, u_conn, cache)
+        if fresh is not None:
+            now_mono = time.monotonic()
+            with getattr(h_c, "lock", None) or contextlib.nullcontext():
+                if getattr(h_c, "_dest_resolver_ref", None) in (None, ssh_destination):
+                    h_c._dest_resolver_ref = ssh_destination
+                    h_c._ssh_dest_for = tuple(u_conn)
+                    h_c._ssh_dest_cache = fresh
+                    h_c._ssh_dest_ts = now_mono
+        return fresh
+    return _host_primary_dest(h_c, resolver, cache)
+
+
+def _call_host_ssh_destinations(host, resolver, row: dict | None, dest_cache: dict | None = None) -> set[tuple]:
+    try:
+        return set(host.ssh_destinations(dest_resolver=resolver, row=row, dest_cache=dest_cache))
+    except TypeError:
+        try:
+            return set(host.ssh_destinations(dest_resolver=resolver, row=row))
+        except TypeError:
+            return set(host.ssh_destinations(dest_resolver=resolver))
+
+
+def _resolve_attach_network_routes(
+    host, resolver, tmux_session: str = "", row: dict | None = None, *, dest_cache: dict | None = None,
+) -> tuple[set[tuple[str, str, str]], bool]:
+    """Return `(known_attach_routes, all_resolved)` for `host.attach` across `(tmux_session, row)`."""
+    row_sig = (
+        (str(row.get("pane", "")), str(row.get("window", "")), str(row.get("tmux_session", "")))
+        if isinstance(row, dict) else None
+    )
+    cache_key = ("att_routes", id(host), getattr(host, "attach", None), tmux_session, row_sig)
+    if dest_cache is not None and cache_key in dest_cache:
+        return dest_cache[cache_key]
+
+    def _store(res: tuple[set[tuple[str, str, str]], bool]) -> tuple[set[tuple[str, str, str]], bool]:
+        if dest_cache is not None:
+            dest_cache[cache_key] = res
+        return res
+
+    fn_static = getattr(host, "_static_or_row_attach_argv", None)
+    if callable(fn_static):
+        att_argv_static, is_static = fn_static(row=None)
+        if is_static:
+            if att_argv_static is None:
+                return _store((set(), False))
+            r = _dest_network_route(_resolve_argv_cached(resolver, att_argv_static, dest_cache))
+            return _store(({r}, True) if r is not None else (set(), False))
+        if tmux_session and callable(getattr(host, "attach_command", None)):
+            cmd_a = host.attach_command({"pane": "%1", "window": "1", "tmux_session": tmux_session})
+            cmd_b = host.attach_command({"pane": "%2", "window": "2", "tmux_session": tmux_session})
+            argv_a, _, _, rem_a = _parse_local_ssh_detail_full(cmd_a or "")
+            argv_b, _, _, rem_b = _parse_local_ssh_detail_full(cmd_b or "")
+            if argv_a and argv_a == argv_b and not _has_nested_remote_transport(rem_a) and not _has_nested_remote_transport(rem_b):
+                r = _dest_network_route(_resolve_argv_cached(resolver, argv_a, dest_cache))
+                return _store(({r}, True) if r is not None else (set(), False))
+    probes = _session_row_probes(host, tmux_session=tmux_session, row=row)
+    raw_att = getattr(host, "attach", None)
+    if not probes:
+        if not callable(fn_static) and isinstance(raw_att, str) and raw_att.strip():
+            if not any(ph in raw_att for ph in ("{window}", "{pane}", "{session}")):
+                a_argv, _, _, a_rem = _parse_local_ssh_detail_full(raw_att)
+                if a_argv and not _has_nested_remote_transport(a_rem):
+                    r = _dest_network_route(_resolve_argv_cached(resolver, a_argv, dest_cache))
+                    return _store(({r}, True) if r is not None else (set(), False))
+        return _store((set(), False))
+    routes: set[tuple[str, str, str]] = set()
+    seen_argvs: set[tuple[str, ...]] = set()
+    for rp in probes:
+        if callable(fn_static):
+            r_argv, _ = fn_static(row=rp)
+        else:
+            cmds = _expanded_attach_commands(host, row=rp)
+            if not cmds:
+                return _store((set(), False))
+            r_argv, _, _, a_rem = _parse_local_ssh_detail_full(cmds[0])
+            if not r_argv or _has_nested_remote_transport(a_rem):
+                return _store((set(), False))
+        if not r_argv:
+            return _store((set(), False))
+        argv_t = tuple(r_argv)
+        if argv_t in seen_argvs:
+            continue
+        seen_argvs.add(argv_t)
+        r_route = _dest_network_route(_resolve_argv_cached(resolver, r_argv, dest_cache))
+        if r_route is None:
+            return _store((set(), False))
+        routes.add(r_route)
+    return _store((routes, True) if routes else (set(), False))
+
+
+def _has_alternate_attach_route(
+    host, tty: str = "", tmux_session: str = "", tty_cmds_fn=None, dest_resolver=None, row: dict | None = None,
+    *, dest_cache: dict | None = None,
+) -> bool:
+    """True when `host` has a custom `attach` that is unresolved, uses a nested hop, or resolves to
+    a known alternate network route `(hostname, port, proxy)` that `tty` may actually be using."""
+    default_att = host.default_attach() if callable(getattr(host, "default_attach", None)) else None
+    if getattr(host, "attach", None) == default_att and not _host_uses_nested_transport(host):
+        return False
+    if _host_uses_nested_transport(host):
+        return True
+    resolver = ssh_destination if dest_resolver is None else dest_resolver
+    primary_route = _dest_network_route(_host_primary_dest(host, resolver, dest_cache))
+    if primary_route is None:
+        return True
+    att_routes, att_ok = _resolve_attach_network_routes(
+        host, resolver, tmux_session=tmux_session, row=row, dest_cache=dest_cache,
+    )
+    if not att_ok:
+        return True
+    if att_routes <= {primary_route}:
+        return False
+    alt_routes = att_routes - {primary_route}
+    if tty and tty_cmds_fn is not None:
+        cmds = (tty_cmds_fn({tty}) or {}).get(tty) or []
+        multiword_opts = _host_multiword_ssh_opts(host, row=row)
+        saw_ssh_session = False
+        saw_alt_or_unknown = False
+        for cmd_str in cmds:
+            norm_cmd = _restore_known_multiword_ssh_opts(cmd_str, multiword_opts)
+            ssh_argv, _, _, rem_cmd = _parse_local_ssh_detail_full(norm_cmd)
+            if not ssh_argv or _ssh_is_non_session_helper(ssh_argv, rem_cmd):
+                continue
+            saw_ssh_session = True
+            if _has_flattened_proxycommand(norm_cmd, ssh_argv):
+                saw_alt_or_unknown = True
+                break
+            cand_route = _dest_network_route(_resolve_argv_cached(resolver, ssh_argv, dest_cache))
+            if cand_route is None or (cand_route in alt_routes and not _has_nested_remote_transport(rem_cmd)):
+                saw_alt_or_unknown = True
+                break
+        if saw_alt_or_unknown:
+            return True
+        if saw_ssh_session:
+            return False
+    return True
+
+
+def _tty_matches_non_direct_sibling_route(
+    tty: str,
+    sibling_hosts,
+    tmux_session: str,
+    row: dict | None,
+    tty_cmds_fn,
+    resolver,
+    dest_cache: dict | None,
+) -> bool:
+    if not tty or not sibling_hosts:
+        return False
+    cmds_fn = local_tty_commands if tty_cmds_fn is None else tty_cmds_fn
+    cmds = (cmds_fn({tty}) or {}).get(tty) or []
+    if not cmds:
+        return False
+    cache = {} if dest_cache is None else dest_cache
+    row_ctx = (
+        row
+        if isinstance(row, dict) and row.get("pane")
+        else {"pane": "%0", "window": "0", "tmux_session": tmux_session}
+    )
+    direct_sib_routes: set[tuple[str, str, str]] = set()
+    nested_sib_routes: set[tuple[str, str, str]] = set()
+    multiword_opts_set: set[str] = set()
+    for sib in sibling_hosts:
+        for opt in _host_multiword_ssh_opts(sib, row=row_ctx):
+            multiword_opts_set.add(opt)
+        sib_primary = _fresh_or_seeded_primary_dest(sib, resolver, cache)
+        sib_p_route = _dest_network_route(sib_primary)
+        if _host_uses_nested_transport(sib):
+            if sib_p_route is not None:
+                nested_sib_routes.add(sib_p_route)
+            continue
+        prof, _, _ = _build_fallback_profile(sib, tmux_session, row_ctx, resolver, cache)
+        if prof is not None:
+            for d in prof.allowed_dests:
+                r = _dest_network_route(d)
+                if r is not None:
+                    direct_sib_routes.add(r)
+    if not direct_sib_routes and not nested_sib_routes:
+        return False
+    multiword_opts = sorted(multiword_opts_set, key=len, reverse=True)
+    for raw_cmd in cmds:
+        norm_cmd = _restore_known_multiword_ssh_opts(raw_cmd, multiword_opts)
+        ssh_argv, _, _, rem_cmd = _parse_local_ssh_detail_full(norm_cmd)
+        if not ssh_argv or _ssh_is_non_session_helper(ssh_argv, rem_cmd):
+            continue
+        cand_route = _dest_network_route(_resolve_argv_cached(resolver, ssh_argv, cache))
+        if cand_route is None:
+            continue
+        if _has_nested_remote_transport(rem_cmd):
+            if cand_route in nested_sib_routes:
+                return True
+        elif cand_route in direct_sib_routes:
+            return True
+    return False
+
+
+def runs_elsewhere(
+    host, tty, clients, unidentified, local, tmux_session, *,
+    tty_cmds_fn=None, dest_resolver=None, row: dict | None = None,
+    dest_cache: dict | None = None, sibling_hosts=(),
+):
     """True when the ssh on `tty` is proven not to show `tmux_session`, although the session has a
     client: for example the pane went on to another host, and a phone is attached to the session.
 
@@ -453,16 +740,22 @@ def runs_elsewhere(host, tty, clients, unidentified, local, tmux_session):
         return False
     if len(matched) == len(ours):
         return True  # each client of the session runs in another local tab
-    # The host sees our connections unchanged, and the pane uses the same route: the pane's
-    # connection would be in the list. A custom "attach" can take another route.
-    return host.direct and host.attach == host.default_attach() and not any((ip, port) in ends for _, ip, port, _ in ours)
+    resolver = ssh_destination if dest_resolver is None else dest_resolver
+    return (
+        bool(getattr(host, "direct", False))
+        and not _has_alternate_attach_route(
+            host, tty=tty, tmux_session=tmux_session, tty_cmds_fn=tty_cmds_fn,
+            dest_resolver=dest_resolver, row=row, dest_cache=dest_cache,
+        )
+        and not any((ip, port) in ends for _, ip, port, _ in ours)
+        and not _tty_matches_non_direct_sibling_route(
+            tty, sibling_hosts, tmux_session, row, tty_cmds_fn, resolver, dest_cache,
+        )
+    )
 
 
 def match_tab(clients, local, tmux_session):
-    """The tty of the local tab where a tmux client of this session runs, or None. A client
-    matches the tab whose ssh has the client's connection. When several tabs (one ControlMaster)
-    or several clients share that connection: the tab whose ssh age is closest to the age of the
-    client's ssh session, within AGE_SLACK_S."""
+    """The tty of the local tab where a tmux client of this session runs, or None."""
     found = match_tabs(clients, local, tmux_session)
     return found[0] if found else None
 
@@ -475,8 +768,8 @@ def _local_os_user() -> str:
         return os.environ.get("USER") or ""
 
 
-def ssh_destination(connect: list[str]) -> tuple[str, str, str] | None:
-    """Resolved `(user, hostname, port)` from `ssh -G` (or `tailscale ssh`), or None."""
+def ssh_destination(connect: list[str]) -> tuple | None:
+    """Resolved `(user, hostname, port[, proxy])` from `ssh -G` (or `tailscale ssh`), or None."""
     if not connect:
         return None
     prog = Path(connect[0]).name.lower()
@@ -509,24 +802,64 @@ def ssh_destination(connect: list[str]) -> tuple[str, str, str] | None:
     user = got.get("user", "").strip() or _local_os_user()
     host = got.get("hostname", "").rstrip(".").lower()
     port = got.get("port", "22").strip() or "22"
-    return (user, host, port) if host else None
+    if not host:
+        return None
+    pjump = got.get("proxyjump", "").strip()
+    pcmd = got.get("proxycommand", "").strip()
+    proxy = ""
+    if pjump and pjump.lower() != "none":
+        proxy = f"jump:{pjump}"
+    elif pcmd and pcmd.lower() != "none":
+        proxy = f"cmd:{pcmd}"
+    return (user, host, port, proxy) if proxy else (user, host, port)
 
 
-_TMUX_TARGET_RE = re.compile(r"\btmux\b.*?\b(?:attach(?:-session)?|new(?:-session)?|a)\b.*?-(?:t|s)\s+([^\s;\"'\\]+)")
-_TMUX_WORD_RE = re.compile(r"\btmux\b")
+def _split_with_end_offsets(raw: str) -> list[tuple[str, int]]:
+    buf = io.StringIO(raw)
+    lex = shlex.shlex(buf, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    out: list[tuple[str, int]] = []
+    try:
+        while True:
+            tok = lex.get_token()
+            if tok is None:
+                break
+            out.append((tok, buf.tell() - len(lex.pushback)))
+        return out
+    except ValueError:
+        last_end = out[-1][1] if out else 0
+        out.extend((m.group(0), last_end + m.end()) for m in re.finditer(r"\S+", raw[last_end:]))
+        return out
 
 
-def _parse_local_ssh_detail(args_str: str) -> tuple[list[str] | None, str | None, bool]:
-    """Parse a local TTY's foreground command into `(ssh_connect_argv, explicit_tmux_target, has_tmux)`."""
+def _ssh_flag_takes_next_arg(tok: str) -> bool:
+    """True when OpenSSH short flag token `tok` (e.g. `'-p'`, `'-tp'`) consumes the next argv token."""
+    if not tok.startswith("-") or tok.startswith("--") or len(tok) < 2:
+        return False
+    for pos in range(1, len(tok)):
+        if tok[pos] in _SSH_ARG_FLAGS:
+            return pos + 1 == len(tok)
+    return False
+
+
+_LOCAL_SSH_STARTERS = frozenset({"ssh", "autossh", "wez-ssh", "tailscale", "env", *(s.lstrip("-").lower() for s in SHELLS)})
+
+
+def _parse_local_ssh_detail_full(args_str: str) -> tuple[list[str] | None, str | None, bool, str]:
+    """Parse a local TTY's foreground command into `(ssh_connect_argv, explicit_tmux_target, has_tmux, rem_cmd)`."""
     raw = (args_str or "").strip()
     if not raw:
-        return None, None, False
-    try:
-        words = shlex.split(raw)
-    except ValueError:
-        words = raw.split()
-    if not words:
-        return None, None, False
+        return None, None, False, ""
+    first_chunk = raw.split(None, 1)[0]
+    if not first_chunk.startswith(("'", '"')) and "\\" not in first_chunk:
+        b0 = Path(first_chunk).name.lstrip("-")
+        if b0.lower() not in _LOCAL_SSH_STARTERS or (b0 in SHELLS and len(raw) == len(first_chunk)):
+            return None, None, False, ""
+    token_offsets = _split_with_end_offsets(raw)
+    if not token_offsets:
+        return None, None, False, ""
+    words = [t for t, _ in token_offsets]
     idx = 0
     if Path(words[0]).name == "env":
         idx = 1
@@ -536,13 +869,12 @@ def _parse_local_ssh_detail(args_str: str) -> tuple[list[str] | None, str | None
                 break
             idx += 1
         if idx >= len(words):
-            return None, None, False
+            return None, None, False, ""
     first_base = Path(words[idx]).name.lstrip("-")
     if first_base in SHELLS and idx + 1 < len(words) and not words[idx + 1].startswith("-"):
         idx += 1
         first_base = Path(words[idx]).name
     if first_base == "wez-ssh":
-        # `wez-ssh [ssh-opts] <host> [tmux_session]` (tmux wrapper script)
         ssh_args = ["ssh"]
         pos = []
         i = idx + 1
@@ -553,7 +885,7 @@ def _parse_local_ssh_detail(args_str: str) -> tuple[list[str] | None, str | None
                 break
             if tok.startswith("-") and len(tok) > 1 and not pos:
                 ssh_args.append(tok)
-                if tok[-1] in _SSH_ARG_FLAGS and len(tok) == 2 and i + 1 < len(words):
+                if _ssh_flag_takes_next_arg(tok) and i + 1 < len(words):
                     i += 1
                     ssh_args.append(words[i])
                 i += 1
@@ -561,12 +893,11 @@ def _parse_local_ssh_detail(args_str: str) -> tuple[list[str] | None, str | None
             pos.append(tok)
             i += 1
         if not pos:
-            return None, None, False
+            return None, None, False, ""
         ssh_args.append(pos[0])
         sess = pos[1] if len(pos) >= 2 and not pos[1].startswith("-") else None
-        return ssh_args, sess, True
+        return ssh_args, sess, True, ""
     if first_base == "tailscale" and idx + 2 < len(words) and words[idx + 1] == "ssh":
-        # `tailscale ssh [opts] [user@]host [remote_cmd...]`
         i = idx + 2
         while i < len(words):
             tok = words[i]
@@ -580,69 +911,61 @@ def _parse_local_ssh_detail(args_str: str) -> tuple[list[str] | None, str | None
                 i += 1
                 continue
             break
-        if i >= len(words):
-            return None, None, False
-        rem_cmd = " ".join(words[i + 1:])
-        has_tmux = bool(_TMUX_WORD_RE.search(rem_cmd))
-        m = _TMUX_TARGET_RE.search(rem_cmd)
-        target_tok = m.group(1).strip("'\"") if m else None
-        if target_tok and ":" in target_tok and not target_tok.startswith("%"):
-            target_tok = target_tok.split(":", 1)[0]
-        return words[idx:i + 1], target_tok, has_tmux
+        if i >= len(token_offsets):
+            return None, None, False, ""
+        rem_cmd = raw[token_offsets[i][1]:].strip()
+        info = _inspect_remote_command(rem_cmd)
+        return words[idx:i + 1], info[7], info[6], rem_cmd
     if first_base in ("ssh", "autossh"):
-        if first_base == "autossh":
-            # Strip autossh's `-M port` monitor flag before passing to `ssh -G`.
-            cleaned = ["ssh"]
-            i = idx + 1
-            while i < len(words):
-                if words[i] == "-M" and i + 1 < len(words):
-                    i += 2
-                    continue
-                if words[i] in ("-f", "-N"):
-                    i += 1
-                    continue
-                cleaned.append(words[i])
-                i += 1
-            words_ssh = cleaned
-        else:
-            words_ssh = ["ssh", *words[idx + 1:]]
-        ssh_only = [words_ssh[0]]
+        is_auto = first_base == "autossh"
+        ssh_only = ["ssh"]
         dest_found = False
-        rem_tokens = []
-        i = 1
-        while i < len(words_ssh):
-            tok = words_ssh[i]
-            if dest_found:
-                rem_tokens.append(tok)
+        rem_start_idx = None
+        i = idx + 1
+        while i < len(token_offsets):
+            tok, _ = token_offsets[i]
+            if is_auto and tok == "-M" and i + 1 < len(token_offsets):
+                i += 2
+                continue
+            if is_auto and tok == "-f":
                 i += 1
                 continue
             if tok == "--":
                 i += 1
-                if i < len(words_ssh):
-                    ssh_only.append(words_ssh[i])
+                if not dest_found and i < len(token_offsets):
+                    ssh_only.extend(["--", token_offsets[i][0]])
                     dest_found = True
-                    rem_tokens.extend(words_ssh[i + 1:])
+                    i += 1
+                if i < len(token_offsets):
+                    rem_start_idx = i
                 break
             if tok.startswith("-") and len(tok) > 1:
                 ssh_only.append(tok)
-                if len(tok) == 2 and tok[1] in _SSH_ARG_FLAGS and i + 1 < len(words_ssh):
+                if _ssh_flag_takes_next_arg(tok) and i + 1 < len(token_offsets):
                     i += 1
-                    ssh_only.append(words_ssh[i])
+                    ssh_only.append(token_offsets[i][0])
                 i += 1
                 continue
-            ssh_only.append(tok)
-            dest_found = True
-            i += 1
+            if not dest_found:
+                ssh_only.append(tok)
+                dest_found = True
+                i += 1
+                continue
+            rem_start_idx = i
+            break
         if not dest_found:
-            return None, None, False
-        rem_cmd = " ".join(rem_tokens)
-        has_tmux = bool(_TMUX_WORD_RE.search(rem_cmd))
-        m = _TMUX_TARGET_RE.search(rem_cmd)
-        target_tok = m.group(1).strip("'\"") if m else None
-        if target_tok and ":" in target_tok and not target_tok.startswith("%"):
-            target_tok = target_tok.split(":", 1)[0]
-        return ssh_only, target_tok, has_tmux
-    return None, None, False
+            return None, None, False, ""
+        rem_cmd = raw[token_offsets[rem_start_idx - 1][1]:].strip() if rem_start_idx is not None else ""
+        info = _inspect_remote_command(rem_cmd)
+        return ssh_only, info[7], info[6], rem_cmd
+    return None, None, False, ""
+
+
+def _parse_local_ssh_detail(args_str: str) -> tuple[list[str] | None, str | None, bool]:
+    ssh_only, target_tok, has_tmux, _ = _parse_local_ssh_detail_full(args_str)
+    if target_tok and not target_tok.startswith("%"):
+        target_tok = target_tok.removeprefix("=") or None
+    return ssh_only, target_tok, has_tmux
 
 
 def parse_local_ssh_command(args_str: str) -> tuple[list[str] | None, str | None]:
@@ -652,30 +975,1625 @@ def parse_local_ssh_command(args_str: str) -> tuple[list[str] | None, str | None
     return ssh_argv, target_tok
 
 
+def _is_direct_ssh_session_cmd(args_str: str) -> bool:
+    """True when `args_str` is a direct `ssh` or `tailscale ssh` client session (not a `wez-ssh` /
+    `autossh` reconnect wrapper, and not a `-W`/`-N`/`-O` forwarding helper)."""
+    raw = (args_str or "").strip()
+    if not raw:
+        return False
+    token_offsets = _split_with_end_offsets(raw)
+    if not token_offsets:
+        return False
+    words = [t for t, _ in token_offsets]
+    idx = 0
+    if Path(words[0]).name == "env":
+        idx = 1
+        while idx < len(words) and (words[idx].startswith("-") or "=" in words[idx]):
+            if words[idx] == "--":
+                idx += 1
+                break
+            idx += 1
+        if idx >= len(words):
+            return False
+    first_base = Path(words[idx]).name.lstrip("-")
+    if first_base in SHELLS and idx + 1 < len(words) and not words[idx + 1].startswith("-"):
+        idx += 1
+        first_base = Path(words[idx]).name
+    if first_base == "tailscale":
+        return idx + 1 < len(words) and words[idx + 1] == "ssh"
+    if first_base != "ssh":
+        return False
+    ssh_argv, _, _, rem_cmd = _parse_local_ssh_detail_full(raw)
+    return bool(ssh_argv) and not _ssh_is_non_session_helper(ssh_argv, rem_cmd)
+
+
 def local_tty_commands(ttys: set[str]) -> dict[str, list[str]]:
-    """Map `{tty: [foreground_args, ...]}` for the given `/dev/ttys*` paths (one `ps` call)."""
+    """Map `{tty: [foreground_args, ...]}` for the given `/dev/ttys*` paths (one `ps` call),
+    omitting helper child processes (e.g. `ProxyJump` / `ProxyCommand` `ssh`) spawned by a
+    direct `ssh` / `tailscale ssh` ancestor on the same TTY while keeping the real `ssh` child
+    of `wez-ssh` / `autossh` reconnect wrappers."""
     shorts = {t.removeprefix("/dev/"): t for t in ttys if isinstance(t, str) and t.startswith("/dev/")}
     if not shorts:
         return {}
     try:
-        out = subprocess.run(["ps", "-axo", "tty=,stat=,args="], check=False, capture_output=True,
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,tty=,stat=,args="], check=False, capture_output=True,
                              text=True, timeout=3).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
-    by_tty: dict[str, list[str]] = {}
-    fallback: dict[str, list[str]] = {}
+    procs_by_tty: dict[str, dict[int, tuple[int, bool, str]]] = {}
+    order_by_tty: dict[str, list[int]] = {}
     for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3 or parts[0] not in shorts or "Z" in parts[1]:
+        parts = line.strip().split(None, 4)
+        if len(parts) < 5 or not parts[0].isdigit() or not parts[1].isdigit():
             continue
-        full_tty = shorts[parts[0]]
-        if "+" in parts[1]:
-            by_tty.setdefault(full_tty, []).append(parts[2])
+        pid, ppid, short_tty, stat_s, args_s = int(parts[0]), int(parts[1]), parts[2], parts[3], parts[4]
+        if short_tty not in shorts or "Z" in stat_s:
+            continue
+        full_tty = shorts[short_tty]
+        procs_by_tty.setdefault(full_tty, {})[pid] = (ppid, "+" in stat_s, args_s)
+        order_by_tty.setdefault(full_tty, []).append(pid)
+
+    result: dict[str, list[str]] = {}
+    for full_tty, pids in order_by_tty.items():
+        proc_map = procs_by_tty[full_tty]
+        direct_ssh_pids = {
+            pid for pid, (_, _, args_s) in proc_map.items()
+            if _is_direct_ssh_session_cmd(args_s)
+        }
+
+        def has_direct_ssh_ancestor(pid: int) -> bool:
+            cur = proc_map[pid][0]
+            seen_anc: set[int] = {pid}
+            while cur in proc_map and cur not in seen_anc:
+                if cur in direct_ssh_pids:
+                    return True
+                seen_anc.add(cur)
+                cur = proc_map[cur][0]
+            return False
+
+        fg_cmds = [proc_map[p][2] for p in pids if proc_map[p][1] and not has_direct_ssh_ancestor(p)]
+        if fg_cmds:
+            result[full_tty] = fg_cmds
         else:
-            fallback.setdefault(full_tty, []).append(parts[2])
-    for t, cmds in fallback.items():
-        by_tty.setdefault(t, cmds)
-    return by_tty
+            bg_cmds = [proc_map[p][2] for p in pids if not has_direct_ssh_ancestor(p)]
+            if bg_cmds:
+                result[full_tty] = bg_cmds
+    return result
+
+
+# Minimal SSH, WSL, and tmux command matching (opaque/container wrappers are treated conservatively).
+_NESTED_TRANSPORTS = frozenset({"ssh", "autossh", "mosh", "mosh-client", "wez-ssh"})
+_CONTAINER_CMDS = frozenset({"docker", "podman", "nerdctl", "kubectl", "lxc", "incus", "machinectl"})
+_OPAQUE_USER_CMDS = frozenset({"su", "runuser", "doas", "systemd-run"})
+_SHELL_PUNCT_CHARS = frozenset(";&|()")
+_SHELL_CMD_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "fi", "done"})
+_SUDO_SHORT_VAL_CHARS = frozenset("CDghpRrTtUu")
+_SUDO_LONG_VAL_FLAGS = frozenset({
+    "--user", "--group", "--close-from", "--chdir", "--host", "--prompt",
+    "--chroot", "--role", "--type", "--command-timeout", "--other-user",
+})
+_WIN_DRIVE_PATH_RE = re.compile(r"(?<![/\w])([A-Za-z]):\\([^\s'\";&|()]+)")
+_SHELL_VAR_RE = re.compile(r"^\$(?:SHELL|\{SHELL(?::?[-=?+][^}]*)?\})$", re.IGNORECASE)
+_ESC_SEMI_RE = re.compile(r"(?<!\\)\\;")
+_ESC_SEMI_TOK = "__AH_ESC_SEMI__"
+_TMUX_GLOBAL_VAL_CHARS = frozenset("cfLST")
+_TMUX_ATTACH_VAL_CHARS = frozenset("cft")
+_TMUX_NEW_VAL_CHARS = frozenset("cefFnstxy")
+_DEFAULT_TMUX_SOCKET = ("L", "default")
+_UNEXPANDED_SHELL_RE = re.compile(r"[\$`*?\[\]]|^~(?:/|$)")
+_DEFAULT_SOCKET_PATH_RE = re.compile(r"(?:/private)?/tmp/tmux-(\d+)/default")
+
+
+def _split_shell_tokens(cmd: str) -> list[str]:
+    norm = _WIN_DRIVE_PATH_RE.sub(lambda m: f"{m.group(1)}:/" + m.group(2).replace("\\", "/"), cmd)
+    norm = _ESC_SEMI_RE.sub(f" {_ESC_SEMI_TOK} ", norm)
+    try:
+        lex = shlex.shlex(norm, posix=True, punctuation_chars=";&|()")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        return list(lex)
+    except ValueError:
+        return [t.strip("'\"") for t in norm.split()]
+
+
+def _cmd_basename(tok: str) -> str:
+    cleaned = tok.lstrip("(")
+    part = re.split(r"[/\\]", cleaned)[-1].lstrip("-").lower()
+    if len(part) > 7 and part[1] == ":":
+        if part.endswith(("system32wsl.exe", "system32wsl")):
+            return "wsl.exe"
+        if part.endswith(("opensshssh.exe", "opensshssh")):
+            return "ssh.exe"
+        if part.endswith(("system32cmd.exe", "system32cmd")):
+            return "cmd.exe"
+    return part
+
+
+def _parse_ssh_argv_fields(ssh_argv: list[str] | None) -> tuple[str, str, str, str] | None:
+    """Extract normalized `(explicit_user, host, port, proxy)` from `ssh_argv` without spawning `ssh -G`."""
+    if not ssh_argv:
+        return None
+    prog = Path(ssh_argv[0]).name.lower()
+    if prog == "tailscale":
+        user, target = trusted.tailscale_ssh_user_and_target(ssh_argv)
+        host = (target or "").rstrip(".").lower()
+        return ((user or "").strip(), host, "22", "") if host else None
+    if prog != "ssh":
+        return None
+    explicit_user = ""
+    port = "22"
+    pjump = ""
+    pcmd = ""
+    raw_host = ""
+    i = 1
+    while i < len(ssh_argv):
+        tok = ssh_argv[i]
+        if tok == "--":
+            i += 1
+            if not raw_host and i < len(ssh_argv):
+                raw_host = ssh_argv[i]
+            break
+        if tok.startswith("-") and len(tok) > 1:
+            takes_next = False
+            for pos in range(1, len(tok)):
+                ch = tok[pos]
+                if ch not in _SSH_ARG_FLAGS:
+                    continue
+                if pos + 1 < len(tok):
+                    val = tok[pos + 1:]
+                elif i + 1 < len(ssh_argv):
+                    val = ssh_argv[i + 1]
+                    takes_next = True
+                else:
+                    val = ""
+                sval = val.strip()
+                if ch == "p" and sval:
+                    port = sval
+                elif ch == "l" and sval:
+                    explicit_user = sval
+                elif ch == "J" and sval:
+                    pjump = sval
+                elif ch == "o" and sval:
+                    opt_key = _parse_ssh_opt_key(sval)
+                    parts = re.split(r"[\s=]+", sval, maxsplit=1)
+                    oval = parts[1].strip() if len(parts) == 2 else ""
+                    if opt_key == "port" and oval:
+                        port = oval
+                    elif opt_key == "user" and oval and not explicit_user:
+                        explicit_user = oval
+                    elif opt_key == "proxyjump" and oval and not pjump:
+                        pjump = oval
+                    elif opt_key == "proxycommand" and oval and not pcmd:
+                        pcmd = oval
+                break
+            i += 2 if takes_next else 1
+            continue
+        if not raw_host:
+            raw_host = tok
+            i += 1
+            continue
+        break
+    if not raw_host:
+        return None
+    if raw_host.lower().startswith("ssh://"):
+        authority = raw_host[6:].split("/", 1)[0]
+        if "@" in authority:
+            uri_user, _, authority = authority.rpartition("@")
+            if uri_user.strip() and not explicit_user:
+                explicit_user = uri_user.strip()
+        if authority.startswith("["):
+            host_part, _, rest = authority[1:].partition("]")
+            raw_host = host_part
+            if rest.startswith(":") and rest[1:].strip():
+                port = rest[1:].strip()
+        elif ":" in authority:
+            raw_host, _, uri_port = authority.partition(":")
+            if uri_port.strip():
+                port = uri_port.strip()
+        else:
+            raw_host = authority
+    elif "@" in raw_host:
+        inline_user, _, raw_host = raw_host.rpartition("@")
+        if inline_user.strip() and not explicit_user:
+            explicit_user = inline_user.strip()
+    host = raw_host.strip("[]").rstrip(".").lower()
+    if not host:
+        return None
+    proxy = ""
+    if pjump and pjump.lower() != "none":
+        proxy = f"jump:{pjump}"
+    elif pcmd and pcmd.lower() != "none":
+        proxy = f"cmd:{pcmd}"
+    return (explicit_user, host, port, proxy)
+
+
+def _ssh_argv_target_endpoint(ssh_argv: list[str] | None) -> tuple | None:
+    parsed = _parse_ssh_argv_fields(ssh_argv)
+    if not parsed:
+        return None
+    _, host, port, proxy = parsed
+    return (host, port, proxy) if proxy else (host, port)
+
+
+def _ssh_argv_explicit_user(ssh_argv: list[str] | None) -> str:
+    parsed = _parse_ssh_argv_fields(ssh_argv)
+    return parsed[0] if parsed else ""
+
+
+def _ssh_is_non_session_helper(ssh_argv: list[str] | None, rem_cmd: str = "") -> bool:
+    """True when `ssh_argv` is a forwarding/control helper (`-W`, `-N`, `-O`, or `nc`/`socat` proxy)."""
+    if not ssh_argv:
+        return False
+    if Path(ssh_argv[0]).name.lower() == "ssh":
+        i = 1
+        saw_dest = False
+        while i < len(ssh_argv):
+            tok = ssh_argv[i]
+            if tok == "--":
+                break
+            if tok.startswith("-") and len(tok) > 1:
+                takes_next = False
+                for pos in range(1, len(tok)):
+                    ch = tok[pos]
+                    if ch in ("W", "N", "O"):
+                        return True
+                    if ch in _SSH_ARG_FLAGS:
+                        if pos + 1 == len(tok):
+                            takes_next = True
+                        break
+                i += 2 if takes_next else 1
+                continue
+            if not saw_dest:
+                saw_dest = True
+                i += 1
+                continue
+            break
+    if rem_cmd:
+        toks = _split_shell_tokens(rem_cmd)
+        if toks and _cmd_basename(toks[0]).removesuffix(".exe") in ("nc", "ncat", "netcat", "socat", "connect", "corkscrew"):
+            return True
+    return False
+
+
+def _is_punct_tok(tok: str) -> bool:
+    return bool(tok) and set(tok) <= _SHELL_PUNCT_CHARS
+
+
+def _norm_tmux_target(cand: str | None) -> str | None:
+    if not cand:
+        return None
+    val = cand.strip()
+    if not val:
+        return None
+    if ":" in val and not val.startswith("%"):
+        val = val.split(":", 1)[0]
+    if not val.startswith("%"):
+        val = val.removeprefix("=")
+    return val or None
+
+
+def _parse_tmux_invocation(toks: list[str], start: int) -> tuple[str | None, tuple[str, str], bool, int, bool]:
+    """Parse `tmux [global-opts] [subcmd [opts] [\\; subcmd ...]]` starting at `toks[start]`.
+    Returns `(normalized_target, socket_tuple, can_own_attached_client, next_index, is_exact_target)`."""
+    i = start + 1
+    sock: tuple[str, str] = _DEFAULT_TMUX_SOCKET
+    while i < len(toks):
+        t = toks[i]
+        if _is_punct_tok(t) or t == _ESC_SEMI_TOK:
+            return None, sock, True, (i + 1 if t == _ESC_SEMI_TOK else i), False
+        if t == "--":
+            i += 1
+            break
+        if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+            consumed_next = False
+            for pos in range(1, len(t)):
+                ch = t[pos]
+                if ch not in _TMUX_GLOBAL_VAL_CHARS:
+                    continue
+                if pos + 1 < len(t):
+                    val = t[pos + 1:]
+                elif i + 1 < len(toks) and not _is_punct_tok(toks[i + 1]) and toks[i + 1] != _ESC_SEMI_TOK:
+                    val = toks[i + 1]
+                    consumed_next = True
+                else:
+                    val = ""
+                if ch == "L":
+                    sock = ("L", val)
+                elif ch == "S":
+                    sock = ("S", val)
+                break
+            i += 2 if consumed_next else 1
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(toks) or _is_punct_tok(toks[i]):
+        return None, sock, True, i, False
+
+    is_client = False
+    chosen_target: str | None = None
+    chosen_exact = False
+    while i < len(toks) and not _is_punct_tok(toks[i]):
+        if toks[i] == _ESC_SEMI_TOK:
+            i += 1
+            continue
+        sub = toks[i]
+        i += 1
+        is_attach = bool(sub) and "attach-session".startswith(sub)
+        is_new = sub == "new" or (len(sub) >= 5 and "new-session".startswith(sub))
+        sub_val_chars = _TMUX_NEW_VAL_CHARS if is_new else _TMUX_ATTACH_VAL_CHARS
+        s_target = None
+        t_target = None
+        has_d = False
+        has_A = False
+        opts_done = False
+        while i < len(toks) and not _is_punct_tok(toks[i]) and toks[i] != _ESC_SEMI_TOK:
+            t = toks[i]
+            if not opts_done and (is_attach or is_new):
+                if t == "--":
+                    opts_done = True
+                    i += 1
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    consumed_next = False
+                    for pos in range(1, len(t)):
+                        ch = t[pos]
+                        if is_new and ch == "d":
+                            has_d = True
+                        elif is_new and ch == "A":
+                            has_A = True
+                        if ch not in sub_val_chars:
+                            continue
+                        if pos + 1 < len(t):
+                            val = t[pos + 1:]
+                        elif i + 1 < len(toks) and not _is_punct_tok(toks[i + 1]) and toks[i + 1] != _ESC_SEMI_TOK:
+                            val = toks[i + 1]
+                            consumed_next = True
+                        else:
+                            val = None
+                        if val is not None:
+                            if ch == "s" and is_new:
+                                s_target = val
+                            elif ch == "t" and t_target is None:
+                                t_target = val
+                        break
+                    i += 2 if consumed_next else 1
+                    continue
+                if not t.startswith("-") or t == "-":
+                    opts_done = True
+            i += 1
+        if is_attach or (is_new and not (has_d and not has_A)):
+            is_client = True
+            cand = s_target if is_new else t_target
+            if chosen_target is None and cand is not None:
+                s_cand = cand.strip()
+                if is_new:
+                    norm_s = s_cand if _UNEXPANDED_SHELL_RE.search(s_cand) else re.sub(r"[.:]", "_", s_cand)
+                    chosen_target = norm_s or None
+                    chosen_exact = bool(chosen_target)
+                else:
+                    chosen_target = s_cand
+                    chosen_exact = bool(not s_cand.startswith("%") and s_cand.startswith("="))
+        if i < len(toks) and toks[i] == _ESC_SEMI_TOK:
+            i += 1
+            continue
+        break
+    final_target = chosen_target if chosen_exact and chosen_target and not chosen_target.startswith("=") else _norm_tmux_target(chosen_target)
+    return final_target, sock, is_client, i, chosen_exact
+
+
+class _CmdBranch(NamedTuple):
+    kind: str  # "tmux" | "nested" | "container" | "opaque" | "cmd"
+    is_fallback: bool
+    uses_wsl: bool
+    wsl_distro: str
+    user: str
+    tmux_socket: tuple[str, str] | None
+    tmux_target: str | None
+    tmux_exact: bool = False
+
+
+def _inspect_remote_branches(rem_cmd: str) -> list[_CmdBranch]:
+    """Minimal command-position inspector for SSH, POSIX shell / `cmd.exe`, `wsl.exe`, and `tmux`."""
+    raw = (rem_cmd or "").strip()
+    if not raw:
+        return []
+    branches: list[_CmdBranch] = []
+    seen: set[tuple[str, str | None, str, bool, bool]] = set()
+
+    def walk(
+        cmd_str: str,
+        inherited_user: str | None,
+        inherited_distro: str,
+        inherited_wsl: bool,
+        inherited_fallback: bool,
+        depth: int = 0,
+    ) -> bool:
+        cur = (cmd_str or "").strip()
+        state_key = (cur, inherited_user, inherited_distro, inherited_wsl, inherited_fallback)
+        if not cur or depth > 6 or state_key in seen:
+            return False
+        seen.add(state_key)
+        toks = _split_shell_tokens(cur)
+        if len(toks) == 1 and toks[0] != cur:
+            return walk(toks[0], inherited_user, inherited_distro, inherited_wsl, inherited_fallback, depth + 1)
+
+        at_cmd = True
+        seg_user: str | None = inherited_user
+        seg_distro: str = inherited_distro
+        seg_wsl: bool = inherited_wsl
+        cur_base_fallback: bool = inherited_fallback
+        seg_is_fallback: bool = inherited_fallback
+        group_stack: list[tuple[bool, bool]] = []
+        seg_touched = False
+        seg_emitted = False
+        had_client_in_scope = False
+
+        def flush_segment() -> None:
+            nonlocal seg_touched, seg_emitted
+            if seg_touched and not seg_emitted:
+                branches.append(_CmdBranch("cmd", seg_is_fallback, seg_wsl, seg_distro, seg_user or "", None, None))
+            seg_touched = False
+            seg_emitted = False
+
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            if _is_punct_tok(tok):
+                flush_segment()
+                at_cmd = True
+                seg_user = inherited_user
+                seg_distro = inherited_distro
+                seg_wsl = inherited_wsl
+                idx_p = 0
+                while idx_p < len(tok):
+                    if tok.startswith("||", idx_p):
+                        if had_client_in_scope:
+                            seg_is_fallback = True
+                        idx_p += 2
+                    elif tok.startswith("&&", idx_p):
+                        seg_is_fallback = cur_base_fallback
+                        idx_p += 2
+                    elif tok[idx_p] == "(":
+                        group_stack.append((cur_base_fallback, had_client_in_scope))
+                        cur_base_fallback = seg_is_fallback
+                        had_client_in_scope = False
+                        idx_p += 1
+                    elif tok[idx_p] == ")":
+                        if group_stack:
+                            prev_base, prev_had = group_stack.pop()
+                            had_client_in_scope = prev_had or had_client_in_scope
+                            cur_base_fallback = prev_base
+                        seg_is_fallback = cur_base_fallback
+                        idx_p += 1
+                    else:
+                        seg_is_fallback = cur_base_fallback
+                        idx_p += 1
+                i += 1
+                continue
+            if tok == _ESC_SEMI_TOK:
+                i += 1
+                continue
+            if not at_cmd:
+                if tok.endswith(";"):
+                    flush_segment()
+                    at_cmd = True
+                    seg_user = inherited_user
+                    seg_distro = inherited_distro
+                    seg_wsl = inherited_wsl
+                    seg_is_fallback = cur_base_fallback
+                i += 1
+                continue
+            if tok == "{":
+                group_stack.append((cur_base_fallback, had_client_in_scope))
+                cur_base_fallback = seg_is_fallback
+                had_client_in_scope = False
+                i += 1
+                continue
+            if tok == "}":
+                flush_segment()
+                if group_stack:
+                    prev_base, prev_had = group_stack.pop()
+                    had_client_in_scope = prev_had or had_client_in_scope
+                    cur_base_fallback = prev_base
+                seg_is_fallback = cur_base_fallback
+                i += 1
+                continue
+            if tok in _SHELL_CMD_KEYWORDS or ("=" in tok and not tok.startswith("-")):
+                i += 1
+                continue
+            is_shell_var = bool(_SHELL_VAR_RE.fullmatch(tok.lstrip("(")))
+            base = "sh" if is_shell_var else _cmd_basename(tok)
+            if base == "sudo":
+                target_u: str | None = None
+                non_exec = False
+                i += 1
+                while i < len(toks) and not _is_punct_tok(toks[i]):
+                    st = toks[i]
+                    if st == "--":
+                        i += 1
+                        break
+                    if st.startswith("--"):
+                        low_st = st.lower()
+                        if "=" in st:
+                            k_st, v_st = st.split("=", 1)
+                            if k_st.lower() == "--user" and v_st.strip():
+                                target_u = v_st.strip()
+                            i += 1
+                            continue
+                        if low_st in ("--list", "--version", "--remove-timestamp", "--reset-timestamp", "--validate"):
+                            non_exec = True
+                            i += 1
+                            continue
+                        if low_st in _SUDO_LONG_VAL_FLAGS:
+                            if low_st == "--user" and i + 1 < len(toks) and not _is_punct_tok(toks[i + 1]):
+                                target_u = toks[i + 1].strip()
+                            i += 2
+                            continue
+                        i += 1
+                        continue
+                    if st.startswith("-") and len(st) > 1:
+                        consumed_next = False
+                        for pos in range(1, len(st)):
+                            ch = st[pos]
+                            if ch in ("l", "V", "K", "v"):
+                                non_exec = True
+                            if ch in _SUDO_SHORT_VAL_CHARS:
+                                if pos + 1 < len(st):
+                                    val = st[pos + 1:]
+                                elif i + 1 < len(toks) and not _is_punct_tok(toks[i + 1]):
+                                    val = toks[i + 1]
+                                    consumed_next = True
+                                else:
+                                    val = ""
+                                if ch == "u" and val.strip():
+                                    target_u = val.strip()
+                                break
+                        i += 2 if consumed_next else 1
+                        continue
+                    if "=" in st and not st.startswith("-"):
+                        i += 1
+                        continue
+                    break
+                if not non_exec:
+                    seg_user = target_u or "root"
+                    seg_touched = True
+                at_cmd = True
+                continue
+            if base == "env":
+                i += 1
+                while i < len(toks) and not _is_punct_tok(toks[i]):
+                    et = toks[i]
+                    if et == "--":
+                        i += 1
+                        break
+                    if et in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                        i += 2
+                        continue
+                    if et.startswith("-") or "=" in et:
+                        i += 1
+                        continue
+                    break
+                at_cmd = True
+                continue
+            if base in ("exec", "command", "nohup", "nice"):
+                i += 1
+                while i < len(toks) and not _is_punct_tok(toks[i]) and toks[i].startswith("-"):
+                    opt_t = toks[i]
+                    if opt_t == "--":
+                        i += 1
+                        break
+                    if (base == "exec" and opt_t == "-a") or (base == "nice" and opt_t in ("-n", "--adjustment")):
+                        i += 2
+                        continue
+                    i += 1
+                at_cmd = True
+                continue
+            if base in ("wsl", "wsl.exe"):
+                seg_wsl = True
+                seg_touched = True
+                i += 1
+                while i < len(toks) and not _is_punct_tok(toks[i]):
+                    wt = toks[i]
+                    if wt in ("--", "-e", "--exec"):
+                        i += 1
+                        break
+                    if wt in ("-d", "--distribution"):
+                        if i + 1 < len(toks) and toks[i + 1] and not toks[i + 1].startswith("-"):
+                            seg_distro = toks[i + 1].lower()
+                        i += 2
+                        continue
+                    if wt.lower().startswith("--distribution="):
+                        val = wt.split("=", 1)[1].strip()
+                        if val and not val.startswith("-"):
+                            seg_distro = val.lower()
+                        i += 1
+                        continue
+                    if wt in ("-u", "--user"):
+                        if i + 1 < len(toks) and toks[i + 1] and not toks[i + 1].startswith("-"):
+                            seg_user = toks[i + 1]
+                        i += 2
+                        continue
+                    if wt.lower().startswith("--user="):
+                        val = wt.split("=", 1)[1].strip()
+                        if val and not val.startswith("-"):
+                            seg_user = val
+                        i += 1
+                        continue
+                    if wt in ("--cd", "--shell-type"):
+                        i += 2
+                        continue
+                    if wt.lower().startswith(("--cd=", "--shell-type=")) or wt == "~" or wt.startswith("-"):
+                        i += 1
+                        continue
+                    break
+                at_cmd = True
+                continue
+            stem = base.removesuffix(".exe")
+            if stem in _CONTAINER_CMDS or stem in _OPAQUE_USER_CMDS:
+                b_kind = "container" if stem in _CONTAINER_CMDS else "opaque"
+                branches.append(_CmdBranch(b_kind, seg_is_fallback, seg_wsl, seg_distro, "", None, None))
+                seg_emitted = True
+                i += 1
+                while i < len(toks) and not _is_punct_tok(toks[i]):
+                    i += 1
+                at_cmd = False
+                continue
+            seg_touched = True
+            if stem == "cmd":
+                j = i + 1
+                found_c = False
+                inline_payload = ""
+                while j < len(toks) and not _is_punct_tok(toks[j]):
+                    opt = toks[j]
+                    low = opt.lower()
+                    if low in ("/c", "/k", "-c", "-k"):
+                        found_c = True
+                        j += 1
+                        break
+                    if low.startswith(("/c", "/k")) and len(opt) > 2 and low[2] not in (":", "/"):
+                        found_c = True
+                        inline_payload = opt[2:]
+                        j += 1
+                        break
+                    if opt.startswith(("/", "-")):
+                        j += 1
+                        continue
+                    break
+                if found_c:
+                    if inline_payload:
+                        before_len = len(branches)
+                        if walk(inline_payload, seg_user, seg_distro, seg_wsl, seg_is_fallback, depth + 1):
+                            had_client_in_scope = True
+                        if len(branches) > before_len:
+                            seg_emitted = True
+                        i, at_cmd = j, False
+                        continue
+                    if j < len(toks):
+                        if j + 1 == len(toks) or any(c.isspace() or c in _SHELL_PUNCT_CHARS for c in toks[j]):
+                            before_len = len(branches)
+                            if walk(toks[j], seg_user, seg_distro, seg_wsl, seg_is_fallback, depth + 1):
+                                had_client_in_scope = True
+                            if len(branches) > before_len:
+                                seg_emitted = True
+                            i, at_cmd = j + 1, False
+                            continue
+                        i, at_cmd = j, True
+                        continue
+                i, at_cmd = j, False
+                continue
+            if stem in SHELLS:
+                j = i + 1
+                found_c = False
+                sh_payload: str | None = None
+                while j < len(toks) and not _is_punct_tok(toks[j]):
+                    opt = toks[j]
+                    if opt == "--":
+                        j += 1
+                        break
+                    if opt.startswith("--"):
+                        low_opt = opt.lower()
+                        if low_opt in ("--rcfile", "--init-file") and j + 1 < len(toks) and not _is_punct_tok(toks[j + 1]):
+                            j += 2
+                            continue
+                        if low_opt == "--command" and j + 1 < len(toks) and not _is_punct_tok(toks[j + 1]):
+                            found_c = True
+                            j += 1
+                            break
+                        if low_opt.startswith("--command="):
+                            sh_payload = opt.split("=", 1)[1]
+                            j += 1
+                            found_c = False
+                            break
+                        j += 1
+                        continue
+                    if (opt.startswith("-") or opt.startswith("+")) and len(opt) > 1:
+                        takes_val = False
+                        for pos in range(1, len(opt)):
+                            ch = opt[pos]
+                            if ch == "c" and opt.startswith("-"):
+                                found_c = True
+                            elif ch in ("o", "O"):
+                                if pos + 1 == len(opt):
+                                    takes_val = True
+                                break
+                        j += 2 if (takes_val and j + 1 < len(toks) and not _is_punct_tok(toks[j + 1])) else 1
+                        continue
+                    break
+                if sh_payload is None and found_c and j < len(toks) and not _is_punct_tok(toks[j]):
+                    sh_payload = toks[j]
+                    j += 1
+                if sh_payload is not None:
+                    before_len = len(branches)
+                    if walk(sh_payload, seg_user, seg_distro, seg_wsl, seg_is_fallback, depth + 1):
+                        had_client_in_scope = True
+                    if len(branches) > before_len:
+                        seg_emitted = True
+                i, at_cmd = j, False
+                continue
+            if stem == "tmux":
+                cand_t, cand_sock, is_client, next_i, cand_exact = _parse_tmux_invocation(toks, i)
+                if is_client:
+                    branches.append(
+                        _CmdBranch("tmux", seg_is_fallback, seg_wsl, seg_distro, seg_user or "", cand_sock, cand_t, cand_exact)
+                    )
+                    had_client_in_scope = True
+                    seg_emitted = True
+                i, at_cmd = next_i, False
+                continue
+            if stem in _NESTED_TRANSPORTS or (stem == "tailscale" and i + 1 < len(toks) and toks[i + 1].lower() == "ssh"):
+                seg_end = i + 1
+                while seg_end < len(toks) and not _is_punct_tok(toks[seg_end]):
+                    seg_end += 1
+                if stem == "ssh" and _ssh_is_non_session_helper(["ssh", *toks[i + 1:seg_end]]):
+                    i, at_cmd = seg_end, False
+                    continue
+                branches.append(_CmdBranch("nested", seg_is_fallback, seg_wsl, seg_distro, seg_user or "", None, None))
+                had_client_in_scope = True
+                seg_emitted = True
+                i, at_cmd = seg_end, False
+                continue
+            i += 1
+            at_cmd = False
+        flush_segment()
+        return had_client_in_scope
+
+    walk(raw, None, "", False, False, 0)
+    return branches
+
+
+def _inspect_remote_command(
+    rem_cmd: str,
+) -> tuple[bool, bool, bool, bool, set[str], set[str], bool, str | None, bool, set[tuple[str, str]]]:
+    """Inspect a remote SSH command string over active (non-`||`-fallback) execution branches.
+    Returns `(has_nested, has_container, has_opaque, uses_wsl, wsl_distros, effective_users,
+    has_tmux, tmux_target, tmux_exact, tmux_sockets)`."""
+    branches = _inspect_remote_branches(rem_cmd)
+    if not branches:
+        return False, False, False, False, set(), set(), False, None, False, set()
+    prim = [b for b in branches if not b.is_fallback]
+    has_nested = any(b.kind == "nested" for b in prim)
+    has_container = any(b.kind == "container" for b in prim)
+    has_opaque = any(b.kind == "opaque" for b in prim)
+    uses_wsl = any(b.uses_wsl for b in prim)
+    tmux_prim = [b for b in prim if b.kind == "tmux"]
+    eval_b = tmux_prim if tmux_prim else (prim[-1:] if prim else [])
+    wsl_distros = {b.wsl_distro for b in eval_b if b.wsl_distro}
+    effective_users = {b.user for b in eval_b if b.user}
+    tmux_sockets = {b.tmux_socket for b in tmux_prim if b.tmux_socket is not None}
+    valid_tmux = [
+        b for b in tmux_prim
+        if (
+            b.tmux_socket == _DEFAULT_TMUX_SOCKET
+            or (b.tmux_socket is not None and b.tmux_socket[0] == "S" and b.tmux_socket[1])
+            or (b.tmux_socket is not None and bool(_UNEXPANDED_SHELL_RE.search(b.tmux_socket[1])))
+        )
+    ]
+    first_tb = next((b for b in valid_tmux if b.tmux_target is not None), None)
+    return (
+        has_nested,
+        has_container,
+        has_opaque,
+        uses_wsl,
+        wsl_distros,
+        effective_users,
+        bool(valid_tmux),
+        first_tb.tmux_target if first_tb else None,
+        first_tb.tmux_exact if first_tb else False,
+        tmux_sockets,
+    )
+
+
+def _has_nested_remote_transport(rem_cmd: str) -> bool:
+    """True when `rem_cmd` invokes an interactive nested remote transport (`ssh`, `mosh`, `tailscale ssh`, ...)."""
+    return _inspect_remote_command(rem_cmd)[0]
+
+
+def _expanded_attach_commands(host, row: dict | None = None) -> list[str]:
+    probes = (
+        [row]
+        if isinstance(row, dict) and row.get("pane")
+        else [
+            {"pane": "%1", "window": "1", "tmux_session": "__ah_probe_a__"},
+            {"pane": "%2", "window": "2", "tmux_session": "__ah_probe_b__"},
+        ]
+    )
+    fn = getattr(host, "attach_command", None)
+    out: list[str] = []
+    if callable(fn):
+        for p in probes:
+            cmd = fn(p)
+            if isinstance(cmd, str) and cmd.strip():
+                out.append(cmd)
+        return out
+    raw_attach = getattr(host, "attach", None)
+    if not isinstance(raw_attach, str) or not raw_attach.strip():
+        return []
+    hname = str(getattr(host, "name", "") or "")
+    for p in probes:
+        try:
+            out.append(
+                raw_attach.format(
+                    host=hname,
+                    pane=p["pane"],
+                    window=str(p.get("window", "0")),
+                    session=shlex.quote(str(p.get("tmux_session", ""))),
+                )
+            )
+        except (KeyError, IndexError, ValueError):
+            pass
+    return out
+
+
+def _host_rem_snippets(host, row: dict | None = None) -> list[str]:
+    out: list[str] = []
+    raw_connect = shlex.join(getattr(host, "user_connect", ()) or ())
+    if raw_connect.strip():
+        c_argv, _, _, c_rem = _parse_local_ssh_detail_full(raw_connect)
+        out.append(c_rem if c_argv else raw_connect)
+    for att_cmd in _expanded_attach_commands(host, row=row):
+        a_argv, _, _, a_rem = _parse_local_ssh_detail_full(att_cmd)
+        out.append(a_rem if a_argv else att_cmd)
+    return out
+
+
+def _host_uses_container_wrapper(host, row: dict | None = None) -> bool:
+    return any(_inspect_remote_command(rem)[1] for rem in _host_rem_snippets(host, row=row) if rem)
+
+
+def _host_uses_opaque_wrapper(host, row: dict | None = None) -> bool:
+    return any(_inspect_remote_command(rem)[2] for rem in _host_rem_snippets(host, row=row) if rem)
+
+
+def _connect_uses_nested_transport(host) -> bool:
+    raw_connect = shlex.join(getattr(host, "user_connect", ()) or ())
+    if not raw_connect.strip():
+        return False
+    _, _, _, rem = _parse_local_ssh_detail_full(raw_connect)
+    return bool(rem and _has_nested_remote_transport(rem))
+
+
+def _host_uses_nested_transport(host) -> bool:
+    for raw_cmd in [shlex.join(getattr(host, "user_connect", ()) or ()), *_expanded_attach_commands(host)]:
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            continue
+        _, _, _, rem = _parse_local_ssh_detail_full(raw_cmd)
+        if rem and _has_nested_remote_transport(rem):
+            return True
+    return False
+
+
+def _host_requires_nested_transport(host) -> bool:
+    raw_cmds = [c for c in [shlex.join(getattr(host, "user_connect", ()) or ()), *_expanded_attach_commands(host)] if isinstance(c, str) and c.strip()]
+    if not raw_cmds:
+        return False
+    for raw_cmd in raw_cmds:
+        c_argv, _, _, rem = _parse_local_ssh_detail_full(raw_cmd)
+        if not c_argv or not rem or not _has_nested_remote_transport(rem):
+            return False
+    return True
+
+
+def _expected_wsl_distro(host, row: dict | None = None) -> str:
+    expected = (getattr(host, "wsl", None) or "").strip().lower()
+    if expected:
+        return expected
+    with getattr(host, "lock", None) or contextlib.nullcontext():
+        scanned_distro = (getattr(host, "scanned_wsl_distro", "") or "").strip().lower()
+    if scanned_distro:
+        return scanned_distro
+    raw_connect = shlex.join(getattr(host, "user_connect", ()) or ())
+    if raw_connect.strip():
+        _, _, _, rem = _parse_local_ssh_detail_full(raw_connect)
+        distros = _inspect_remote_command(rem or raw_connect)[4]
+        clean = {d for d in distros if "{" not in d and "}" not in d}
+        if len(clean) == 1:
+            return next(iter(clean))
+    att_cmds = _expanded_attach_commands(host, row=row)
+    if att_cmds:
+        per_probe: list[str] = []
+        for cmd in att_cmds:
+            _, _, _, rem = _parse_local_ssh_detail_full(cmd)
+            distros = _inspect_remote_command(rem or cmd)[4]
+            clean = {d for d in distros if "{" not in d and "}" not in d}
+            if len(clean) != 1:
+                return ""
+            per_probe.append(next(iter(clean)))
+        if len(set(per_probe)) == 1 and per_probe[0] not in ("__ah_probe_a__", "__ah_probe_b__"):
+            return per_probe[0]
+    return ""
+
+
+def _expected_wsl_user(host, row: dict | None = None) -> str:
+    with getattr(host, "lock", None) or contextlib.nullcontext():
+        scanned_user = (getattr(host, "tmux_user", "") or "").strip()
+    if scanned_user:
+        return scanned_user
+    raw_connect = shlex.join(getattr(host, "user_connect", ()) or ())
+    if raw_connect.strip():
+        _, _, _, rem = _parse_local_ssh_detail_full(raw_connect)
+        users = _inspect_remote_command(rem or raw_connect)[5]
+        clean = {u for u in users if "{" not in u and "}" not in u}
+        if len(clean) == 1:
+            return next(iter(clean))
+    att_cmds = _expanded_attach_commands(host, row=row)
+    if att_cmds:
+        per_probe: list[str] = []
+        for cmd in att_cmds:
+            _, _, _, rem = _parse_local_ssh_detail_full(cmd)
+            users = _inspect_remote_command(rem or cmd)[5]
+            clean = {u for u in users if "{" not in u and "}" not in u}
+            if len(clean) != 1:
+                return ""
+            per_probe.append(next(iter(clean)))
+        if len(set(per_probe)) == 1 and per_probe[0] not in ("__ah_probe_a__", "__ah_probe_b__"):
+            return per_probe[0]
+    return ""
+
+
+def _norm_socket_path(p: str) -> str:
+    norm = posixpath.normpath(p)
+    return norm.removeprefix("/private") if norm.startswith("/private/tmp/") else norm
+
+
+def _is_conflicting_tmux_socket(host, sock: tuple[str, str]) -> bool:
+    kind, val = sock
+    if kind == "L":
+        if not val or _UNEXPANDED_SHELL_RE.search(val):
+            return False
+        return val != "default"
+    if kind == "S":
+        if not val or not val.strip():
+            return True
+        sval = val.strip()
+        if _UNEXPANDED_SHELL_RE.search(sval):
+            return False
+        norm_val = _norm_socket_path(sval)
+        with getattr(host, "lock", None) or contextlib.nullcontext():
+            known_sock = (getattr(host, "tmux_socket_path", "") or "").strip()
+            known_user = (getattr(host, "tmux_user", "") or "").strip()
+        if known_sock:
+            return norm_val != _norm_socket_path(known_sock)
+        m = _DEFAULT_SOCKET_PATH_RE.fullmatch(norm_val)
+        if not m:
+            return True
+        if known_user and ((known_user == "root") != (m.group(1) == "0")):
+            return True
+        return False
+    return True
+
+
+def _host_multiword_ssh_opts(host, row: dict | None = None) -> list[str]:
+    found: set[str] = set()
+    raw_connect = shlex.join(getattr(host, "user_connect", ()) or ())
+    cmds = ([raw_connect] if raw_connect.strip() else []) + _expanded_attach_commands(host, row=row)
+    for cmd in cmds:
+        ssh_argv, _, _, _ = _parse_local_ssh_detail_full(cmd)
+        for tok in (ssh_argv or ())[1:]:
+            if isinstance(tok, str) and any(c.isspace() for c in tok.strip()):
+                found.add(" ".join(tok.split()))
+    return sorted(found, key=len, reverse=True)
+
+
+def _restore_known_multiword_ssh_opts(cmd_str: str, multiword_opts: list[str]) -> str:
+    if not cmd_str or not multiword_opts:
+        return cmd_str
+    out = cmd_str
+    for flat in multiword_opts:
+        pat = re.compile(rf"(?:^|(?<=\s)|(?<=-o)){re.escape(flat)}(?=$|\s)")
+        out = pat.sub(lambda m: shlex.quote(m.group(0)), out)
+    return out
+
+
+_UNQUOTED_PROXYCMD_RE = re.compile(r"(?:^|\s)-o\s*[Pp]roxy[Cc]ommand=(?!['\"])(\S+)")
+
+
+def _has_flattened_proxycommand(raw_cmd_str: str, ssh_argv: list[str] | None) -> bool:
+    m = _UNQUOTED_PROXYCMD_RE.search(raw_cmd_str or "")
+    if not m or m.group(1).strip().lower() == "none":
+        return False
+    for tok in (ssh_argv or ()):
+        if "proxycommand" in tok.lower() and any(c.isspace() for c in tok):
+            return False
+    return True
+
+
+def _attach_uses_unscoped_wsl(host, row: dict | None = None) -> bool:
+    att_cmds = _expanded_attach_commands(host, row=row)
+    if not att_cmds:
+        return False
+    for cmd in att_cmds:
+        _, _, _, rem = _parse_local_ssh_detail_full(cmd)
+        info = _inspect_remote_command(rem or cmd)
+        if not (info[3] and not info[4]):
+            return False
+    return True
+
+
+def _host_route_user_sets(host, row: dict | None = None) -> tuple[set[str], set[str], bool]:
+    with getattr(host, "lock", None) or contextlib.nullcontext():
+        scanned_user = (getattr(host, "tmux_user", "") or "").strip()
+        cached_conn = getattr(host, "_ssh_dest_cache", None)
+        cached_att = getattr(host, "_attach_dest_cache", None)
+    valid_explicit: set[str] = {scanned_user} if scanned_user else set()
+    valid_unswitched: set[str] = {scanned_user} if scanned_user else set()
+
+    user_connect = list(getattr(host, "user_connect", ()) or ())
+    raw_connect = shlex.join(user_connect)
+    conn_users: set[str] = set()
+    if raw_connect.strip():
+        conn_argv, _, _, conn_rem = _parse_local_ssh_detail_full(raw_connect)
+        raw_cu = _inspect_remote_command(conn_rem if conn_argv else raw_connect)[5]
+        conn_users = {u for u in raw_cu if "{" not in u and "}" not in u}
+        valid_explicit |= conn_users
+    conn_explicit_ssh_u = _ssh_argv_explicit_user(user_connect)
+    if not conn_users:
+        if conn_explicit_ssh_u:
+            valid_unswitched.add(conn_explicit_ssh_u)
+        if isinstance(cached_conn, tuple) and cached_conn and cached_conn[0]:
+            valid_unswitched.add(str(cached_conn[0]))
+
+    is_wsl_host = bool(getattr(host, "wsl", None))
+    conn_unknown_win_u = bool(
+        is_wsl_host and not conn_users and not conn_explicit_ssh_u and not (isinstance(cached_conn, tuple) and cached_conn)
+    )
+
+    for att_cmd in _expanded_attach_commands(host, row=row):
+        att_argv, _, _, att_rem = _parse_local_ssh_detail_full(att_cmd)
+        raw_au = _inspect_remote_command(att_rem if att_argv else att_cmd)[5]
+        att_users = {u for u in raw_au if "{" not in u and "}" not in u and u not in ("__ah_probe_a__", "__ah_probe_b__")}
+        valid_explicit |= att_users
+        if not att_users and att_argv:
+            au_ssh = _ssh_argv_explicit_user(att_argv)
+            if au_ssh and "{" not in au_ssh and "}" not in au_ssh and au_ssh not in ("__ah_probe_a__", "__ah_probe_b__"):
+                valid_unswitched.add(au_ssh)
+            if isinstance(cached_att, tuple) and cached_att and cached_att[0]:
+                valid_unswitched.add(str(cached_att[0]))
+    return valid_explicit, valid_unswitched, conn_unknown_win_u
+
+
+def _host_known_target_names(host) -> set[str]:
+    names: set[str] = set()
+    fn_cached = getattr(host, "cached_ssh_destinations", None)
+    if callable(fn_cached):
+        for d in fn_cached() or ():
+            if isinstance(d, tuple) and len(d) >= 3 and d[1]:
+                names.add(str(d[1]).lower())
+    fn_cfg = getattr(host, "configured_ssh_endpoints", None)
+    if callable(fn_cfg):
+        for e in fn_cfg() or ():
+            if isinstance(e, tuple) and len(e) >= 2 and e[0]:
+                names.add(str(e[0]).lower())
+    return names
+
+
+def conflicting_wsl_ttys(
+    host,
+    ttys: set[str],
+    tty_cmds_fn=None,
+    *,
+    include_user: bool = True,
+) -> set[str]:
+    """Return local TTYs with proven literal server-boundary conflicts: a different WSL `-d` distro,
+    conflicting tmux `-L`/`-S` socket, unexpected container/nested hop, or (when `include_user=True`)
+    explicit user mismatch. Opaque wrappers (`su`, `doas`, `systemd-run`) are treated as inconclusive."""
+    candidates = {t for t in (ttys or set()) if t}
+    if not candidates:
+        return set()
+    cmds_fn = local_tty_commands if tty_cmds_fn is None else tty_cmds_fn
+    host_has_ctr = _host_uses_container_wrapper(host)
+    host_has_opaque = _host_uses_opaque_wrapper(host)
+    expected_wsl = _expected_wsl_distro(host)
+    multiword_opts = _host_multiword_ssh_opts(host)
+    valid_explicit_u, valid_unswitched_u, conn_unknown_win_u = _host_route_user_sets(host)
+    primary_ep = _ssh_argv_target_endpoint(list(getattr(host, "user_connect", ()) or ()))
+    primary_cfg_host = str(primary_ep[0]).lower() if primary_ep else ""
+    allow_nested = _host_uses_nested_transport(host)
+    requires_nested = _host_requires_nested_transport(host)
+    known_targets = _host_known_target_names(host)
+    cmds_by_tty = cmds_fn(candidates)
+    bad: set[str] = set()
+
+    def _branch_conflicts(b: _CmdBranch, explicit_ssh_u: str) -> bool:
+        if b.kind == "opaque":
+            return False
+        if b.kind == "container":
+            return not host_has_ctr
+        if b.kind == "nested":
+            return not allow_nested
+        if b.kind == "tmux" and b.tmux_socket is not None and _is_conflicting_tmux_socket(host, b.tmux_socket):
+            return True
+        if host_has_ctr:
+            return False
+        if expected_wsl and b.uses_wsl and b.wsl_distro and b.wsl_distro != expected_wsl:
+            return True
+        if include_user and not host_has_opaque:
+            if b.user:
+                if valid_explicit_u and b.user not in valid_explicit_u:
+                    return True
+            elif explicit_ssh_u and not b.uses_wsl:
+                if valid_unswitched_u and explicit_ssh_u not in valid_unswitched_u:
+                    return True
+        return False
+
+    for tty, cmds in cmds_by_tty.items():
+        parsed_cmds: list[tuple[list[str], str, str]] = []
+        saw_helper_ssh = False
+        saw_inconclusive_ssh = False
+        saw_non_ssh_transport = False
+        for raw_cmd_str in cmds or ():
+            cmd_str = _restore_known_multiword_ssh_opts(raw_cmd_str, multiword_opts)
+            ssh_argv, _, _, rem_cmd = _parse_local_ssh_detail_full(cmd_str)
+            if not ssh_argv:
+                toks0 = _split_shell_tokens(raw_cmd_str)
+                b0 = _cmd_basename(toks0[0]).removesuffix(".exe") if toks0 else ""
+                if b0 in ("mosh", "mosh-client"):
+                    saw_non_ssh_transport = True
+                continue
+            if _ssh_is_non_session_helper(ssh_argv, rem_cmd):
+                saw_helper_ssh = True
+                continue
+            ep = _ssh_argv_target_endpoint(ssh_argv)
+            ep_host = str(ep[0]).lower() if ep else ""
+            if _has_flattened_proxycommand(cmd_str, ssh_argv) and not (known_targets and ep_host in known_targets):
+                saw_inconclusive_ssh = True
+                continue
+            parsed_cmds.append((ssh_argv, rem_cmd, ep_host))
+        if not parsed_cmds and saw_helper_ssh and not saw_inconclusive_ssh and not saw_non_ssh_transport:
+            bad.add(tty)
+            continue
+        if len(parsed_cmds) > 1 and known_targets and any(t in known_targets for _, _, t in parsed_cmds):
+            parsed_cmds = [item for item in parsed_cmds if item[2] in known_targets]
+        for ssh_argv, rem_cmd, target_h in parsed_cmds:
+            skip_login_u = conn_unknown_win_u and bool(primary_cfg_host) and target_h == primary_cfg_host
+            explicit_ssh_u = "" if skip_login_u else _ssh_argv_explicit_user(ssh_argv)
+            branches = _inspect_remote_branches(rem_cmd)
+            prim_b = [b for b in branches if not b.is_fallback]
+            if requires_nested and any(b.kind == "tmux" for b in prim_b) and not any(b.kind == "nested" for b in prim_b):
+                bad.add(tty)
+                break
+            client_b = [b for b in branches if b.kind in ("tmux", "nested", "container", "opaque")]
+            if client_b:
+                if all(_branch_conflicts(b, explicit_ssh_u) for b in client_b):
+                    bad.add(tty)
+                    break
+            elif branches:
+                last_b = prim_b[-1] if prim_b else branches[-1]
+                if _branch_conflicts(last_b, explicit_ssh_u):
+                    bad.add(tty)
+                    break
+            elif (
+                include_user
+                and not host_has_ctr
+                and not host_has_opaque
+                and not allow_nested
+                and explicit_ssh_u
+                and valid_unswitched_u
+                and explicit_ssh_u not in valid_unswitched_u
+            ):
+                bad.add(tty)
+                break
+    return bad
+
+
+def _known_host_tmux_sessions(hosts, all_attached: set[str] | None = None) -> set[str]:
+    out: set[str] = {s for s in (all_attached or ()) if s}
+    for h_c in hosts:
+        with getattr(h_c, "lock", None) or contextlib.nullcontext():
+            out.update(s for s in (getattr(h_c, "tmux_session_keys", None) or ()) if s)
+            for r in (getattr(h_c, "rows", None) or {}).values():
+                if isinstance(r, dict) and r.get("tmux_session"):
+                    out.add(str(r["tmux_session"]))
+            for vals in (getattr(h_c, "pane_sessions", None) or {}).values():
+                if isinstance(vals, set):
+                    out.update(s for s in vals if s)
+                elif isinstance(vals, str) and vals:
+                    out.add(vals)
+    return out
+
+
+def _classify_tmux_target(
+    raw_tok: str | None,
+    tmux_session: str,
+    row_pane: str,
+    pane_to_sess: dict[str, str | None],
+    known_sessions: set[str],
+    *,
+    in_tagged: bool,
+    force_exact: bool = False,
+) -> str:
+    if not raw_tok:
+        return "none"
+    tok = raw_tok.strip()
+    if not tok:
+        return "none"
+    has_eq = tok.startswith("=") and not tok.startswith("%")
+    is_exact = force_exact or has_eq
+    name = tok[1:] if has_eq else tok
+    if not name:
+        return "none"
+    if name.startswith(("$", "@")) or _UNEXPANDED_SHELL_RE.search(name):
+        return "inconclusive"
+    if not has_eq and tok.startswith("%"):
+        in_known = tok in pane_to_sess
+        tok_sess = pane_to_sess.get(tok) if in_known else None
+        if in_known and tok_sess is None:
+            if in_tagged:
+                return "exact_pane" if (row_pane and tok == row_pane) else "exact_session"
+            return "conflict"
+        if row_pane and tok == row_pane:
+            return "exact_pane"
+        if tok_sess is not None and tok_sess == tmux_session:
+            return "sibling_pane"
+        return "inconclusive" if in_tagged else "conflict"
+    if is_exact:
+        return "exact_session" if name == tmux_session else "conflict"
+    if name == tmux_session:
+        return "exact_session"
+    if name in (known_sessions or ()):
+        return "conflict"
+    if tmux_session.startswith(name):
+        others = {s for s in (known_sessions or ()) if s and s != tmux_session and s.startswith(name)}
+        return "exact_session" if not others else "ambig_prefix"
+    return "conflict"
+
+
+def conflicting_session_ttys(
+    host,
+    tmux_session: str,
+    ttys: set[str],
+    tty_cmds_fn=None,
+    *,
+    sibling_hosts=(),
+    all_attached: set[str] | None = None,
+) -> set[str]:
+    """Return local TTYs whose active `tmux` client command explicitly targets a different session."""
+    candidates = {t for t in (ttys or set()) if t}
+    if not tmux_session or not candidates:
+        return set()
+    cmds_fn = local_tty_commands if tty_cmds_fn is None else tty_cmds_fn
+    all_hosts = (host, *(sibling_hosts or ()))
+    known_sessions = _known_host_tmux_sessions(all_hosts, all_attached=all_attached)
+    mw_set: set[str] = set()
+    pane_to_sess: dict[str, str | None] = {}
+    for idx_h, h_c in enumerate(all_hosts):
+        for opt in _host_multiword_ssh_opts(h_c):
+            mw_set.add(opt)
+        p2s = (
+            h_c.known_pane_sessions()
+            if hasattr(h_c, "known_pane_sessions")
+            else {
+                r.get("pane"): r.get("tmux_session")
+                for r in (getattr(h_c, "rows", None) or {}).values()
+                if isinstance(r, dict) and r.get("pane") and r.get("tmux_session")
+            }
+        )
+        for p_id, s_val in p2s.items():
+            if idx_h == 0 or p_id not in pane_to_sess:
+                pane_to_sess[p_id] = s_val
+            elif pane_to_sess[p_id] != s_val:
+                pane_to_sess[p_id] = None
+    multiword_opts = sorted(mw_set, key=len, reverse=True)
+    cmds_by_tty = cmds_fn(candidates)
+    bad: set[str] = set()
+    any_nested_host = any(_host_uses_nested_transport(h_c) for h_c in all_hosts)
+
+    for tty, cmds in cmds_by_tty.items():
+        for raw_cmd_str in cmds or ():
+            cmd_str = _restore_known_multiword_ssh_opts(raw_cmd_str, multiword_opts)
+            ssh_argv, target_tok, _, rem_cmd = _parse_local_ssh_detail_full(cmd_str)
+            if not ssh_argv or _ssh_is_non_session_helper(ssh_argv, rem_cmd):
+                continue
+            if not rem_cmd:
+                if (
+                    target_tok
+                    and not target_tok.startswith("%")
+                    and _classify_tmux_target(
+                        target_tok, tmux_session, "", pane_to_sess, known_sessions, in_tagged=True,
+                    ) == "conflict"
+                ):
+                    bad.add(tty)
+                    break
+                continue
+            branches = [b for b in _inspect_remote_branches(rem_cmd) if not b.is_fallback]
+            if any(b.kind in ("opaque", "container") for b in branches):
+                continue
+            if any_nested_host and any(b.kind == "nested" for b in branches):
+                continue
+            tmux_b = [b for b in branches if b.kind == "tmux"]
+            if tmux_b and all(
+                _classify_tmux_target(
+                    b.tmux_target, tmux_session, "", pane_to_sess, known_sessions,
+                    in_tagged=True, force_exact=b.tmux_exact,
+                ) == "conflict"
+                for b in tmux_b
+            ):
+                bad.add(tty)
+                break
+    return bad
+
+
+def _build_host_outer_route_spec(
+    h_c, tmux_session: str, resolver, cache: dict,
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]], set[tuple[str, str, str, str]], bool, list[str], bool]:
+    """Return `(direct_routes, nested_routes, unswitched_direct_dests, ignore_user, multiword_opts, complete_ok)`."""
+    mw_opts = _host_multiword_ssh_opts(h_c)
+    ignore_user = _host_uses_container_wrapper(h_c) or _host_uses_opaque_wrapper(h_c)
+    p_dest = _fresh_or_seeded_primary_dest(h_c, resolver, cache)
+    p_route = _dest_network_route(p_dest)
+    if p_route is None:
+        return set(), set(), set(), ignore_user, mw_opts, False
+    direct_routes: set[tuple[str, str, str]] = set()
+    nested_routes: set[tuple[str, str, str]] = set()
+    unswitched_direct_dests: set[tuple[str, str, str, str]] = set()
+    is_wsl_host = bool(getattr(h_c, "wsl", None))
+    valid_explicit_u, _, _ = _host_route_user_sets(h_c)
+    raw_conn = shlex.join(getattr(h_c, "user_connect", ()) or ())
+    c_argv, _, _, c_rem = _parse_local_ssh_detail_full(raw_conn) if raw_conn.strip() else (None, None, False, "")
+    conn_switches = bool(_inspect_remote_command(c_rem if c_argv else raw_conn)[5]) if raw_conn.strip() else False
+    if _connect_uses_nested_transport(h_c):
+        nested_routes.add(p_route)
+    else:
+        direct_routes.add(p_route)
+        if not conn_switches and isinstance(p_dest, tuple) and p_dest and p_dest[0]:
+            unswitched_direct_dests.add((str(p_dest[0]), *p_route))
+        if not is_wsl_host:
+            for u in valid_explicit_u:
+                unswitched_direct_dests.add((u, *p_route))
+    default_att = h_c.default_attach() if callable(getattr(h_c, "default_attach", None)) else None
+    raw_att = getattr(h_c, "attach", None)
+    if raw_att and raw_att != default_att:
+        probes = _session_row_probes(h_c, tmux_session=tmux_session)
+        att_cmds = (
+            [cmd for rp in probes for cmd in _expanded_attach_commands(h_c, row=rp)]
+            if probes
+            else _expanded_attach_commands(h_c)
+        )
+        if not att_cmds:
+            return set(), set(), set(), ignore_user, mw_opts, False
+        for att_cmd in att_cmds:
+            a_argv, _, _, a_rem = _parse_local_ssh_detail_full(att_cmd)
+            if not a_argv:
+                att_toks = _split_shell_tokens(att_cmd)
+                first_att = _cmd_basename(att_toks[0]).removesuffix(".exe") if att_toks else ""
+                if first_att in ("mosh", "mosh-client"):
+                    continue
+                return set(), set(), set(), ignore_user, mw_opts, False
+            if any("{" in tok or "}" in tok or "__ah_probe_" in tok for tok in a_argv):
+                return set(), set(), set(), ignore_user, mw_opts, False
+            a_dest = _resolve_argv_cached(resolver, a_argv, cache)
+            a_route = _dest_network_route(a_dest)
+            if a_route is None:
+                return set(), set(), set(), ignore_user, mw_opts, False
+            if _has_nested_remote_transport(a_rem):
+                nested_routes.add(a_route)
+            else:
+                direct_routes.add(a_route)
+                att_switches = bool(_inspect_remote_command(a_rem)[5])
+                if not att_switches and isinstance(a_dest, tuple) and a_dest and a_dest[0]:
+                    unswitched_direct_dests.add((str(a_dest[0]), *a_route))
+                if not is_wsl_host:
+                    for u in valid_explicit_u:
+                        unswitched_direct_dests.add((u, *a_route))
+    return direct_routes, nested_routes, unswitched_direct_dests, ignore_user, mw_opts, True
+
+
+def conflicting_dest_ttys(
+    host,
+    tmux_session: str,
+    ttys: set[str],
+    tty_cmds_fn=None,
+    *,
+    dest_resolver=None,
+    dest_cache: dict | None = None,
+    sibling_hosts=(),
+) -> set[str]:
+    """Return local TTYs whose active SSH session commands do not match any single host in
+    `(host, *sibling_hosts)` as a complete route (outer destination + nested/direct hop + host boundary)."""
+    candidates = {t for t in (ttys or set()) if t}
+    if not candidates:
+        return set()
+    resolver = ssh_destination if dest_resolver is None else dest_resolver
+    cmds_fn = local_tty_commands if tty_cmds_fn is None else tty_cmds_fn
+    cache = {} if dest_cache is None else dest_cache
+    cmds_by_tty = cmds_fn(candidates)
+    cached_fn = lambda cands: {t: cmds_by_tty.get(t, []) for t in cands}
+    host_specs = []
+    for h_c in (host, *(sibling_hosts or ())):
+        wsl_bad = conflicting_wsl_ttys(h_c, candidates, tty_cmds_fn=cached_fn, include_user=True)
+        d_routes, n_routes, unswitched_d_dests, ignore_u, mw_opts, ok_spec = _build_host_outer_route_spec(
+            h_c, tmux_session, resolver, cache,
+        )
+        host_specs.append((wsl_bad, d_routes, n_routes, unswitched_d_dests, ignore_u, mw_opts, ok_spec))
+
+    def _host_accepts_tty(tty: str, spec) -> bool:
+        wsl_bad, d_routes, n_routes, unswitched_d_dests, ignore_u, mw_opts, ok_spec = spec
+        if tty in wsl_bad:
+            return False
+        if not ok_spec:
+            return True
+        cmds = cmds_by_tty.get(tty) or []
+        saw_ssh = False
+        saw_helper_ssh = False
+        for raw_cmd_str in cmds:
+            cmd_str = _restore_known_multiword_ssh_opts(raw_cmd_str, mw_opts)
+            ssh_argv, _, _, rem_cmd = _parse_local_ssh_detail_full(cmd_str)
+            if not ssh_argv:
+                continue
+            if _ssh_is_non_session_helper(ssh_argv, rem_cmd):
+                saw_helper_ssh = True
+                continue
+            saw_ssh = True
+            if _has_flattened_proxycommand(cmd_str, ssh_argv):
+                return True
+            cand_dest = _resolve_argv_cached(resolver, ssh_argv, cache)
+            cand_route = _dest_network_route(cand_dest)
+            if cand_route is None:
+                return True
+            prim_b = [b for b in _inspect_remote_branches(rem_cmd) if not b.is_fallback]
+            has_nested = any(b.kind == "nested" for b in prim_b)
+            has_tmux = any(b.kind == "tmux" for b in prim_b)
+            if cand_route in d_routes and (not has_nested or has_tmux):
+                is_unswitched_cmd = not ignore_u and not any(
+                    b.user or b.uses_wsl or b.kind in ("opaque", "container") for b in prim_b
+                )
+                cand_u = str(cand_dest[0]) if isinstance(cand_dest, tuple) and cand_dest and cand_dest[0] else ""
+                if is_unswitched_cmd and cand_u and unswitched_d_dests and (cand_u, *cand_route) not in unswitched_d_dests:
+                    pass
+                else:
+                    return True
+            if cand_route in n_routes and (has_nested or not rem_cmd):
+                return True
+        return not saw_ssh and not saw_helper_ssh
+
+    return {tty for tty in candidates if not any(_host_accepts_tty(tty, spec) for spec in host_specs)}
+
+
+class _FallbackRouteProfile(NamedTuple):
+    host: object
+    allowed_dests: set[tuple]
+    expected_wsl: str
+    allow_unscoped_wsl: bool
+    valid_explicit_u: set[str]
+    unswitched_dests: set[tuple]
+
+
+def _build_fallback_profile(
+    h_cand,
+    tmux_session: str,
+    row_ctx: dict,
+    resolver,
+    dest_cache: dict,
+) -> tuple[_FallbackRouteProfile | None, list[str], dict[str, str | None]]:
+    multiword_opts = _host_multiword_ssh_opts(h_cand, row=row_ctx)
+    p2s = (
+        h_cand.known_pane_sessions()
+        if hasattr(h_cand, "known_pane_sessions")
+        else {
+            r.get("pane"): r.get("tmux_session")
+            for r in (getattr(h_cand, "rows", None) or {}).values()
+            if isinstance(r, dict) and r.get("pane") and r.get("tmux_session")
+        }
+    )
+    if (
+        _host_uses_container_wrapper(h_cand, row=row_ctx)
+        or _host_uses_opaque_wrapper(h_cand, row=row_ctx)
+        or _host_uses_nested_transport(h_cand)
+    ):
+        return None, multiword_opts, p2s
+    primary_dest = _fresh_or_seeded_primary_dest(h_cand, resolver, dest_cache)
+    primary_route = _dest_network_route(primary_dest)
+    is_direct = bool(getattr(h_cand, "direct", False))
+    row_probes = _session_row_probes(h_cand, tmux_session=tmux_session) or [row_ctx]
+    allowed_dests: set[tuple] = {primary_dest} if primary_dest else set()
+    if not callable(getattr(h_cand, "attach_command", None)) and callable(getattr(h_cand, "ssh_destinations", None)):
+        for rp in row_probes:
+            allowed_dests |= _call_host_ssh_destinations(h_cand, resolver, rp, dest_cache)
+
+    is_wsl_host = bool(getattr(h_cand, "wsl", None))
+    expected_wsl = _expected_wsl_distro(h_cand, row=row_ctx)
+    valid_explicit_u, _, _ = _host_route_user_sets(h_cand, row=row_ctx)
+    if (
+        not valid_explicit_u
+        and not is_wsl_host
+        and isinstance(primary_dest, tuple)
+        and primary_dest
+        and primary_dest[0]
+    ):
+        valid_explicit_u = {str(primary_dest[0])}
+
+    unswitched_dests: set[tuple] = set()
+    raw_connect = shlex.join(getattr(h_cand, "user_connect", ()) or ())
+    if raw_connect.strip():
+        c_argv, _, _, c_rem = _parse_local_ssh_detail_full(raw_connect)
+        conn_has_switch = bool(_inspect_remote_command(c_rem if c_argv else raw_connect)[5])
+        if primary_dest is not None and not conn_has_switch:
+            unswitched_dests.add(primary_dest)
+    elif primary_dest is not None:
+        unswitched_dests.add(primary_dest)
+
+    att_cmds_for_row = [cmd for rp in row_probes for cmd in _expanded_attach_commands(h_cand, row=rp)]
+    for att_cmd in att_cmds_for_row:
+        a_argv, _, _, a_rem = _parse_local_ssh_detail_full(att_cmd)
+        if not a_argv or _has_nested_remote_transport(a_rem):
+            continue
+        d_att = _resolve_argv_cached(resolver, a_argv, dest_cache)
+        if d_att is None:
+            continue
+        allowed_dests.add(d_att)
+        if not _inspect_remote_command(a_rem)[5]:
+            unswitched_dests.add(d_att)
+
+    if is_direct and primary_route is not None:
+        allowed_dests = {d for d in allowed_dests if _dest_network_route(d) != primary_route}
+    if not raw_connect.strip() and not att_cmds_for_row:
+        unswitched_dests |= {d for d in allowed_dests if d is not None}
+    if not allowed_dests:
+        return None, multiword_opts, p2s
+
+    prof = _FallbackRouteProfile(
+        host=h_cand,
+        allowed_dests=allowed_dests,
+        expected_wsl=expected_wsl,
+        allow_unscoped_wsl=_attach_uses_unscoped_wsl(h_cand, row=row_ctx),
+        valid_explicit_u=valid_explicit_u,
+        unswitched_dests=unswitched_dests,
+    )
+    return prof, multiword_opts, p2s
+
+
+def _cmd_passes_fallback_profile(
+    prof: _FallbackRouteProfile,
+    cand_dest: tuple,
+    uses_wsl: bool,
+    distros: set[str],
+    users: set[str],
+    tmux_sockets: set[tuple[str, str]],
+    in_tagged: bool,
+) -> bool:
+    if any(_is_conflicting_tmux_socket(prof.host, sock) for sock in tmux_sockets):
+        return False
+    if uses_wsl:
+        if prof.expected_wsl:
+            if distros:
+                if any(d != prof.expected_wsl for d in distros):
+                    return False
+            elif not prof.allow_unscoped_wsl and not in_tagged:
+                return False
+        elif distros and not in_tagged:
+            return False
+    if users:
+        if prof.valid_explicit_u:
+            if any(u not in prof.valid_explicit_u for u in users):
+                return False
+        elif uses_wsl and not in_tagged:
+            return False
+    elif cand_dest not in prof.unswitched_dests:
+        cand_login_u = str(cand_dest[0]) if isinstance(cand_dest, tuple) and cand_dest and cand_dest[0] else ""
+        if uses_wsl or not (cand_login_u and prof.valid_explicit_u and cand_login_u in prof.valid_explicit_u):
+            return False
+    return True
 
 
 def fallback_target_ttys(
@@ -685,24 +2603,58 @@ def fallback_target_ttys(
     all_attached: set[str] | None,
     other_matched: set[str],
     row_pane: str = "",
-    dest_resolver=ssh_destination,
-    tty_cmds_fn=local_tty_commands,
+    dest_resolver=None,
+    tty_cmds_fn=None,
     tagged_ttys: set[str] | None = None,
+    *,
+    sibling_hosts=(),
+    dest_cache: dict | None = None,
 ) -> list[str]:
     """Portproxy / NAT fallback when `SSH_CONNECTION` IP:port was rewritten (e.g. Windows `:2222`
     `portproxy` into WSL2): match a single unambiguous local pane running `ssh`/`wez-ssh` whose
     resolved `ssh -G` `(hostname, port)` and `tmux` invocation (or pane tag) match the clicked row."""
     if not tmux_session or all_attached is None or tmux_session not in all_attached:
         return []
-    host_dest = host.ssh_destination(dest_resolver=dest_resolver) if hasattr(host, "ssh_destination") else dest_resolver(getattr(host, "user_connect", []))
-    if not host_dest:
+    resolver = ssh_destination if dest_resolver is None else dest_resolver
+    cmds_fn = local_tty_commands if tty_cmds_fn is None else tty_cmds_fn
+    cache = {} if dest_cache is None else dest_cache
+    row_window = "0"
+    with getattr(host, "lock", None) or contextlib.nullcontext():
+        host_rows = list((getattr(host, "rows", None) or {}).values())
+    for r in host_rows:
+        if isinstance(r, dict) and r.get("tmux_session") == tmux_session:
+            if not row_pane or r.get("pane") == row_pane:
+                w = str(r.get("window", ""))
+                if w.isdigit():
+                    row_window = w
+                break
+    row_ctx = {"pane": row_pane or "%0", "window": row_window, "tmux_session": tmux_session}
+    all_hosts = (host, *(sibling_hosts or ()))
+    profiles: list[_FallbackRouteProfile] = []
+    multiword_set: set[str] = set()
+    pane_to_sess: dict[str, str | None] = {}
+    for idx_h, h_cand in enumerate(all_hosts):
+        prof, mw_opts, p2s = _build_fallback_profile(h_cand, tmux_session, row_ctx, resolver, cache)
+        for opt in mw_opts:
+            multiword_set.add(opt)
+        for p_id, s_val in p2s.items():
+            if idx_h == 0 or p_id not in pane_to_sess:
+                pane_to_sess[p_id] = s_val
+            elif pane_to_sess[p_id] != s_val:
+                pane_to_sess[p_id] = None
+        if prof is not None:
+            profiles.append(prof)
+    if not profiles:
         return []
     candidates = {t for t in tty_titles if t and t not in (other_matched or set())}
     if not candidates:
         return []
-    cmds_by_tty = tty_cmds_fn(candidates)
-    dest_cache: dict[tuple[str, ...], tuple[str, str] | None] = {}
-    explicit_hits: list[str] = []
+    cmds_by_tty = cmds_fn(candidates)
+    multiword_opts = sorted(multiword_set, key=len, reverse=True)
+    known_sessions = _known_host_tmux_sessions(all_hosts, all_attached=all_attached)
+    pane_hits: list[str] = []
+    session_hits: list[str] = []
+    sibling_hits: list[str] = []
     implicit_hits: list[str] = []
     sess_pat = re.compile(rf"(?:^|[\s\[\(❐:])({re.escape(tmux_session)})(?:$|[\s\]\):])")
     tagged_set = set(tagged_ttys or ())
@@ -710,39 +2662,114 @@ def fallback_target_ttys(
     for tty in sorted(candidates):
         cmds = cmds_by_tty.get(tty) or []
         matched_dest = False
-        has_tmux_evidence = tty in tagged_set
-        explicit_match = False
+        in_tagged = tty in tagged_set
+        has_tmux_evidence = in_tagged
+        exact_pane_match = False
+        explicit_session_match = False
+        sibling_pane_match = False
+        saw_target_tok = False
         wrong_session = False
-        for cmd_str in cmds:
-            ssh_argv, target_tok, cmd_has_tmux = _parse_local_ssh_detail(cmd_str)
-            if not ssh_argv:
+        for raw_cmd_str in cmds:
+            cmd_str = _restore_known_multiword_ssh_opts(raw_cmd_str, multiword_opts)
+            ssh_argv, target_tok, cmd_has_tmux, rem_cmd = _parse_local_ssh_detail_full(cmd_str)
+            if not ssh_argv or _ssh_is_non_session_helper(ssh_argv, rem_cmd):
                 continue
-            key = tuple(ssh_argv)
-            if key not in dest_cache:
-                dest_cache[key] = dest_resolver(ssh_argv)
-            if dest_cache[key] != host_dest:
+            cand_dest = _resolve_argv_cached(resolver, ssh_argv, cache)
+            if cand_dest is None:
+                continue
+            matching_profs = [p for p in profiles if cand_dest in p.allowed_dests]
+            if not matching_profs:
+                continue
+            (
+                has_nested,
+                has_ctr,
+                has_opaque,
+                uses_wsl,
+                distros,
+                users,
+                _,
+                _,
+                target_exact,
+                tmux_sockets,
+            ) = _inspect_remote_command(rem_cmd)
+            if has_ctr or has_nested or has_opaque:
+                wrong_session = True
+                continue
+            if not any(
+                _cmd_passes_fallback_profile(p, cand_dest, uses_wsl, distros, users, tmux_sockets, in_tagged)
+                for p in matching_profs
+            ):
+                wrong_session = True
                 continue
             matched_dest = True
             if cmd_has_tmux:
                 has_tmux_evidence = True
             if target_tok:
-                if target_tok == tmux_session or (row_pane and target_tok == row_pane):
-                    explicit_match = True
-                else:
+                saw_target_tok = True
+                t_kind = _classify_tmux_target(
+                    target_tok, tmux_session, row_pane, pane_to_sess, known_sessions,
+                    in_tagged=in_tagged, force_exact=target_exact,
+                )
+                if t_kind == "exact_pane":
+                    exact_pane_match = True
+                elif t_kind == "exact_session":
+                    explicit_session_match = True
+                elif t_kind == "sibling_pane":
+                    sibling_pane_match = True
+                elif t_kind == "ambig_prefix":
+                    if not in_tagged:
+                        wrong_session = True
+                elif t_kind == "conflict":
                     wrong_session = True
         if not matched_dest or not has_tmux_evidence or wrong_session:
             continue
         title = tty_titles.get(tty) or ""
-        if explicit_match or tty in tagged_set or sess_pat.search(title):
-            explicit_hits.append(tty)
+        if exact_pane_match:
+            pane_hits.append(tty)
+        elif explicit_session_match or in_tagged or (not saw_target_tok and sess_pat.search(title)):
+            session_hits.append(tty)
+        elif sibling_pane_match:
+            sibling_hits.append(tty)
         elif len(all_attached) == 1:
             implicit_hits.append(tty)
 
-    if len(explicit_hits) == 1:
-        return explicit_hits
-    if not explicit_hits and len(implicit_hits) == 1:
-        return implicit_hits
+    for tier in (pane_hits, session_hits, sibling_hits, implicit_hits):
+        if tier:
+            return tier if len(tier) == 1 else []
     return []
+
+
+_WSL_DISTRO_SNIPPET = (
+    'WSL_D=${WSL_DISTRO_NAME:-$(tmux show-environment -g WSL_DISTRO_NAME 2>/dev/null'
+    ' | sed -n "s/^WSL_DISTRO_NAME=//p" | head -n 1)}; [ -n "$WSL_D" ] && echo "$S wsl_distro $WSL_D"'
+)
+
+
+_MACHINE_ID_SNIPPET = (
+    '[ -s /etc/machine-id ] && echo "$S machine $( { sha256sum /etc/machine-id 2>/dev/null'
+    " || cksum /etc/machine-id 2>/dev/null; } | awk '{print $1}' )\""
+)
+
+
+def panes_only_script(screens=()):
+    """Lightweight WSL tmux pane + screen scan when a dedicated Linux host already scans WSL agents."""
+    fmt = SEP.join("#{%s}" % f for f in FIELDS)
+    lines = [
+        f"S={MARK}",
+        'echo "$S host $(hostname)"',
+        'echo "$S user $(id -un 2>/dev/null)"',
+        _WSL_DISTRO_SNIPPET,
+        _MACHINE_ID_SNIPPET,
+        'echo "$S tmux_socket $(tmux display-message -p \'#{socket_path}\' 2>/dev/null)"',
+        'echo "$S panes"',
+        f"tmux list-panes -a -F {shlex.quote(fmt)} 2>/dev/null",
+    ]
+    for pane in screens:
+        if PANE_RE.fullmatch(str(pane)):
+            lines.append(f'echo "$S screen {pane}"; tmux capture-pane -p -J -t {pane} 2>/dev/null'
+                         f" | awk 'NF' | tail -n {SCREEN_LINES}")
+    lines.append('echo "$S end"')
+    return "\n".join(lines) + "\n"
 
 
 def collect_script(models=(), screens=()):
@@ -752,6 +2779,10 @@ def collect_script(models=(), screens=()):
     fmt = SEP.join("#{%s}" % f for f in FIELDS)
     lines = [f"S={MARK}",
              'echo "$S host $(hostname)"',
+             'echo "$S user $(id -un 2>/dev/null)"',
+             _WSL_DISTRO_SNIPPET,
+             _MACHINE_ID_SNIPPET,
+             'echo "$S tmux_socket $(tmux display-message -p \'#{socket_path}\' 2>/dev/null)"',
              'echo "$S panes"', f"tmux list-panes -a -F {shlex.quote(fmt)} 2>/dev/null",
              # Agent detection needs only the first two words of each command line.
              'echo "$S ps"', "ps -A -o pid=,ppid=,pcpu=,rss=,comm=,args= 2>/dev/null | awk '{print $1,$2,$3,$4,$5,$6,$7}'",
@@ -780,7 +2811,7 @@ def collect_script(models=(), screens=()):
 def parse_output(text):
     """The script's output -> {"host", "panes", "ps", "claude", "codex", "codex_titles", "agy", "models", "screens", "bus", "bus_device", "has_bus", "win", "wsl", "complete"}.
     "win" and "wsl" come only from a Windows PC (windows_host.py)."""
-    out = {"host": "", "panes": [], "ps": {}, "claude": [], "codex": [], "codex_titles": {}, "agy": [],
+    out = {"host": "", "user": "", "wsl_distro": "", "machine": "", "tmux_socket": "", "panes": [], "ps": {}, "claude": [], "codex": [], "codex_titles": {}, "agy": [],
            "models": {}, "screens": {}, "bus": [], "bus_device": "", "has_bus": False, "win": {}, "wsl": "", "complete": False}
     section, body = None, []
 
@@ -872,6 +2903,14 @@ def parse_output(text):
             kind, _, args = line[len(MARK) + 1:].partition(" ")
             if kind == "host":
                 out["host"], section = args.strip(), None
+            elif kind == "user":
+                out["user"], section = args.strip(), None
+            elif kind == "wsl_distro":
+                out["wsl_distro"], section = args.strip(), None
+            elif kind == "machine":
+                out["machine"], section = args.strip(), None
+            elif kind == "tmux_socket":
+                out["tmux_socket"], section = args.strip(), None
             elif kind == "wsl":
                 out["wsl"], section = args.strip(), None
             elif kind == "bus_device":
@@ -1085,7 +3124,7 @@ def build_rows(parsed, now):
     return rows
 
 
-_SSH_ARG_FLAGS = set("bcDeFIiJLlmOopQRSWw")
+_SSH_ARG_FLAGS = set("BbcDeEFIiJLlmOopPQRSWw")
 _MUX_ERR_RE = re.compile(r"mux_client_|ControlSocket|Control socket|muxserver|master.*dead", re.IGNORECASE)
 _SOCK_ERR_RE = re.compile(r"Control socket connect\(([^)]+)\):")
 
@@ -1249,6 +3288,26 @@ class Host:
         self.connect = with_ssh_options(self.user_connect, self.share_connection)
         self._control_sock_cache = None
         self._ssh_dest_cache = None
+        self._ssh_dest_ts = 0.0
+        self._ssh_dest_for = None
+        self._ssh_dest_non_ssh = False
+        self._attach_dest_cache = None
+        self._attach_dest_ts = 0.0
+        self._attach_dest_for = None
+        self._attach_dest_resolved = False
+        self._attach_dest_row_dependent = False
+        self._dest_resolver_ref = None
+        self._dest_warm_ts = 0.0
+        self.pane_sessions: dict[str, set[str]] = {}
+        self.tmux_ts = 0.0
+        self.tmux_host = ""
+        self.tmux_user = ""
+        self.scanned_wsl_distro = ""
+        self.tmux_machine_id = ""
+        self.tmux_socket_path = ""
+        self.tmux_session_keys: dict[str, set[str]] = {}
+        self.tmux_active_keys: dict[str, set[str]] = {}
+        self._tracks_tmux_topology = False
         attach = cfg.get("attach")
         self.attach = attach if isinstance(attach, str) and attach else self.default_attach()
         self.terminal = _norm_terminal(cfg.get("terminal"), default=_norm_terminal(default_terminal))
@@ -1312,6 +3371,7 @@ class Host:
             tuple(self.trusted_tags) if self.trusted_tags is not None else None,
             tuple(sorted(self.configured_permissions)),
             getattr(self, "wsl", None),
+            getattr(self, "wsl_agents", True),
         )
 
     @property
@@ -1334,13 +3394,244 @@ class Host:
                 out.add(d)
         return out
 
-    def ssh_destination(self, dest_resolver=ssh_destination) -> tuple[str, str] | None:
-        if dest_resolver is ssh_destination and self._ssh_dest_cache is not None:
-            return self._ssh_dest_cache
-        res = dest_resolver(self.user_connect)
-        if dest_resolver is ssh_destination:
-            self._ssh_dest_cache = res
+    def known_pane_sessions(self) -> dict[str, str | None]:
+        """Map known `pane_id` (`'%2'`) -> unique `tmux_session` (`'main'`), or `None` when `%2`
+        appears in multiple linked/grouped sessions."""
+        with self.lock:
+            merged: dict[str, set[str]] = {}
+            for pid_s, vals in (self.pane_sessions or {}).items():
+                if isinstance(vals, set):
+                    merged[pid_s] = set(vals)
+                elif isinstance(vals, str) and vals:
+                    merged[pid_s] = {vals}
+            for r in (self.rows or {}).values():
+                if isinstance(r, dict) and r.get("pane") and r.get("tmux_session"):
+                    merged.setdefault(r["pane"], set()).add(r["tmux_session"])
+        return {
+            pid_s: (next(iter(snames)) if len(snames) == 1 else None)
+            for pid_s, snames in merged.items()
+            if snames
+        }
+
+    def fresh_tmux_topology(self, now=None) -> tuple[float, str, str, dict[str, set[str]], dict[str, set[str]]] | None:
+        """Non-blocking `(tmux_ts, tmux_host, tmux_machine_id, session_keys, active_keys)` when fresh, else None."""
+        now = time.time() if now is None else now
+        with self.lock:
+            max_age = max(3 * max(self.interval, self.current_interval), 30.0)
+            if not self.tmux_ts or now - self.ts > max_age or now - self.tmux_ts > max_age:
+                return None
+            return (
+                self.tmux_ts,
+                self.tmux_host,
+                self.tmux_machine_id,
+                {s: set(ks) for s, ks in self.tmux_session_keys.items()},
+                {s: set(ks) for s, ks in self.tmux_active_keys.items()},
+            )
+
+    def tmux_identity_for_pairing(self, now=None) -> tuple[bool, float, str, str, dict[str, set[str]], dict[str, set[str]]] | None:
+        """Return `(is_fresh, tmux_ts, tmux_host, tmux_machine_id, session_keys, active_keys)` when
+        fresh or still within the 60 s WSL pane-retention window (`LINUX_KEEP_S`), else None."""
+        fresh = self.fresh_tmux_topology(now)
+        if fresh is not None:
+            return (True, *fresh)
+        now = time.time() if now is None else now
+        with self.lock:
+            max_age = max(3 * max(self.interval, self.current_interval), 30.0)
+            keep_age = max(max_age, 60.0)
+            if not self.tmux_ts or now - self.ts > max_age or now - self.tmux_ts > keep_age:
+                return None
+            return (
+                False,
+                self.tmux_ts,
+                self.tmux_host,
+                self.tmux_machine_id,
+                {s: set(ks) for s, ks in self.tmux_session_keys.items()},
+                {},
+            )
+
+    def cached_ssh_destinations(self) -> set[tuple]:
+        """Non-blocking snapshot of already-cached SSH destinations (zero subprocesses)."""
+        with self.lock:
+            return {d for d in (self._ssh_dest_cache, self._attach_dest_cache) if d is not None}
+
+    def configured_ssh_endpoints(self, tmux_session: str = "") -> set[tuple]:
+        """Non-blocking normalized `(host, port[, proxy])` endpoints from `user_connect` and `attach` (zero subprocesses)."""
+        out: set[tuple] = set()
+        primary = _ssh_argv_target_endpoint(self.user_connect)
+        if primary:
+            out.add(primary)
+        att_argv, is_static = self._static_or_row_attach_argv(row=None)
+        if is_static:
+            att_ep = _ssh_argv_target_endpoint(att_argv)
+            if att_ep:
+                out.add(att_ep)
+            return out
+        probes = _session_row_probes(self, tmux_session=tmux_session)
+        if probes:
+            for rp in probes:
+                r_argv, _ = self._static_or_row_attach_argv(row=rp)
+                r_ep = _ssh_argv_target_endpoint(r_argv)
+                if r_ep:
+                    out.add(r_ep)
+            return out
+        if tmux_session:
+            cmd_a = self.attach_command({"pane": "%1", "window": "1", "tmux_session": tmux_session})
+            cmd_b = self.attach_command({"pane": "%2", "window": "2", "tmux_session": tmux_session})
+            argv_a, _, _, rem_a = _parse_local_ssh_detail_full(cmd_a or "")
+            argv_b, _, _, rem_b = _parse_local_ssh_detail_full(cmd_b or "")
+            if argv_a and argv_a == argv_b and not _has_nested_remote_transport(rem_a) and not _has_nested_remote_transport(rem_b):
+                s_ep = _ssh_argv_target_endpoint(argv_a)
+                if s_ep:
+                    out.add(s_ep)
+        return out
+
+    def _sync_dest_resolver_cache_locked(self, resolver) -> None:
+        cur_conn = tuple(self.user_connect or ())
+        cur_att = self.attach
+        if (
+            resolver is ssh_destination
+            and self._dest_resolver_ref is not ssh_destination
+        ):
+            self._ssh_dest_cache = None
+            self._ssh_dest_ts = 0.0
+            self._ssh_dest_for = cur_conn
+            self._ssh_dest_non_ssh = False
+            self._attach_dest_cache = None
+            self._attach_dest_ts = 0.0
+            self._attach_dest_for = cur_att
+            self._attach_dest_resolved = False
+            self._attach_dest_row_dependent = False
+            self._dest_resolver_ref = ssh_destination
+            return
+        if self._ssh_dest_for != cur_conn:
+            self._ssh_dest_cache = None
+            self._ssh_dest_ts = 0.0
+            self._ssh_dest_non_ssh = False
+            self._ssh_dest_for = cur_conn
+        if self._attach_dest_for != cur_att:
+            self._attach_dest_cache = None
+            self._attach_dest_ts = 0.0
+            self._attach_dest_resolved = False
+            self._attach_dest_row_dependent = False
+            self._attach_dest_for = cur_att
+
+    def _static_or_row_attach_argv(self, row: dict | None = None) -> tuple[list[str] | None, bool]:
+        """Return `(ssh_argv, is_row_independent)` for `self.attach` (rejecting nested remote `ssh` hops)."""
+        if not (isinstance(self.attach, str) and self.attach.strip()):
+            return None, True
+        cmd_a = self.attach_command({"pane": "%1", "window": "1", "tmux_session": "__ah_probe_a__"})
+        cmd_b = self.attach_command({"pane": "%2", "window": "2", "tmux_session": "__ah_probe_b__"})
+        argv_a, _, _, rem_a = _parse_local_ssh_detail_full(cmd_a or "")
+        argv_b, _, _, rem_b = _parse_local_ssh_detail_full(cmd_b or "")
+        if _has_nested_remote_transport(rem_a) or _has_nested_remote_transport(rem_b):
+            return None, True
+        if argv_a == argv_b:
+            return argv_a, True
+        if isinstance(row, dict) and row.get("pane"):
+            cmd_row = self.attach_command(row)
+            argv_row, _, _, rem_row = _parse_local_ssh_detail_full(cmd_row or "")
+            if _has_nested_remote_transport(rem_row):
+                return None, False
+            return argv_row, False
+        return None, False
+
+    def ssh_destination(self, dest_resolver=None, *, dest_cache: dict | None = None) -> tuple | None:
+        resolver = ssh_destination if dest_resolver is None else dest_resolver
+        prog = Path(self.user_connect[0]).name.lower() if self.user_connect else ""
+        now_mono = time.monotonic()
+        with self.lock:
+            self._sync_dest_resolver_cache_locked(resolver)
+            if resolver is ssh_destination:
+                if self._ssh_dest_cache is not None and (
+                    self._ssh_dest_ts == 0.0 or now_mono - self._ssh_dest_ts < TRUST_EVERY_S
+                ):
+                    return self._ssh_dest_cache
+                if self._ssh_dest_non_ssh:
+                    return None
+                if prog not in ("ssh", "tailscale"):
+                    self._ssh_dest_non_ssh = True
+                    return None
+        res = _resolve_argv_cached(resolver, self.user_connect, dest_cache)
+        if resolver is ssh_destination and res is not None:
+            now_done = time.monotonic()
+            with self.lock:
+                if self._dest_resolver_ref is resolver:
+                    self._ssh_dest_cache = res
+                    self._ssh_dest_ts = now_done
         return res
+
+    def ssh_destinations(self, dest_resolver=None, row: dict | None = None, *, dest_cache: dict | None = None) -> set[tuple]:
+        """Resolved SSH destinations for `user_connect` and any custom `attach` SSH route."""
+        resolver = ssh_destination if dest_resolver is None else dest_resolver
+        out = set()
+        primary = self.ssh_destination(dest_resolver=resolver, dest_cache=dest_cache)
+        if primary:
+            out.add(primary)
+        att_dest = None
+        use_cached = False
+        now_mono = time.monotonic()
+        with self.lock:
+            self._sync_dest_resolver_cache_locked(resolver)
+            if (
+                resolver is ssh_destination
+                and self._attach_dest_resolved
+                and (not self._attach_dest_row_dependent or row is None)
+                and (self._attach_dest_ts == 0.0 or now_mono - self._attach_dest_ts < TRUST_EVERY_S)
+            ):
+                att_dest = self._attach_dest_cache
+                use_cached = True
+        if not use_cached:
+            att_argv, is_static = self._static_or_row_attach_argv(row=row)
+            now_done = time.monotonic()
+            if not is_static:
+                if resolver is ssh_destination:
+                    with self.lock:
+                        if self._dest_resolver_ref is resolver:
+                            self._attach_dest_cache = None
+                            self._attach_dest_ts = now_done
+                            self._attach_dest_row_dependent = True
+                            self._attach_dest_resolved = True
+                if att_argv is not None:
+                    att_dest = _resolve_argv_cached(resolver, att_argv, dest_cache)
+            elif att_argv is None:
+                if resolver is ssh_destination:
+                    with self.lock:
+                        if self._dest_resolver_ref is resolver:
+                            self._attach_dest_cache = None
+                            self._attach_dest_ts = now_done
+                            self._attach_dest_row_dependent = False
+                            self._attach_dest_resolved = True
+            else:
+                att_dest = _resolve_argv_cached(resolver, att_argv, dest_cache)
+                if resolver is ssh_destination and att_dest is not None:
+                    with self.lock:
+                        if self._dest_resolver_ref is resolver:
+                            self._attach_dest_cache = att_dest
+                            self._attach_dest_ts = now_done
+                            self._attach_dest_row_dependent = False
+                            self._attach_dest_resolved = True
+        if att_dest:
+            out.add(att_dest)
+        return out
+
+    def warm_ssh_destinations(self) -> None:
+        """Resolve and cache SSH destinations on the background scan thread with a 60 s refresh TTL."""
+        now = time.monotonic()
+        with self.lock:
+            self._sync_dest_resolver_cache_locked(ssh_destination)
+            primary_fresh = (
+                self._ssh_dest_cache is not None
+                and (self._ssh_dest_ts == 0.0 or now - self._ssh_dest_ts < TRUST_EVERY_S)
+            ) or self._ssh_dest_non_ssh
+            attach_fresh = self._attach_dest_resolved and (
+                self._attach_dest_ts == 0.0 or now - self._attach_dest_ts < TRUST_EVERY_S
+            )
+            if primary_fresh and attach_fresh:
+                return
+            if self._dest_warm_ts and now - self._dest_warm_ts < TRUST_EVERY_S:
+                return
+            self._dest_warm_ts = now
+        self.ssh_destinations()
 
     def touch(self, now=None):
         """Record recent panel interaction (peek, select, look, action) and snap back to `self.interval`."""
@@ -1547,13 +3838,44 @@ class Host:
             return None, "host stopped"
         return self._exec_remote(["sh -c " + shlex.quote(script)], timeout=timeout)
 
+    def _set_tmux_topology_locked(self, parsed: dict | None, tmux_ts: float) -> None:
+        """Populate cached tmux server identity, pane-to-session map, and active keys under `self.lock`."""
+        src = parsed if isinstance(parsed, dict) else {}
+        panes_map: dict[str, set[str]] = {}
+        sess_keys: dict[str, set[str]] = {}
+        active_keys: dict[str, set[str]] = {}
+        for p in (src.get("panes") or ()):
+            if not isinstance(p, dict):
+                continue
+            pid_s, sname = p.get("pane_id"), p.get("session_name")
+            if pid_s and sname:
+                panes_map.setdefault(pid_s, set()).add(sname)
+                tkey = tmux_key(p.get("pid"), pid_s)
+                if tkey:
+                    sess_keys.setdefault(sname, set()).add(tkey)
+                    if (p.get("pane_active") == "1" and p.get("window_active") == "1"
+                            and p.get("session_attached") not in ("", "0")):
+                        active_keys.setdefault(sname, set()).add(tkey)
+        self.pane_sessions = panes_map
+        self.tmux_ts = float(tmux_ts) if parsed is not None else 0.0
+        self.tmux_host = (src.get("host") or "").strip().lower()
+        self.tmux_user = (src.get("user") or "").strip()
+        self.scanned_wsl_distro = (src.get("wsl_distro") or "").strip().lower()
+        self.tmux_machine_id = (src.get("machine") or "").strip().lower()
+        self.tmux_socket_path = (src.get("tmux_socket") or "").strip()
+        self.tmux_session_keys = sess_keys
+        self.tmux_active_keys = active_keys
+        self._tracks_tmux_topology = True
+
     def collect(self, models, screens, now):
         """Read the host once: (rows, or None without a full answer; models; exit code; output)."""
+        tmux_query_ts = float(now)
         code, out = self.run(collect_script(models, screens))
         parsed = parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
             return None, {}, code, out
         with self.lock:
+            self._set_tmux_topology_locked(parsed, tmux_query_ts)
             self.has_bus, self.nodes = parsed["has_bus"], list(parsed["bus"])
             if parsed.get("bus_device"):
                 self.bus_device = parsed["bus_device"]
@@ -1690,6 +4012,7 @@ class Host:
         fails = 0
         while not self.stopped.is_set():
             try:
+                self.warm_ssh_destinations()
                 with self.lock:
                     trust_ts = self.trust_ts
                 if time.time() - trust_ts > TRUST_EVERY_S:
@@ -1816,6 +4139,9 @@ def load_hosts(config, log=None, start=False):
         windows = cfg.get("os") == "windows"
         if windows and not windows_host.valid_wsl(cfg.get("wsl")):
             say("remote_skip", why="bad wsl name", name=name)
+            continue
+        if "wsl_agents" in cfg and not isinstance(cfg["wsl_agents"], bool):
+            say("remote_skip", why="bad wsl_agents value", name=name)
             continue
         names.add(name)
         kind = windows_host.WindowsHost if windows else Host

@@ -183,6 +183,7 @@ Agents that run in tmux on another machine (for example a GPU server) can show i
 
 **What runs on the host:** every `interval_s` seconds, the daemon runs one read-only shell script through `connect`. `./run.sh remote script` prints it. It only reads:
 
+- Host and tmux server identity: `hostname`, login user name (`id -un`), `WSL_DISTRO_NAME` when set, a SHA-256 (or `cksum`) digest of `/etc/machine-id`, and the tmux socket path.
 - `tmux list-panes`: the panes, their windows and titles.
 - `ps`: which panes run `claude`, `codex` or `agy`, and their CPU and memory. Only the first two words of each command line are sent.
 - `~/.claude/sessions/*.json`: Claude Code's own status file of each running session (busy, idle or waiting; folder; tmux pane).
@@ -253,7 +254,7 @@ The Claude Code sessions of a Windows PC can show too, in tmux inside WSL or not
 
 3. Test it: `./run.sh remote check office`. Then restart the daemon.
 
-Every `interval_s` seconds (default 10 here), the daemon runs one read-only PowerShell script on the PC. `./run.sh remote script office` prints it. It reads Claude's status files and the process list, and sends only the Claude rows. If the WSL system runs, the script for Linux hosts then runs in it. The scan never starts WSL, because Windows programs in a WSL that was started over ssh have no desktop.
+Every `interval_s` seconds (default 10 here), the daemon runs one read-only PowerShell script on the PC. `./run.sh remote script office` prints it. It reads Claude's status files and the process list, and sends only the Claude rows. If the WSL system runs, the script for Linux hosts then runs in it. If you also add that WSL system as its own Linux host entry (for example over its own SSH port), set `"wsl_agents": false` on the Windows entry so it reads only WSL's tmux panes for Windows sessions without duplicating WSL's own agents or `agent-bus` nodes. The scan never starts WSL, because Windows programs in a WSL that was started over ssh have no desktop.
 
 **Preview and click need tmux.** WSL cannot see which Windows program runs in a tmux pane, so the shell in the pane must name it. Save this in WSL as `~/.local/bin/win-pwsh`, and make it executable:
 

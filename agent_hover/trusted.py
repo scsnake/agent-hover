@@ -383,6 +383,8 @@ def _is_windows_scope(host, req: dict | None = None, row: dict | None = None) ->
     """True when `host` is a `WindowsHost` and the target session/node lives in Windows (`win-*` / Windows `bus.db`)."""
     if not callable(getattr(host, "change_windows_bus", None)):
         return False
+    if getattr(host, "wsl_agents", True) is False:
+        return True
     if isinstance(row, dict):
         if row.get("win_native") is True or ((row.get("bus") or {}).get("scope") == "windows"):
             return True

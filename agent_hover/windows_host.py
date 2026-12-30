@@ -3,13 +3,17 @@
 config.json, next to the tmux hosts of remote.py:
   {"name": "office", "os": "windows", "connect": ["ssh", "office"],
    "wsl": "Ubuntu-24.04",              # the WSL system with tmux; leave it out without WSL
+   "wsl_agents": true,                 # false: scan WSL only for tmux panes (when a separate Linux host scans WSL)
    "interval_s": 10}
 
 Read-only, nothing to install. Each interval runs one PowerShell script on the PC (through
 "connect", script on stdin) that reads Claude Code's own status files (~/.claude/sessions) and
 the process list. A session outside tmux gets a row with its state, but no preview and no click.
 If the WSL system already runs, the same script as for a Linux host (remote.collect_script) then
-runs in it: agents that run in WSL itself get their rows from there. The scan never starts WSL: WSL
+runs in it: agents that run in WSL itself get their rows from there. Set `"wsl_agents": false`
+only when you also add that WSL system as its own Linux host entry (for example over its own sshd
+port): the Windows scan then reads only WSL's tmux panes for Windows sessions, while the Linux
+host entry shows the agents and agent-bus nodes that run inside WSL. The scan never starts WSL: WSL
 belongs to the Windows logon session that starts it, and over ssh that session has no desktop.
 
 A Windows program in a WSL tmux pane is not in WSL's process list. So the shell in the pane says
@@ -55,26 +59,47 @@ POWERSHELL = (
 
 
 def wsl_reader_script(read_s=READ_S):
-    """POSIX sh script run inside WSL: reads stdin lines up to END_LINE within `read_s` seconds
+    """POSIX sh command run inside WSL: reads stdin lines up to END_LINE within `read_s` seconds
     (never waiting for Win32-OpenSSH stdin EOF) and executes the script with stdin on /dev/null.
-    Contains no `"` and no `%` so Windows cmd.exe passes `"..."` to `wsl.exe` unchanged."""
-    py = (
-        "import signal,sys\n"
-        f"signal.signal(signal.SIGALRM,lambda *_:sys.exit(3))\n"
-        f"signal.alarm({read_s})\n"
-        "b=[]\n"
-        "for l in sys.stdin:\n"
-        " if l.rstrip()==sys.argv[1]:sys.stdout.write(str().join(b));sys.exit(0)\n"
+    Single line with no `"`, `%`, `$`, backticks, or newlines: `cmd.exe` passes `"..."` unchanged,
+    and `wsl.exe`'s double-quoted `$SHELL -c "..."` wrapper performs zero early expansion.
+    Falls back to a zero-`$` `timeout + awk + sed + sh /dev/fd/3` pipeline when `python3` is absent."""
+    py_src = (
+        "import os,signal,sys\n"
+        "def _t(*_):\n"
+        f" sys.stderr.write('agent-hover: no end line in {read_s} s\\n');sys.stderr.flush();os._exit(3)\n"
+        f"signal.signal(signal.SIGALRM,_t);signal.alarm({read_s});b=[]\n"
+        "while 1:\n"
+        " l=sys.stdin.readline()\n"
+        " if not l:_t()\n"
+        " if l.rstrip('\\r\\n')==sys.argv[2]:break\n"
         " b.append(l)\n"
-        "sys.exit(3)"
+        "signal.alarm(0);signal.signal(signal.SIGALRM,signal.SIG_DFL);signal.signal(signal.SIGPIPE,signal.SIG_DFL)\n"
+        "d=os.open('/dev/null',os.O_RDONLY);os.dup2(d,0)\n"
+        "if d>2:os.close(d)\n"
+        "os.execv('/bin/sh',['/bin/sh','-c',''.join(b)])"
+    )
+    py_b64 = base64.b64encode(py_src.encode("ascii")).decode("ascii")
+    max_end_len = len(END_LINE) + 1  # exact END_LINE or END_LINE + '\r'
+    awk_prog = (
+        f"'/^#agent-hover-ok/{{exit 3}} "
+        f"/^{END_LINE}/ && length <= {max_end_len} && !/^{END_LINE}[^\\015]/ {{ok=1; exit}} "
+        "{print} END{exit !ok}'"
+    )
+    no_py = (
+        "{ if { if awk -W version </dev/null 2>&1 | grep -qi mawk; then "
+        f"timeout {read_s} awk -W interactive {awk_prog}; "
+        f"else timeout {read_s} awk {awk_prog}; fi; }}; "
+        "then echo '#agent-hover-ok'; else echo '#agent-hover-eof'; fi; } "
+        "| sed -n "
+        "-e '/^#agent-hover-ok/{' -e g -e 's/^\\n//' -e p -e q -e '}' "
+        f"-e '/^#agent-hover-eof/{{' -e 's/.*/echo agent-hover: no end line in {read_s} s >\\&2; exit 3/' -e p -e q -e '}}' "
+        "-e H | sh /dev/fd/3 3<&0 </dev/null"
     )
     return (
-        "if command -v timeout >/dev/null 2>&1; then "
-        f"b=$(timeout {read_s} awk '/^{END_LINE}\\015?$/{{ok=1;exit}} {{print}} END{{exit !ok}}'); "
-        "else "
-        f"b=$(python3 -I -c '{py}' '{END_LINE}'); "
-        f"fi || {{ echo 'agent-hover: no end line in {read_s} s' >&2; exit 3; }}; "
-        "IFS=; set -f; exec sh -c $b </dev/null"
+        "if command -v python3 >/dev/null 2>&1; then "
+        f"exec python3 -I -c 'import base64,sys;exec(base64.b64decode(sys.argv[1]))' {py_b64} '{END_LINE}'; "
+        f"fi; {no_py}"
     )
 
 
@@ -335,11 +360,11 @@ def _codex_tail_cwd(tail: str) -> str:
     return ""
 
 
-def build_rows(parsed, linux, now, cpu=None, prev_rows=None):
+def build_rows(parsed, linux, now, cpu=None, prev_rows=None, *, include_linux_rows=True):
     """key -> row, like remote.build_rows. parsed: the PowerShell scan; linux: the parsed scan of
     the WSL system or None; cpu: pid -> % CPU. A session in a tmux pane has that pane's key, any
     other one 'win-<pid>' / 'win-codex-<pid>' / 'win-agy-<pid>' and no pane."""
-    rows = remote.build_rows(linux, now) if linux else {}
+    rows = remote.build_rows(linux, now) if (linux and include_linux_rows) else {}
     panes = {remote.tmux_key(p["pid"], p["pane_id"]): p for p in linux["panes"]} if linux else {}
     wsl_host = linux["host"].split(".")[0] if linux else ""
 
@@ -495,12 +520,17 @@ class WindowsHost(remote.Host):
     def __init__(self, cfg, log=None, default_terminal="auto", default_trust=False,
                  default_idle_interval=None, default_trusted_tags=None, default_permissions=None):
         self.wsl = cfg.get("wsl")
+        raw_wsl_agents = cfg.get("wsl_agents", True)
+        if not isinstance(raw_wsl_agents, bool):
+            raise TypeError('"wsl_agents" must be a boolean')
+        self.wsl_agents = raw_wsl_agents
         super().__init__({"interval_s": INTERVAL_S, **cfg}, log=log, default_terminal=default_terminal,
                          default_trust=default_trust, default_idle_interval=default_idle_interval,
                          default_trusted_tags=default_trusted_tags, default_permissions=default_permissions)
         self.wsl_running = False
         self.wsl_bus_device = None
         self.linux, self.linux_ts = None, 0.0  # the last good scan in WSL
+        self.wsl_tmux_ts = 0.0  # timestamp when the WSL pane scan actually started
         self.cpu_ms = {}  # pid -> (time, CPU ms used so far) of the last scan
 
     def default_attach(self):
@@ -513,7 +543,11 @@ class WindowsHost(remote.Host):
         return shlex.join(self.user_connect[:-1] + ["-t", self.user_connect[-1]]) + " " + shlex.quote(inner)
 
     def script(self):
-        return collect_script(self.wsl)
+        ps = collect_script(self.wsl)
+        if not self.wsl:
+            return ps
+        wsl_sh = remote.collect_script() if self.wsl_agents else remote.panes_only_script()
+        return ps + f"\n# --- WSL ({self.wsl}, wsl_agents={str(self.wsl_agents).lower()}) ---\n" + wsl_sh
 
     def _pipe(self, command, script, timeout):
         """(exit code, output) of a command on the PC with the script on its stdin; code None on a timeout."""
@@ -588,7 +622,7 @@ class WindowsHost(remote.Host):
         Never falls back to the Windows `bus.db` identity when querying WSL (`scope == 'wsl'` or default
         on a WSL-configured host): Windows and WSL have separate `bus.db` stores.
         """
-        want_wsl = scope == "wsl" or (scope != "windows" and bool(self.wsl))
+        want_wsl = scope == "wsl" or (scope != "windows" and bool(self.wsl) and self.wsl_agents)
         if want_wsl:
             if not (self.wsl and self.wsl_running):
                 return "local", False
@@ -622,6 +656,7 @@ class WindowsHost(remote.Host):
         return "local", False
 
     def collect(self, models, screens, now, *, require_fresh_wsl=False, update_caches=True, include_nodes=False):
+        t0_mono = time.monotonic()
         code, out = self._pipe(POWERSHELL, collect_script(self.wsl, models), 30.0)
         parsed = remote.parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
@@ -634,18 +669,22 @@ class WindowsHost(remote.Host):
         wsl_fresh = False
         wsl_code, wsl_text = 0, ""
         if wsl_is_running:
-            wsl_code, wsl_text = self.run(remote.collect_script(models, screens), _wsl_verified=True)
+            wsl_query_ts = float(now) + (time.monotonic() - t0_mono)
+            wsl_script = remote.collect_script(models, screens) if self.wsl_agents else remote.panes_only_script(screens)
+            wsl_code, wsl_text = self.run(wsl_script, _wsl_verified=True)
             linux = remote.parse_output(wsl_text) if wsl_code == 0 else None
             if linux and linux["complete"]:
                 fresh_linux = linux
                 if update_caches:
-                    self.linux, self.linux_ts = linux, now
-                found = {**found, **linux["models"]}
+                    self.linux, self.linux_ts, self.wsl_tmux_ts = linux, now, wsl_query_ts
+                if self.wsl_agents:
+                    found = {**found, **linux["models"]}
                 wsl_fresh = True
             elif require_fresh_wsl:
                 return (None, [], {}, wsl_code, wsl_text) if include_nodes else (None, {}, wsl_code, wsl_text)
         if update_caches and (not wsl_is_running or now - self.linux_ts > LINUX_KEEP_S):
             self.linux = None
+            self.wsl_tmux_ts = 0.0
         if require_fresh_wsl:
             active_linux = fresh_linux if wsl_fresh else None
         elif update_caches:
@@ -666,17 +705,22 @@ class WindowsHost(remote.Host):
         if update_caches:
             with self.lock:
                 self.cpu_ms = used
-        rows = build_rows(parsed, active_linux, now, cpu, prev_rows=prev_rows)
+        rows = build_rows(parsed, active_linux, now, cpu, prev_rows=prev_rows, include_linux_rows=self.wsl_agents)
         found = {**parsed.get("models", {}), **found}
         win_nodes = [{**n, "scope": "windows"} for n in parsed["bus"]]
-        linux_nodes = [{**n, "scope": "wsl"} for n in ((active_linux or {}).get("bus") or [])]
+        linux_nodes = [{**n, "scope": "wsl"} for n in ((active_linux or {}).get("bus") or [])] if self.wsl_agents else []
         combined_nodes = win_nodes + linux_nodes
         if update_caches:
             with self.lock:
-                self.has_bus = bool(parsed["has_bus"] or (active_linux and active_linux.get("has_bus")) or combined_nodes)
+                self._set_tmux_topology_locked(active_linux, self.wsl_tmux_ts)
+                self.has_bus = bool(
+                    parsed["has_bus"]
+                    or (self.wsl_agents and active_linux and active_linux.get("has_bus"))
+                    or combined_nodes
+                )
                 if parsed.get("bus_device"):
                     self.bus_device = parsed["bus_device"]
-                self.wsl_bus_device = (active_linux or {}).get("bus_device") or None
+                self.wsl_bus_device = ((active_linux or {}).get("bus_device") or None) if self.wsl_agents else None
                 self.nodes = combined_nodes
         return (rows, combined_nodes, found, 0, out) if include_nodes else (rows, found, 0, out)
 
