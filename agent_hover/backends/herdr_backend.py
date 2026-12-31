@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -63,6 +64,11 @@ _HERDR_NON_CLIENT_SUBCMDS = frozenset({
 })
 _HERDR_ONE_SHOT_FLAGS = frozenset({"--version", "-v", "--help", "-h", "--skill", "--default-config"})
 _HERDR_VALUE_FLAGS = frozenset({"--session", "--remote", "--machine", "--remote-keybindings"})
+_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_HD_SSH_PASSTHROUGH_FLAGS = frozenset({
+    "-t", "-tt", "-T", "-x", "-X", "-A", "-a", "-v", "-q", "-4", "-6", "-C", "--allow-nested",
+})
+_HD_SSH_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@=-]+$")
 
 
 def _split_cmdline(cmdline: str | None) -> list[str]:
@@ -74,21 +80,116 @@ def _split_cmdline(cmdline: str | None) -> list[str]:
         return cmdline.split()
 
 
+def _unwrap_cmd_words(cmdline: str | None, *, allow_shell: bool = False) -> tuple[str, list[str]] | None:
+    """Strip leading env assignments, `env`/`nohup`/`command`/`exec`, and optional shell interpreter."""
+    words = _split_cmdline(cmdline)
+    idx = 0
+    n = len(words)
+    while idx < n:
+        tok = words[idx]
+        if "=" in tok and not tok.startswith("-"):
+            idx += 1
+            continue
+        base = tok.rsplit("/", 1)[-1]
+        low = base.lower()
+        if low == "env":
+            idx += 1
+            while idx < n:
+                etok = words[idx]
+                if etok == "--":
+                    idx += 1
+                    break
+                if etok in _ENV_VALUE_FLAGS:
+                    idx += 2
+                    continue
+                if etok.startswith("-") or "=" in etok:
+                    idx += 1
+                    continue
+                break
+            continue
+        if low == "nohup":
+            idx += 1
+            continue
+        if low == "command":
+            idx += 1
+            while idx < n and words[idx].startswith("-") and words[idx] not in ("-v", "-V"):
+                if words[idx] == "--":
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if low == "exec":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] == "--":
+                    idx += 1
+                    break
+                if words[idx] == "-a":
+                    idx += 2
+                    continue
+                idx += 1
+            continue
+        if allow_shell and base.lstrip("-") in wezterm_cli.SHELL_NAMES:
+            if idx + 1 < n and not words[idx + 1].startswith("-"):
+                idx += 1
+                continue
+        return low, words[idx + 1:]
+    return None
+
+
 def _herdr_argv_tail(cmdline: str | None) -> list[str] | None:
     """Return arguments after the `herdr` executable in `cmdline`, or None if `cmdline` is not `herdr`."""
-    words = _split_cmdline(cmdline)
-    for idx, tok in enumerate(words):
-        if "=" in tok and idx == 0:
-            continue
-        base = tok.rsplit("/", 1)[-1].lower()
-        if base in ("env", "nohup", "command", "exec"):
-            continue
-        if base.startswith("-") and idx > 0:
-            continue
-        if base in HERDR_CLIENT_NAMES or base.startswith("herdr-"):
-            return words[idx + 1:]
+    unwrapped = _unwrap_cmd_words(cmdline, allow_shell=False)
+    if unwrapped is None:
         return None
+    base, tail = unwrapped
+    if base in HERDR_CLIENT_NAMES or base.startswith("herdr-"):
+        return tail
     return None
+
+
+def _hd_ssh_argv_tail(cmdline: str | None) -> list[str] | None:
+    """Return arguments after the `hd-ssh` wrapper script in `cmdline`, or None if not `hd-ssh`."""
+    unwrapped = _unwrap_cmd_words(cmdline, allow_shell=True)
+    if unwrapped is None:
+        return None
+    base, tail = unwrapped
+    if base in ("hd-ssh", "hd-ssh.sh"):
+        return tail
+    return None
+
+
+def _is_hd_ssh_invocation(cmdline: str | None) -> bool:
+    """True when `cmdline` is any `hd-ssh` wrapper invocation (Herdr, `--shell`, or `--cmd`)."""
+    return _hd_ssh_argv_tail(cmdline) is not None
+
+
+def _remote_target_matches(
+    rem_target: str,
+    rem_session: str,
+    target: str | None,
+    session: str | None,
+) -> bool:
+    if session is not None:
+        want_sess = (session.strip() or "default")
+        if rem_session != want_sess:
+            return False
+    if target is None:
+        return True
+    want_raw = target.strip()
+    got_raw = rem_target.strip()
+    want_user, want_at, want_host = want_raw.rpartition("@")
+    got_user, got_at, got_host = got_raw.rpartition("@")
+    if want_host.lower() != got_host.lower():
+        return False
+    if want_at and got_at:
+        return want_user == got_user
+    if want_at and not got_at:
+        return want_user == (os.environ.get("USER") or "")
+    if got_at and not want_at:
+        local_user = os.environ.get("USER") or ""
+        return bool(local_user) and got_user == local_user
+    return True
 
 
 def is_remote_herdr_client_cmdline(
@@ -132,26 +233,58 @@ def is_remote_herdr_client_cmdline(
         i += 1
     if not rem_target:
         return False
-    if session is not None:
-        want_sess = (session.strip() or "default")
-        if rem_session != want_sess:
-            return False
-    if target is None:
-        return True
-    want_raw = target.strip()
-    got_raw = rem_target.strip()
-    want_user, want_at, want_host = want_raw.rpartition("@")
-    got_user, got_at, got_host = got_raw.rpartition("@")
-    if want_host.lower() != got_host.lower():
+    return _remote_target_matches(rem_target, rem_session, target, session)
+
+
+def is_hd_ssh_client_cmdline(
+    cmdline: str | None,
+    target: str | None = None,
+    session: str | None = None,
+) -> bool:
+    """True when `cmdline` is an `hd-ssh <target> [session]` wrapper in Herdr attach mode."""
+    tail = _hd_ssh_argv_tail(cmdline)
+    if not tail:
         return False
-    if want_at and got_at:
-        return want_user == got_user
-    if want_at and not got_at:
-        return want_user == (os.environ.get("USER") or "")
-    if got_at and not want_at:
-        local_user = os.environ.get("USER") or ""
-        return bool(local_user) and got_user == local_user
-    return True
+    i = 0
+    n = len(tail)
+    while i < n and tail[i].startswith("-"):
+        tok = tail[i]
+        if tok in ("-h", "--help"):
+            return False
+        if tok in _HD_SSH_PASSTHROUGH_FLAGS:
+            i += 1
+            continue
+        if tok == "--remote-keybindings":
+            if i + 1 >= n:
+                return False
+            i += 2
+            continue
+        if tok.startswith("--remote-keybindings="):
+            i += 1
+            continue
+        return False
+    if i >= n:
+        return False
+    rem_target = tail[i].strip()
+    if not rem_target:
+        return False
+    rest = tail[i + 1:]
+    if not rest:
+        rem_session = "default"
+    elif rest[0] in ("--shell", "--no-herdr", "--no-tmux", "--cmd"):
+        return False
+    elif rest[0] == "--session":
+        if len(rest) != 2:
+            return False
+        sess_arg = rest[1].strip()
+        if sess_arg.startswith("-"):
+            return False
+        rem_session = sess_arg or "default"
+    elif len(rest) == 1 and not rest[0].startswith("-") and _HD_SSH_SESSION_RE.fullmatch(rest[0]):
+        rem_session = rest[0]
+    else:
+        return False
+    return _remote_target_matches(rem_target, rem_session, target, session)
 
 
 def _herdr_client_session_name(job_name: str | None, cmdline: str | None = None) -> str | None:

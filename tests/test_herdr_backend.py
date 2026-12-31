@@ -20,6 +20,7 @@ from agent_hover.backends.herdr_backend import (
     HerdrBackend,
     HybridBackend,
     _is_herdr_client_job,
+    is_hd_ssh_client_cmdline,
     is_remote_herdr_client_cmdline,
 )
 
@@ -785,6 +786,317 @@ def test_round1_regressions_session_reuse_server_labels_and_remote_safety(monkey
         "remote": {"trusted": True, "hosts": [{"name": "cthgpu", "type": "herdr", "connect": ["ssh", "-p", "2222", "cthgpu"]}]}
     }, log=lambda *a, **k: None)
     assert h_port.check_trust() is False
+
+
+def test_iterm2_hd_ssh_herdr_client_reuse_reconnect_sleep_and_focus_tag(monkeypatch):
+    # 1. Command-line helpers (`env -u ... herdr --remote` and `hd-ssh` wrapper variants):
+    assert is_remote_herdr_client_cmdline(
+        "env -u HERDR_ENV -u HERDR_PANE herdr --remote cthgpu", target="cthgpu", session="default",
+    )
+    assert is_hd_ssh_client_cmdline("/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu", target="cthgpu", session="default")
+    assert is_hd_ssh_client_cmdline(
+        "hd-ssh --allow-nested -x --remote-keybindings local cthgpu dev", target="cthgpu", session="dev",
+    )
+    assert is_hd_ssh_client_cmdline("hd-ssh cthgpu --session dev", target="cthgpu", session="dev")
+    assert not is_hd_ssh_client_cmdline("hd-ssh cthgpu dev", target="cthgpu", session="default")
+    assert not is_hd_ssh_client_cmdline("hd-ssh rad-d6", target="cthgpu", session="default")
+    assert not is_hd_ssh_client_cmdline("hd-ssh cthgpu --shell", target="cthgpu")
+    assert not is_hd_ssh_client_cmdline("hd-ssh cthgpu --cmd 'htop'", target="cthgpu")
+    assert not is_hd_ssh_client_cmdline("hd-ssh cthgpu ls -la", target="cthgpu")
+    assert not is_hd_ssh_client_cmdline("hd-ssh --help", target="cthgpu")
+
+    snap = {
+        "protocol": 22,
+        "focused_pane_id": "w1:p1",
+        "workspaces": [{"workspace_id": "w1", "number": 1, "label": "main", "active_tab_id": "w1:t1"}],
+        "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "number": 1, "label": "t1", "focused": True}],
+        "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "focused": True, "cwd": "/x", "title": "c"}],
+        "agents": [{"pane_id": "w1:p1", "agent": "claude", "agent_status": "idle", "agent_session": {"kind": "id", "value": UUID_A}, "completion_seq": 1}],
+    }
+    focused_panes: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        herdr_cli, "saved_machines",
+        lambda timeout=5.0: [
+            {"id": "m1", "label": "cthgpu", "target": "cthgpu", "session": "default", "enabled": True},
+            {"id": "m2", "label": "rad-d6", "target": "rad-d6", "session": "default", "enabled": True},
+        ],
+    )
+    monkeypatch.setattr(herdr_cli, "machine_snapshot", lambda m, timeout=15.0: (snap, 0, ""))
+    monkeypatch.setattr(
+        herdr_cli, "machine_focus_pane",
+        lambda m, pid, **kw: focused_panes.append((m, pid)) is None or True,
+    )
+    monkeypatch.setattr(wezterm_cli, "gui_socket_and_pid", lambda: (None, None))
+    monkeypatch.setattr(wezterm_cli, "snapshot", lambda sock_info=None: asyncio.sleep(0, result=([], None, "default", None)))
+    monkeypatch.setattr(daemon, "log", lambda *a, **k: None)
+
+    hosts = remote.load_hosts({
+        "remote": {
+            "trusted": True,
+            "hosts": [
+                {"name": "cthgpu", "type": "herdr"},
+                {"name": "rad-d6", "type": "herdr", "os": "windows"},
+            ],
+        },
+    }, log=lambda *a, **k: None)
+    h_gpu, h_win = hosts
+    monkeypatch.setattr(h_gpu, "_probe_remote_bus", lambda: (False, [], ""))
+    assert h_gpu.scan(now=100.0) is True
+    row = h_gpu.rows["herdr-w1-p1"]
+
+    # 2. Connected `hd-ssh cthgpu` tab where iTerm2 commandLine is `/opt/homebrew/bin/herdr client`
+    #    (both untagged and already tagged) + earlier disconnected tagged shell tab:
+    s_old_shell = "IT-OLD-SHELL"
+    s_local_hd = "IT-LOCAL-HERDR"
+    s_gpu_hd = "IT-GPU-CLIENT"
+    prim = FakePrimaryBackend([
+        (s_old_shell, "zsh", "-zsh"),
+        (s_local_hd, "herdr", "herdr"),
+        (s_gpu_hd, "herdr", "/opt/homebrew/bin/herdr client"),
+    ])
+    prim._data[s_old_shell]["tty"] = "/dev/ttys010"
+    prim._data[s_local_hd]["tty"] = "/dev/ttys013"
+    prim._data[s_gpu_hd]["tty"] = "/dev/ttys021"
+    prim.tags[s_old_shell] = "cthgpu:herdr"
+
+    tty_ps_map = {
+        "/dev/ttys010": ["-zsh"],
+        "/dev/ttys013": ["herdr", "ssh -C -F /tmp/herdr cthgpu"],
+        "/dev/ttys021": [
+            "/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu",
+            "herdr --remote cthgpu",
+            "/opt/homebrew/bin/herdr client",
+            "ssh -C -F /tmp/herdr cthgpu",
+        ],
+    }
+    ps_calls: list[set[str]] = []
+
+    def fake_tty_cmds(ttys: set[str]) -> dict[str, list[str]]:
+        ps_calls.append(set(ttys))
+        return {t: tty_ps_map.get(t, []) for t in ttys}
+
+    monkeypatch.setattr(remote, "local_tty_commands", fake_tty_cmds)
+
+    remote_tabs: dict[str, str] = {s_old_shell: "cthgpu:herdr"}
+    # Live `herdr client` tab (`s_gpu_hd`) wins over disconnected shell (`s_old_shell`),
+    # sets tag `cthgpu:herdr`, clears duplicate tag on `s_old_shell`, and sends zero stdin text:
+    assert asyncio.run(daemon.raise_remote(prim, h_gpu, row, remote_tabs, hosts=hosts)) is True
+    assert prim.activated == [s_gpu_hd]
+    assert prim.sent == []
+    assert prim.tags[s_gpu_hd] == "cthgpu:herdr"
+    assert prim.tags[s_old_shell] == ""
+    assert remote_tabs[s_gpu_hd] == "cthgpu:herdr"
+    assert remote_tabs[s_old_shell] == ""
+    assert len(ps_calls) == 1  # single batched `ps` call
+
+    # Second click while `s_gpu_hd` is already tagged `cthgpu:herdr` reuses `s_gpu_hd` cleanly:
+    assert asyncio.run(daemon.raise_remote(prim, h_gpu, row, remote_tabs, hosts=hosts)) is True
+    assert prim.activated == [s_gpu_hd, s_gpu_hd]
+    assert prim.sent == []
+    assert prim.tags[s_gpu_hd] == "cthgpu:herdr"
+
+    # 3. `hd-ssh cthgpu` during its 2..5 s reconnect sleep (`jobName="zsh"`, `commandLine="/bin/zsh .../hd-ssh cthgpu"`):
+    #    activates tab without typing `herdr --remote cthgpu\n` into `hd-ssh`'s retry prompt!
+    prim._data[s_gpu_hd]["job_name"] = "zsh"
+    prim._data[s_gpu_hd]["command_line"] = "/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu"
+    tty_ps_map["/dev/ttys021"] = ["/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu"]
+    assert asyncio.run(daemon.raise_remote(prim, h_gpu, row, remote_tabs, hosts=hosts)) is True
+    assert prim.activated[-1] == s_gpu_hd
+    assert prim.sent == []
+    assert prim.tags[s_gpu_hd] == "cthgpu:herdr"
+
+    # 4. Stale tag when user ran `hd-ssh rad-d6` (or `hd-ssh cthgpu --shell`) in a tab tagged `cthgpu:herdr`:
+    #    must drop `cthgpu:herdr` tag instead of typing `herdr --remote cthgpu` into `hd-ssh`!
+    s_plain = "IT-PLAIN-ZSH"
+    prim2 = FakePrimaryBackend([
+        ("IT-OTHER-HD", "zsh", "/bin/zsh /Users/u/.local/bin/hd-ssh rad-d6"),
+        (s_plain, "zsh", "-zsh"),
+    ])
+    prim2._data["IT-OTHER-HD"]["tty"] = "/dev/ttys030"
+    prim2._data[s_plain]["tty"] = "/dev/ttys031"
+    prim2.tags["IT-OTHER-HD"] = "cthgpu:herdr"
+    prim2.tags[s_plain] = "cthgpu:herdr"
+    tty_ps_map["/dev/ttys030"] = ["/bin/zsh /Users/u/.local/bin/hd-ssh rad-d6"]
+    tty_ps_map["/dev/ttys031"] = ["-zsh"]
+    rt2 = {"IT-OTHER-HD": "cthgpu:herdr", s_plain: "cthgpu:herdr"}
+    assert asyncio.run(daemon.raise_remote(prim2, h_gpu, row, rt2, hosts=hosts)) is True
+    assert prim2.tags["IT-OTHER-HD"] == ""
+    assert prim2.activated == [s_plain]
+    assert prim2.sent == [(s_plain, "herdr --remote cthgpu\n")]
+
+    # 5. Focus tracking (`_resolve_iterm_herdr_focus_tag`) for `herdr client` (tagged + untagged + PID cache):
+    prim._data[s_gpu_hd]["job_name"] = "herdr"
+    prim._data[s_gpu_hd]["command_line"] = "/opt/homebrew/bin/herdr client"
+    prim._data[s_gpu_hd]["job_pid"] = 7001
+    tty_ps_map["/dev/ttys021"] = [
+        "/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu",
+        "herdr --remote cthgpu",
+        "/opt/homebrew/bin/herdr client",
+    ]
+    ps_calls.clear()
+    f_cache: dict[str, tuple] = {}
+    # Tagged `cthgpu:herdr` with `herdr client`: resolves to `cthgpu:herdr` and caches for WZ_REVALIDATE_S:
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_gpu_hd, "cthgpu:herdr", hosts, f_cache, 500.0)
+    ) == "cthgpu:herdr"
+    assert len(ps_calls) == 1
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_gpu_hd, "cthgpu:herdr", hosts, f_cache, 505.0)
+    ) == "cthgpu:herdr"
+    assert len(ps_calls) == 1  # cached by job_pid!
+
+    # Untagged manually-opened `hd-ssh cthgpu` tab ALSO resolves `cthgpu:herdr` on focus:
+    f_cache_untagged: dict[str, tuple] = {}
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_gpu_hd, "", hosts, f_cache_untagged, 506.0)
+    ) == "cthgpu:herdr"
+
+    # Local `herdr` tab never reports remote focus, and non-Herdr SSH/tmux tags pass through untouched:
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_local_hd, "", hosts, f_cache, 507.0)
+    ) == ""
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_old_shell, "cthgpu:a", hosts, f_cache, 507.0)
+    ) == "cthgpu:a"
+
+    # During `hd-ssh` disconnected reconnect sleep or after host removal, focus tag clears to `""`:
+    prim._data[s_gpu_hd]["job_name"] = "zsh"
+    prim._data[s_gpu_hd]["command_line"] = "/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu"
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_gpu_hd, "cthgpu:herdr", hosts, f_cache, 508.0)
+    ) == ""
+    prim._data[s_gpu_hd]["job_name"] = "herdr"
+    prim._data[s_gpu_hd]["command_line"] = "/opt/homebrew/bin/herdr client"
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_gpu_hd, "cthgpu:herdr", [h_win], f_cache, 509.0)
+    ) == ""
+
+    # 6. Round 1 regressions:
+    #    - `RECONNECT_WRAPPERS` stays untouched so tmux `_tagged_pane_disposition` marks `hd-ssh` stale;
+    #    - connected `herdr` client beats an earlier sleeping `hd-ssh` wrapper;
+    #    - `-fish` login shell still qualifies for `"reconnect"`;
+    #    - WezTerm `p_job == "ssh"` (when `tty_foreground_job` picks `ssh` child) still matches connected Herdr client;
+    #    - stale `cthgpu:herdr` tag discovers `rad-d6:herdr` focus when tab switched to `hd-ssh rad-d6`;
+    #    - non-Herdr tmux host with a tmux session literally named `herdr` (`tmuxbox:herdr`) keeps its focus tag!
+    (h_tmux,) = remote.load_hosts({
+        "remote": {"trusted": True, "hosts": [{"name": "tmuxbox", "connect": ["ssh", "tmuxbox"]}]}
+    }, log=lambda *a, **k: None)
+    assert daemon._tagged_pane_disposition("hd-ssh", "/dev/ttys099", h_tmux, "main", set(), set()) == "stale"
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_old_shell, "tmuxbox:herdr", [h_gpu, h_tmux], f_cache, 510.0)
+    ) == "tmuxbox:herdr"
+
+    # Stale `cthgpu:herdr` tag on tab now connected to `rad-d6` resolves `rad-d6:herdr`:
+    tty_ps_map["/dev/ttys021"] = ["herdr --remote rad-d6", "/opt/homebrew/bin/herdr client"]
+    prim._data[s_gpu_hd]["job_pid"] = 7002
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim, s_gpu_hd, "cthgpu:herdr", hosts, f_cache, 511.0)
+    ) == "rad-d6:herdr"
+
+    # Connected client (`IT-CONNECTED`) beats earlier sleeping `hd-ssh` wrapper (`IT-SLEEP-WRAPPER`),
+    # and `-fish` login shell reconnects when no active client/wrapper exists:
+    prim3 = FakePrimaryBackend([
+        ("IT-SLEEP-WRAPPER", "zsh", "/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu"),
+        ("IT-CONNECTED", "ssh", "ssh -C -F /tmp/herdr cthgpu"),
+    ])
+    prim3._data["IT-SLEEP-WRAPPER"]["tty"] = "/dev/ttys040"
+    prim3._data["IT-CONNECTED"]["tty"] = "/dev/ttys041"
+    prim3.tags["IT-SLEEP-WRAPPER"] = "cthgpu:herdr"
+    tty_ps_map["/dev/ttys040"] = ["/bin/zsh /Users/u/.local/bin/hd-ssh cthgpu"]
+    tty_ps_map["/dev/ttys041"] = ["herdr --remote cthgpu", "/opt/homebrew/bin/herdr client", "ssh -C -F /tmp/herdr cthgpu"]
+    rt3 = {"IT-SLEEP-WRAPPER": "cthgpu:herdr"}
+    assert asyncio.run(daemon.raise_remote(prim3, h_gpu, row, rt3, hosts=hosts)) is True
+    assert prim3.activated == ["IT-CONNECTED"]
+    assert prim3.tags["IT-SLEEP-WRAPPER"] == "" and prim3.tags["IT-CONNECTED"] == "cthgpu:herdr"
+
+    prim_fish = FakePrimaryBackend([("IT-FISH", "fish", "-fish")])
+    prim_fish._data["IT-FISH"]["tty"] = "/dev/ttys042"
+    prim_fish.tags["IT-FISH"] = "cthgpu:herdr"
+    tty_ps_map["/dev/ttys042"] = ["-fish"]
+    assert asyncio.run(daemon.raise_remote(prim_fish, h_gpu, row, {"IT-FISH": "cthgpu:herdr"}, hosts=hosts)) is True
+    assert prim_fish.sent == [("IT-FISH", "herdr --remote cthgpu\n")]
+
+    # WezTerm pane where `tty_foreground_job` reports `"ssh"` (due to `ssh -C` child) keeps tag and activates:
+    wp_ssh = wezterm_cli.WezPane(
+        sid="wz-700-1", gui_pid=700, pane_id=1, window_id=0, tab_id=0,
+        workspace="default", tty="/dev/ttys041", cwd="/Users/u", title="cthgpu", is_active=True,
+    )
+    wz_act: list[int] = []
+    monkeypatch.setattr(wezterm_cli, "gui_socket_and_pid", lambda: (Path("/tmp/fake-wz-sock"), 700))
+    monkeypatch.setattr(wezterm_cli, "pid_alive", lambda pid: pid == 700)
+    monkeypatch.setattr(wezterm_cli, "snapshot", lambda sock_info=None: asyncio.sleep(0, result=([wp_ssh], wp_ssh.sid, "default", 700)))
+    monkeypatch.setattr(wezterm_cli, "tty_foreground_job", lambda tty: "ssh")
+    monkeypatch.setattr(wezterm_cli, "activate_pane", lambda pid, **kw: asyncio.sleep(0, result=(wz_act.append(pid) is None or True)))
+    monkeypatch.setattr(wezterm_cli, "save_remote_tabs", lambda rt: None)
+    rt_wz = {"wz-700-1": "cthgpu:herdr"}
+    assert asyncio.run(daemon.raise_remote(None, h_gpu, row, rt_wz, hosts=hosts)) is True
+    assert wz_act == [1] and rt_wz["wz-700-1"] == "cthgpu:herdr"
+
+    # 7. Round 2 regressions:
+    #    - duplicate lower-tier tags occurring AFTER a connected tab are cleared too;
+    #    - connected client beats a sleeping wrapper across terminals even when `host.terminal == "wezterm"`;
+    #    - `-fish` login shell reconnects in both WezTerm (`tty_foreground_job == "-fish"`) and iTerm2 (`job_name == "-fish"`);
+    #    - cached multi-host TTY matches resolve immediately when `focus_tag` is assigned!
+    prim_order = FakePrimaryBackend([
+        ("IT-FIRST-CONN", "herdr", "/opt/homebrew/bin/herdr client"),
+        ("IT-TRAILING-SHELL", "-fish", "-fish"),
+    ])
+    prim_order._data["IT-FIRST-CONN"]["tty"] = "/dev/ttys041"
+    prim_order._data["IT-TRAILING-SHELL"]["tty"] = "/dev/ttys042"
+    prim_order.tags["IT-FIRST-CONN"] = "cthgpu:herdr"
+    prim_order.tags["IT-TRAILING-SHELL"] = "cthgpu:herdr"
+    rt_order = {"IT-FIRST-CONN": "cthgpu:herdr", "IT-TRAILING-SHELL": "cthgpu:herdr"}
+    monkeypatch.setattr(wezterm_cli, "gui_socket_and_pid", lambda: (None, None))
+    monkeypatch.setattr(wezterm_cli, "snapshot", lambda sock_info=None: asyncio.sleep(0, result=([], None, "default", None)))
+    assert asyncio.run(daemon.raise_remote(prim_order, h_gpu, row, rt_order, hosts=hosts)) is True
+    assert prim_order.activated == ["IT-FIRST-CONN"]
+    assert prim_order.tags["IT-TRAILING-SHELL"] == "" and rt_order["IT-TRAILING-SHELL"] == ""
+
+    # Connected iTerm2 client beats sleeping WezTerm `hd-ssh` wrapper even when `h_gpu.terminal == "wezterm"`:
+    wp_sleep = wezterm_cli.WezPane(
+        sid="wz-700-2", gui_pid=700, pane_id=2, window_id=0, tab_id=0,
+        workspace="default", tty="/dev/ttys040", cwd="/Users/u", title="cthgpu", is_active=True,
+    )
+    monkeypatch.setattr(wezterm_cli, "gui_socket_and_pid", lambda: (Path("/tmp/fake-wz-sock"), 700))
+    monkeypatch.setattr(wezterm_cli, "snapshot", lambda sock_info=None: asyncio.sleep(0, result=([wp_sleep], wp_sleep.sid, "default", 700)))
+    monkeypatch.setattr(wezterm_cli, "tty_foreground_job", lambda tty: "hd-ssh")
+    h_gpu.terminal = "wezterm"
+    try:
+        assert asyncio.run(daemon.raise_remote(prim_order, h_gpu, row, {"wz-700-2": "cthgpu:herdr"}, hosts=hosts)) is True
+        assert prim_order.activated[-1] == "IT-FIRST-CONN"
+    finally:
+        h_gpu.terminal = "auto"
+
+    # WezTerm `-fish` login shell reconnects instead of losing its tag:
+    wp_fish = wezterm_cli.WezPane(
+        sid="wz-700-3", gui_pid=700, pane_id=3, window_id=0, tab_id=0,
+        workspace="default", tty="/dev/ttys042", cwd="/Users/u", title="fish", is_active=True,
+    )
+    wz_sent: list[tuple[int, str]] = []
+    monkeypatch.setattr(wezterm_cli, "snapshot", lambda sock_info=None: asyncio.sleep(0, result=([wp_fish], wp_fish.sid, "default", 700)))
+    monkeypatch.setattr(wezterm_cli, "tty_foreground_job", lambda tty: "-fish")
+    monkeypatch.setattr(wezterm_cli, "send_text", lambda pid, txt, **kw: asyncio.sleep(0, result=(wz_sent.append((pid, txt)) is None or True)))
+    monkeypatch.setattr(wezterm_cli, "socket_for_sid", lambda sid: (Path("/tmp/fake-wz-sock"), 700))
+    rt_wz_fish = {"wz-700-3": "cthgpu:herdr"}
+    assert asyncio.run(daemon.raise_remote(None, h_gpu, row, rt_wz_fish, hosts=hosts)) is True
+    assert wz_sent == [(3, "herdr --remote cthgpu\n")] and rt_wz_fish["wz-700-3"] == "cthgpu:herdr"
+
+    # Cached multi-host TTY matches resolve immediately when `focus_tag` changes from `""` to `"cthgpu-dup:herdr"`:
+    (h_gpu_dup,) = remote.load_hosts({
+        "remote": {"trusted": True, "hosts": [{"name": "cthgpu-dup", "type": "herdr", "machine": "cthgpu"}]}
+    }, log=lambda *a, **k: None)
+    tty_ps_map["/dev/ttys041"] = ["herdr --remote cthgpu", "/opt/homebrew/bin/herdr client"]
+    dup_cache: dict[str, tuple] = {}
+    ps_calls.clear()
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim_order, "IT-FIRST-CONN", "", [h_gpu, h_gpu_dup], dup_cache, 600.0)
+    ) == ""
+    assert len(ps_calls) == 1
+    assert asyncio.run(
+        daemon._resolve_iterm_herdr_focus_tag(prim_order, "IT-FIRST-CONN", "cthgpu-dup:herdr", [h_gpu, h_gpu_dup], dup_cache, 601.0)
+    ) == "cthgpu-dup:herdr"
+    assert len(ps_calls) == 1
+
 
 
 

@@ -35,6 +35,9 @@ from agent_hover.backends.herdr_backend import (
     HerdrBackend,
     HerdrError,
     HybridBackend,
+    _herdr_argv_tail,
+    _is_hd_ssh_invocation,
+    is_hd_ssh_client_cmdline,
     is_remote_herdr_client_cmdline,
 )
 from agent_hover.backends.iterm2_backend import ITerm2Backend, connection_closed, iterm2_api_enabled, iterm2_connectable  # noqa: F401
@@ -2419,6 +2422,122 @@ def _unwrap_iterm_backend(term):
     return base if (base is not None and getattr(base, "name", "iterm2") == "iterm2") else None
 
 
+def _is_shell_job(job: str | None) -> bool:
+    return bool(job) and (job in remote.SHELLS or job.lstrip("-") in remote.SHELLS)
+
+
+async def _resolve_iterm_herdr_focus_tag(
+    term,
+    sid: str,
+    focus_tag: str,
+    hosts,
+    cache: dict[str, tuple],
+    now: float,
+) -> str:
+    """Validate or discover `<host>:herdr` focus tag for iTerm2 session `sid`.
+
+    When `herdr --remote <target>` connects, its deepest foreground child on the TTY is
+    `herdr client` (`commandLine` in iTerm2), while the parent `herdr --remote <target>`
+    remains visible in `remote.local_tty_commands({tty})`. Caches TTY inspection by
+    `(job_pid, cand_sig)` for `WZ_REVALIDATE_S` seconds so `main_loop` does not poll `ps`
+    every tick. Disconnected `hd-ssh` reconnect-sleep shells return `""`.
+    """
+    if focus_tag and not focus_tag.endswith(":herdr"):
+        return focus_tag
+    if focus_tag.endswith(":herdr"):
+        f_hname = focus_tag.partition(":")[0]
+        if any(h.name == f_hname and not getattr(h, "is_herdr", False) for h in (hosts or ())):
+            return focus_tag
+    herdr_hosts = [h for h in (hosts or ()) if getattr(h, "is_herdr", False)]
+    if not herdr_hosts:
+        return ""
+    candidates = herdr_hosts
+
+    it_base = _unwrap_iterm_backend(term)
+    if it_base is None or not it_base.exists(sid):
+        return ""
+    for dead in [k for k in list(cache) if not it_base.exists(k)]:
+        cache.pop(dead, None)
+
+    f_job = ""
+    with contextlib.suppress(Exception):
+        f_job = await it_base.get(sid, "job_name") or ""
+    f_job_low = f_job.lower()
+    if not focus_tag and f_job_low not in ("herdr", "herdr.exe", "ssh"):
+        cache.pop(sid, None)
+        return ""
+
+    f_cmd = ""
+    with contextlib.suppress(Exception):
+        f_cmd = await it_base.get(sid, "command_line") or ""
+    may_have_herdr_fg = (
+        f_job_low in ("herdr", "herdr.exe", "ssh")
+        or _herdr_argv_tail(f_cmd) is not None
+    )
+    if not may_have_herdr_fg:
+        cache.pop(sid, None)
+        return ""
+
+    direct_hits = [
+        h for h in candidates
+        if is_remote_herdr_client_cmdline(
+            f_cmd,
+            target=getattr(h, "ssh_target_host", h.name),
+            session=getattr(h, "herdr_session", "default"),
+        )
+    ]
+    if len(direct_hits) == 1:
+        return f"{direct_hits[0].name}:herdr"
+    if len(direct_hits) > 1:
+        valid_tags = {f"{h.name}:herdr" for h in direct_hits}
+        return focus_tag if focus_tag in valid_tags else ""
+
+    f_tty = ""
+    f_pid = None
+    with contextlib.suppress(Exception):
+        f_tty = await it_base.get(sid, "tty") or ""
+    with contextlib.suppress(Exception):
+        f_pid = as_pid(await it_base.get(sid, "job_pid"))
+    if not isinstance(f_tty, str) or not f_tty.startswith("/dev/"):
+        cache.pop(sid, None)
+        return ""
+
+    cand_sig = tuple(
+        (h.name, getattr(h, "ssh_target_host", h.name), getattr(h, "herdr_session", "default"))
+        for h in candidates
+    )
+    cached = cache.get(sid)
+    if (
+        f_pid is not None
+        and cached is not None
+        and cached[0] == f_pid
+        and cached[1] == cand_sig
+        and (now - cached[3]) < WZ_REVALIDATE_S
+    ):
+        hit_names = cached[2]
+    else:
+        cmds = (await asyncio.to_thread(remote.local_tty_commands, {f_tty})).get(f_tty) or []
+        hit_names = tuple(
+            h.name for h in candidates
+            if any(
+                is_remote_herdr_client_cmdline(
+                    c,
+                    target=getattr(h, "ssh_target_host", h.name),
+                    session=getattr(h, "herdr_session", "default"),
+                )
+                for c in cmds
+            )
+        )
+        if f_pid is not None:
+            cache[sid] = (f_pid, cand_sig, hit_names, now)
+
+    if len(hit_names) == 1:
+        return f"{hit_names[0]}:herdr"
+    if len(hit_names) > 1 and focus_tag in {f"{n}:herdr" for n in hit_names}:
+        return focus_tag
+    return ""
+
+
 async def _raise_herdr_remote(term, host, row, remote_tabs) -> bool:
     """Focus `row['pane']` on a remote Herdr server and raise or open a local `herdr --remote` tab."""
     if await asyncio.to_thread(host.select, row["pane"]) is False:
@@ -2438,31 +2557,69 @@ async def _raise_herdr_remote(term, host, row, remote_tabs) -> bool:
     wezterm_cli.prune_remote_tabs(remote_tabs, live_wz_sids)
     iterm_term = _unwrap_iterm_backend(term)
 
-    wz_hit = None
+    wz_rows = []
+    wz_probe_ttys: set[str] = set()
     for p in wz_panes:
         p_job = await asyncio.to_thread(wezterm_cli.tty_foreground_job, p.tty)
-        p_cmds = (
-            (await asyncio.to_thread(remote.local_tty_commands, {p.tty})).get(p.tty) or []
-            if p.tty and (p_job or "").lower() in ("herdr", "herdr.exe") else []
-        )
+        p_job_low = (p_job or "").lower()
+        wz_rows.append((p, p_job, p_job_low))
+        if p.tty and (
+            p_job_low in ("herdr", "herdr.exe", "ssh", "hd-ssh", "hd-ssh.sh")
+            or _is_shell_job(p_job)
+            or remote_tabs.get(p.sid) == tag
+        ):
+            wz_probe_ttys.add(p.tty)
+    wz_tty_cmds = (await asyncio.to_thread(remote.local_tty_commands, wz_probe_ttys)) if wz_probe_ttys else {}
+
+    wz_connected = None
+    wz_wrapper = None
+    wz_reconnect = None
+    wz_lower_tagged = []
+    for p, p_job, p_job_low in wz_rows:
+        p_cmds = wz_tty_cmds.get(p.tty) or []
         matches_remote = any(
             is_remote_herdr_client_cmdline(c, target=target_host, session=target_session) for c in p_cmds
         )
+        matches_wrapper = any(
+            is_hd_ssh_client_cmdline(c, target=target_host, session=target_session) for c in p_cmds
+        )
+        has_any_hd_ssh = p_job_low in ("hd-ssh", "hd-ssh.sh") or any(_is_hd_ssh_invocation(c) for c in p_cmds)
         if remote_tabs.get(p.sid) == tag:
-            if (p_job or "").lower() in ("herdr", "herdr.exe"):
-                if matches_remote:
-                    wz_hit = (p, "active")
-                    break
-                remote_tabs.pop(p.sid, None)
-                wezterm_cli.save_remote_tabs(remote_tabs)
-            elif p_job in remote.SHELLS:
-                wz_hit = (p, "reconnect")
-                break
-        if matches_remote:
-            wz_hit = (p, "active")
-            break
+            if matches_remote:
+                if wz_connected is None:
+                    wz_connected = (p, "active", "connected")
+                continue
+            if matches_wrapper:
+                wz_lower_tagged.append(p)
+                if wz_wrapper is None:
+                    wz_wrapper = (p, "active", "wrapper")
+                continue
+            if _is_shell_job(p_job) and not has_any_hd_ssh:
+                wz_lower_tagged.append(p)
+                if wz_reconnect is None:
+                    wz_reconnect = (p, "reconnect", "reconnect")
+                continue
+            remote_tabs.pop(p.sid, None)
+            wezterm_cli.save_remote_tabs(remote_tabs)
+            continue
+        if matches_remote and wz_connected is None:
+            wz_connected = (p, "active", "connected")
+        elif matches_wrapper and wz_wrapper is None:
+            wz_wrapper = (p, "active", "wrapper")
+    wz_choice = wz_connected or wz_wrapper or wz_reconnect
+    if wz_choice is not None:
+        dropped_wz = False
+        for stale_p in wz_lower_tagged:
+            if stale_p.sid != wz_choice[0].sid and remote_tabs.get(stale_p.sid) == tag:
+                remote_tabs.pop(stale_p.sid, None)
+                dropped_wz = True
+        if dropped_wz:
+            wezterm_cli.save_remote_tabs(remote_tabs)
+    wz_hit = (wz_choice[0], wz_choice[1]) if wz_choice is not None else None
+    wz_tier = wz_choice[2] if wz_choice is not None else None
 
-    it_hit = None
+    it_rows = []
+    it_probe_ttys: set[str] = set()
     for s in iterm_term.session_ids(managed=False, minimized=False) if iterm_term is not None else ():
         try:
             s_tag = await remote_tag(iterm_term, s, remote_tabs)
@@ -2470,26 +2627,109 @@ async def _raise_herdr_remote(term, host, row, remote_tabs) -> bool:
             s_cmd = ""
             with contextlib.suppress(Exception):
                 s_cmd = await iterm_term.get(s, "command_line") or ""
-            matches_it_remote = is_remote_herdr_client_cmdline(
+            s_tty = ""
+            with contextlib.suppress(Exception):
+                s_tty = await iterm_term.get(s, "tty") or ""
+            s_job_low = (s_job or "").lower()
+            eff_job = (
+                (wezterm_cli.command_job_name(s_cmd) or s_job)
+                if (_is_shell_job(s_job) and s_cmd)
+                else (s_job or "")
+            )
+            eff_job_low = eff_job.lower()
+            is_herdr_fg = s_job_low in ("herdr", "herdr.exe") or _herdr_argv_tail(s_cmd) is not None
+            direct_herdr = is_remote_herdr_client_cmdline(
                 s_cmd, target=target_host, session=target_session,
+            )
+            direct_wrapper = is_hd_ssh_client_cmdline(
+                s_cmd, target=target_host, session=target_session,
+            )
+            it_rows.append((
+                s, s_tag, s_job, s_cmd, s_tty,
+                s_job_low, eff_job, eff_job_low, is_herdr_fg, direct_herdr, direct_wrapper,
+            ))
+            if (
+                not direct_herdr
+                and isinstance(s_tty, str)
+                and s_tty.startswith("/dev/")
+                and (
+                    is_herdr_fg
+                    or s_job_low == "ssh"
+                    or eff_job_low in ("hd-ssh", "hd-ssh.sh")
+                    or _is_hd_ssh_invocation(s_cmd)
+                    or _is_shell_job(s_job)
+                    or s_tag == tag
+                )
+            ):
+                it_probe_ttys.add(s_tty)
+        except Exception:  # noqa: BLE001
+            continue
+    it_tty_cmds = (await asyncio.to_thread(remote.local_tty_commands, it_probe_ttys)) if it_probe_ttys else {}
+
+    it_connected = None
+    it_wrapper = None
+    it_reconnect = None
+    it_lower_tagged: list[str] = []
+    for (
+        s, s_tag, s_job, s_cmd, s_tty,
+        s_job_low, eff_job, eff_job_low, is_herdr_fg, direct_herdr, direct_wrapper,
+    ) in it_rows:
+        try:
+            t_cmds = it_tty_cmds.get(s_tty) or []
+            matches_it_remote = direct_herdr or any(
+                is_remote_herdr_client_cmdline(c, target=target_host, session=target_session)
+                for c in t_cmds
+            )
+            matches_it_wrapper = direct_wrapper or any(
+                is_hd_ssh_client_cmdline(c, target=target_host, session=target_session)
+                for c in t_cmds
+            )
+            has_any_hd_ssh = (
+                _is_hd_ssh_invocation(s_cmd)
+                or eff_job_low in ("hd-ssh", "hd-ssh.sh")
+                or any(_is_hd_ssh_invocation(c) for c in t_cmds)
             )
             if s_tag == tag:
                 if matches_it_remote:
-                    it_hit = (s, "active")
-                    break
-                if s_job in remote.SHELLS and not s_cmd.strip().startswith("herdr"):
-                    it_hit = (s, "reconnect")
-                    break
+                    if it_connected is None:
+                        it_connected = (s, "active", "connected")
+                    continue
+                if matches_it_wrapper:
+                    it_lower_tagged.append(s)
+                    if it_wrapper is None:
+                        it_wrapper = (s, "active", "wrapper")
+                    continue
+                if _is_shell_job(s_job) and _is_shell_job(eff_job) and not is_herdr_fg and s_job_low != "ssh" and not has_any_hd_ssh:
+                    it_lower_tagged.append(s)
+                    if it_reconnect is None:
+                        it_reconnect = (s, "reconnect", "reconnect")
+                    continue
                 await iterm_term.set_tag(s, "")
                 remote_tabs[s] = ""
-            if matches_it_remote:
-                it_hit = (s, "active")
-                break
+                continue
+            if matches_it_remote and it_connected is None:
+                it_connected = (s, "active", "connected")
+            elif matches_it_wrapper and it_wrapper is None:
+                it_wrapper = (s, "active", "wrapper")
         except Exception:  # noqa: BLE001
             continue
+    it_choice = it_connected or it_wrapper or it_reconnect
+    if it_choice is not None:
+        for stale_sid in it_lower_tagged:
+            if stale_sid != it_choice[0] and remote_tabs.get(stale_sid) == tag:
+                with contextlib.suppress(Exception):
+                    await iterm_term.set_tag(stale_sid, "")
+                remote_tabs[stale_sid] = ""
+    it_hit = (it_choice[0], it_choice[1]) if it_choice is not None else None
+    it_tier = it_choice[2] if it_choice is not None else None
 
+    tier_rank = {"connected": 3, "wrapper": 2, "reconnect": 1, None: 0}
     picked_kind, picked = None, None
-    if pref == "iterm2" and it_hit is not None:
+    if tier_rank[it_tier] > tier_rank[wz_tier]:
+        picked_kind, picked = "iterm2", it_hit
+    elif tier_rank[wz_tier] > tier_rank[it_tier]:
+        picked_kind, picked = "wezterm", wz_hit
+    elif pref == "iterm2" and it_hit is not None:
         picked_kind, picked = "iterm2", it_hit
     elif wz_hit is not None:
         picked_kind, picked = "wezterm", wz_hit
@@ -3793,6 +4033,7 @@ async def run(conn, args, remote_rt=None, term=None):
     remote_tabs = wezterm_cli.load_remote_tabs()
     remote_done, remote_notified = rt["done"], rt["notified"]
     wz_focus = new_wz_focus_state()
+    it_herdr_focus: dict[str, tuple] = {}
     bus_notice = [None]
     live_cfg = init_cfg
     term_name = getattr(term, "name", "iterm2")
@@ -4227,20 +4468,9 @@ async def run(conn, args, remote_rt=None, term=None):
                     focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
                 elif focus.session and focus.app_active and term.exists(focus.session):
                     focus_tag = await remote_tag(term, focus.session, remote_tabs)
-                    if focus_tag.endswith(":herdr"):
-                        f_hname = focus_tag.partition(":")[0]
-                        f_host = next((h for h in hosts if h.name == f_hname and getattr(h, "is_herdr", False)), None)
-                        it_base = _unwrap_iterm_backend(term)
-                        f_cmd = ""
-                        if f_host is not None and it_base is not None and it_base.exists(focus.session):
-                            with contextlib.suppress(Exception):
-                                f_cmd = await it_base.get(focus.session, "command_line") or ""
-                        if f_host is not None and not is_remote_herdr_client_cmdline(
-                            f_cmd,
-                            target=getattr(f_host, "ssh_target_host", f_host.name),
-                            session=getattr(f_host, "herdr_session", "default"),
-                        ):
-                            focus_tag = ""
+                    focus_tag = await _resolve_iterm_herdr_focus_tag(
+                        term, focus.session, focus_tag, hosts, it_herdr_focus, now,
+                    )
                 elif not focus.app_active:
                     focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
                 else:
