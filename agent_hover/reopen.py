@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 
-from agent_hover import agents, commands, search, states
+from agent_hover import agents, bus, commands, search, states
 
 SESSIONS_FILE = states.HOME / "sessions.json"  # {"heartbeat": ts, "history": [{"ts", "sessions"}]}
 OFFER_FILE = states.HOME / "reopen.json"  # {"ts": made, "ended": ts, "sessions": [entry]}
@@ -362,7 +362,7 @@ def line(e, bus_capture=None):
             if found_dir is not None:
                 agy_dir = str(found_dir)
         run = f"{agy_home_prefix(agy_dir)}{run}"
-        exe = bus_executable()
+        exe = bus_executable() if bus.is_enabled() else None
         if exe and bus_agy_node(e["agent_session"]):
             want_capture = _reopen_agy_bus_capture() if bus_capture is None else bool(bus_capture)
             if want_capture or not bus_supports_daemon_discovery(exe):
@@ -383,7 +383,9 @@ def bus_executable():
 def trigger_bus_recover(delays=BUS_RECOVER_DELAYS_S, delay_s=None, bus_db=None, runner=None):
     """Optional post-reopen hook: run `bus recover --apply --json` after sessions start, retrying
     with bounded backoff while any resumed agy node still awaits token capture.
-    Does nothing when agent-bus is not installed or has no bus.db."""
+    Does nothing when agent-bus is disabled, not installed, or has no bus.db."""
+    if not bus.is_enabled():
+        return False
     if delay_s is not None:
         delays = (delay_s,)
     db = Path(bus_db) if bus_db is not None else BUS_DB
@@ -400,6 +402,8 @@ def trigger_bus_recover(delays=BUS_RECOVER_DELAYS_S, delay_s=None, bus_db=None, 
         for d in delays:
             if d > 0:
                 time.sleep(d)
+            if not bus.is_enabled():
+                return
             try:
                 r = subprocess.run([exe, "recover", "--apply", "--json"], stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=30)

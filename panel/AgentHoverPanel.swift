@@ -3303,7 +3303,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSSearchFieldDelegate, 
             }
             v.onRowDrag = { [weak self] v, press in self?.trackRowDrag(v, from: press) ?? false }
             v.menuDelegate = self
-            v.canHide = r.host == nil && !r.buried && snapshot?.apply == true
+            v.canHide = r.host == nil && !r.session.hasPrefix("hd-") && !r.buried && snapshot?.apply == true
             v.canClose = isClosableIdle(r) || isClosableFar(r)
             v.blinkOff = blinking.contains(r.session) && !blinkPhase  // rows are rebuilt each second
             if let range = teamOfIndex[i] {

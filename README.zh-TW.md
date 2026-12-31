@@ -33,8 +33,9 @@
 | 邊緣細條 | 把膠囊拖到螢幕右邊緣，再往外推一點並停一下（出現藍框），然後放開，它會變成一條細條，顏色代表最緊急的狀態。滑鼠移上去就會展開面板；把它拖離邊緣即可還原 |
 | 模型 | 滑鼠停在某列，會顯示代理與所用的模型（也包含自訂供應商，例如 Codex 接本機模型） |
 | 安全輸入 | 自動叫回分頁前，會等你停止打字 3 秒，避免按鍵送到錯的代理 |
-| 遠端主機 | 其他機器（SSH）上 tmux 窗格裡的代理，也會列在同一個面板，並帶伺服器標記。主機上不安裝任何東西。除了[信任的裝置](#信任的裝置)以外都是唯讀。見[遠端主機](#遠端主機) |
-| 代理團隊（`agent-bus`，選用） | 選用整合 [agent-bus](https://github.com/scsnake/agent-bus)。當 `~/.agent-bus/bus.db` 存在時（唯讀；沒有安裝時自動略過），同團隊的分頁會以細框群組在一起，組長在最上方、成員以樹狀線（`├─`／`└─`）連接；只要任一成員仍在活動中就不會被收進陳舊折疊列，也支援遠端 tmux 主機。自訂團隊名稱會在滑鼠移到該團隊時顯示；在本機列按右鍵可操作團隊（設為組長、加入團隊、重新命名、命名團隊、移動成員、切換角色、結束團隊、移除節點）；啟用[跨裝置模式](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md)時，遠端工作階段會顯示於唯讀的 **Remote** 區塊。`agent-bus` 的安裝與細節請見 [agent-bus](https://github.com/scsnake/agent-bus) |
+| 遠端主機 | 其他機器（SSH）上 tmux 窗格或 [Herdr](https://herdr.dev) 工作區裡的代理，也會列在同一個面板，並帶伺服器標記。除了[信任的裝置](#信任的裝置)以外都是唯讀。見[遠端主機](#遠端主機) |
+| 本機 Herdr 工作區（選用） | 當本機執行 [Herdr](https://herdr.dev)（`0.9.5+`，在 iTerm2、WezTerm 內執行，或設定 `"terminal": "herdr"`／`"auto"`）時，`agent-hover` 會直接透過 Herdr 的 Unix socket（`session.snapshot` 與 `events.subscribe`）讀取窗格、自動隱藏宿主終端機中重複的 `herdr` 分頁、將 `completion_seq` 對應為藍色「新」圓點，並在點擊時同時聚焦 Herdr 窗格與宿主終端機分頁。可在 `config.json` 設 `"herdr": false` 關閉 |
+| 代理團隊（`agent-bus`，選用） | 選用整合 [agent-bus](https://github.com/scsnake/agent-bus)（預設啟用；可在 `config.json` 設 `"bus": false` 或 `{"enabled": false, "herdr_metadata": false}` 關閉）。當 `~/.agent-bus/bus.db` 存在時（唯讀；沒有安裝時自動略過），同團隊的分頁會以細框群組在一起，組長在最上方、成員以樹狀線（`├─`／`└─`）連接；只要任一成員仍在活動中就不會被收進陳舊折疊列，也會同步至本機 Herdr 窗格資訊（`pane.report_metadata`），並支援遠端 tmux 與 Herdr 主機。自訂團隊名稱會在滑鼠移到該團隊時顯示；在本機列按右鍵可操作團隊（設為組長、加入團隊、重新命名、命名團隊、移動成員、切換角色、結束團隊、移除節點）；啟用[跨裝置模式](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md)時，遠端工作階段會顯示於唯讀的 **Remote** 區塊。`agent-bus` 的安裝與細節請見 [agent-bus](https://github.com/scsnake/agent-bus) |
 | 設定 | `~/.agent-hover/config.json`：字型大小、面板寬度、N、閒置時間 |
 
 ## 需求
@@ -174,7 +175,9 @@
 | 鍵 | 意義 |
 |---|---|
 | `name` | 必填。面板上顯示的名稱 |
-| `connect` | 必填。在主機上執行 shell 指令的命令：要執行的指令會加在最後一個參數。任何連線方式都可以：`["ssh", "-p", "2222", "me@10.0.0.5"]`、`["ssh", "-J", "jump", "gpu-box"]`。沒有 `connect` 的主機會被略過 |
+| `type` | `"tmux"`（預設）或 `"herdr"`。`"herdr"` 主機透過 `herdr --machine <名稱> api snapshot` 讀取窗格、以 `pane read` 預覽畫面，並在點擊時聚焦及執行 `herdr --remote <目標>`（支援 Linux、WSL 與 Windows，無須安裝 tmux） |
+| `machine` | `"type": "herdr"` 選用（預設同 `name`）：已儲存的 `herdr machine` 名稱或 ID |
+| `connect` | `"tmux"` 與 Windows 主機必填（`"type": "herdr"` 選用）。在主機上執行 shell 指令的命令：要執行的指令會加在最後一個參數。任何連線方式都可以：`["ssh", "-p", "2222", "me@10.0.0.5"]`、`["ssh", "-J", "jump", "gpu-box"]` |
 | `attach` | 點一下某列時，輸入到新本機分頁的指令。會填入 `{pane}`、`{session}`、`{window}`、`{host}`。ssh 的 `connect` 預設為：`ssh -t gpu-box 'tmux attach -t {pane} \; select-window -t {pane} \; select-pane -t {pane}'` |
 | `interval_s` | 每次掃描間隔秒數。預設 5 |
 | `share_connection` | `false`：不共用 ssh 連線（見下文）。預設 `true` |

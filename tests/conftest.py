@@ -23,12 +23,15 @@ def quiet_keyboard(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_real_agent_config(monkeypatch, tmp_path_factory):
     """Install tests must never plan or write the real agy files (hooks.json, settings.json)."""
-    from agent_hover import config_edit, quota
+    from agent_hover import config_edit, herdr_cli, quota
     away = tmp_path_factory.mktemp("no-real-config")
     monkeypatch.setattr(config_edit, "AGY_FILE", away / "gemini-config" / "hooks.json")
     monkeypatch.setattr(config_edit, "AGY_SETTINGS", away / "agy-settings.json")
     monkeypatch.setattr(config_edit, "AGY_PROFILES_DIR", away / "agy-profiles")
     monkeypatch.setattr(quota, "CORALLINE", away / "coralline")
+    monkeypatch.setattr(herdr_cli, "HERDR_CONFIG_DIR", away / "herdr-config")
+    for env_key in ("HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_PANE"):
+        monkeypatch.delenv(env_key, raising=False)
 
 
 @pytest.fixture(autouse=True)

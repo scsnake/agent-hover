@@ -367,14 +367,107 @@ def load_config():
 
 UUID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
 WEZTERM_ID_RE = re.compile(r"wz-\d+-\d+")
-TAB_ID_RE = re.compile(rf"(?:{UUID_RE.pattern}|{WEZTERM_ID_RE.pattern})")
+HERDR_PANE_ID_RE = re.compile(r"(w\d+):(p\d+)")
+HERDR_SERVER_ID_RE = re.compile(r"[^\s:/\\\x00-\x1f\x7f]+")
+HERDR_ID_RE = re.compile(r"hd-[^\s:/\\\x00-\x1f\x7f]+-w\d+-p\d+")
+HERDR_SID_PARSE_RE = re.compile(r"hd-([^\s:/\\\x00-\x1f\x7f]+)-(w\d+)[-:](p\d+)")
+TAB_ID_RE = re.compile(rf"(?:{UUID_RE.pattern}|{WEZTERM_ID_RE.pattern}|{HERDR_ID_RE.pattern})")
 _WEZ_SOCK_PID_RE = re.compile(r"gui-sock-(\d+)$")
+
+
+def _clean_herdr_token(raw):
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or len(s) > 160 or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in s):
+        return None
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return s
+
+
+def _normalize_win_herdr_path(s):
+    norm = s.replace("\\", "/").rstrip("/")
+    if norm.startswith("//./pipe/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
+        return norm.lower()
+    return None
+
+
+def _canonical_herdr_socket(socket_path):
+    if not isinstance(socket_path, (str, Path)):
+        return None
+    s = str(socket_path).strip()
+    if not s or any(ord(c) < 32 for c in s):
+        return None
+    win = _normalize_win_herdr_path(s)
+    if win is not None and (win.startswith("//./pipe/") or os.name != "nt"):
+        return win
+    try:
+        resolved = os.path.realpath(s)
+    except OSError:
+        resolved = os.path.abspath(s)
+    win_resolved = _normalize_win_herdr_path(resolved)
+    return win_resolved if win_resolved is not None else resolved
+
+
+def herdr_server_id(socket_path):
+    """Collision-free `<label>-<sha256[:12]>` identifier matching `agent_bus.delivery.herdr_server_id`."""
+    canon = _canonical_herdr_socket(socket_path)
+    if not canon:
+        return None
+    digest = hashlib.sha256(canon.encode("utf-8", errors="surrogateescape")).hexdigest()[:12]
+    parts = [p for p in canon.replace("\\", "/").split("/") if p]
+    label = "custom"
+    if len(parts) >= 3 and parts[-3] == "sessions" and parts[-1] == "herdr.sock":
+        cand = _clean_herdr_token(parts[-2])
+        if cand and cand not in (".", "..") and ":" not in cand and HERDR_SERVER_ID_RE.fullmatch(cand):
+            label = cand
+    elif parts and parts[-1] == "herdr.sock":
+        label = "default"
+    return f"{label}-{digest}"
+
+
+def make_herdr_sid(server_id, pane_id):
+    """Filesystem-safe local panel session ID `hd-<server_id>-w<N>-p<M>` for Herdr pane `w<N>:p<M>`."""
+    if (
+        not isinstance(server_id, str)
+        or server_id in (".", "..")
+        or not HERDR_SERVER_ID_RE.fullmatch(server_id)
+    ):
+        return None
+    pm = HERDR_PANE_ID_RE.fullmatch(str(pane_id or "").strip())
+    if not pm:
+        return None
+    return f"hd-{server_id}-{pm.group(1)}-{pm.group(2)}"
+
+
+def parse_herdr_sid(sid):
+    """Parse `hd-<server_id>-w<N>-p<M>` (or `hd-<session>-w<N>:p<M>`) -> `(server_id, 'w<N>:p<M>')`."""
+    if not isinstance(sid, str):
+        return None
+    m = HERDR_SID_PARSE_RE.fullmatch(sid)
+    if not m or m.group(1) in (".", ".."):
+        return None
+    return m.group(1), f"{m.group(2)}:{m.group(3)}"
 
 
 def ensure_dir(path):
     """Create a folder under HOME readable by this user only (state holds commands and questions)."""
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def herdr_session_id(env=None):
+    """'hd-<server_id>-w<N>-p<M>' inside a local Herdr pane, else None (zero subprocesses)."""
+    e = env if env is not None else os.environ
+    pane = str(e.get("HERDR_PANE_ID") or e.get("HERDR_PANE") or "").strip()
+    sock = str(e.get("HERDR_SOCKET_PATH") or "").strip()
+    if not pane or not sock:
+        return None
+    srv_id = herdr_server_id(sock)
+    return make_herdr_sid(srv_id, pane) if srv_id else None
 
 
 def iterm_session_uuid(env=None):
@@ -403,8 +496,8 @@ def wezterm_session_id(env=None):
 
 
 def terminal_session_id(env=None):
-    """Local terminal tab ID: iTerm2 UUID first, else WezTerm 'wz-<gui_pid>-<pane_id>'."""
-    return iterm_session_uuid(env) or wezterm_session_id(env)
+    """Local terminal tab/pane ID: Herdr `hd-*` first (inner multiplexer), then iTerm2 UUID, else WezTerm `wz-*`."""
+    return herdr_session_id(env) or iterm_session_uuid(env) or wezterm_session_id(env)
 
 
 def _continued_in(transcript, tail_bytes=16384):

@@ -30,6 +30,7 @@ def wez(tmp_path, monkeypatch):
     monkeypatch.setattr(wezterm_cli, "is_frontmost", lambda: True)
     monkeypatch.setattr(wezterm_cli, "snapshot", snapshot)
     monkeypatch.setattr(wezterm_cli, "tty_foreground_process", lambda tty: (700, "ssh"))
+    monkeypatch.setattr(remote, "local_tty_commands", lambda ttys=None: {})
     (host,) = remote.load_hosts({"remote": {"hosts": [{"name": "gpubox", "connect": ["ssh", "gpubox"]}]}})
     host.online, host.ts = True, 1.0
     return host

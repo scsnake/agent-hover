@@ -72,7 +72,7 @@ autostart_paused() {
   [[ -n "${AGENT_HOVER_AUTOSTART:-}" && -f "$PAUSED" ]]
 }
 
-# Configured top-level terminal ("iterm2" | "wezterm" | "auto"; default "iterm2").
+# Configured top-level terminal ("iterm2" | "wezterm" | "herdr" | "auto"; default "iterm2").
 configured_terminal() {
   [[ -f "$HOME_DIR/config.json" ]] || { echo "iterm2"; return 0; }
   python3 -c '
@@ -81,7 +81,7 @@ try: d = json.load(open(sys.argv[1]))
 except Exception: d = {}
 t = d.get("terminal") if isinstance(d, dict) else None
 t = t.strip().lower() if isinstance(t, str) else "iterm2"
-print(t if t in ("iterm2", "wezterm", "auto") else "iterm2")
+print(t if t in ("iterm2", "wezterm", "herdr", "auto") else "iterm2")
 ' "$HOME_DIR/config.json" 2>/dev/null || echo "iterm2"
 }
 
@@ -90,7 +90,21 @@ uses_wezterm_local() {
   [[ "$t" == "wezterm" || "$t" == "auto" ]]
 }
 
-# True when config.json configures at least one enabled remote host (Stage 1 WezTerm autostart gate).
+uses_herdr_local() {
+  local t; t="$(configured_terminal)"
+  [[ "$t" == "herdr" || "$t" == "auto" ]]
+}
+
+has_herdr_socket() {
+  [[ -S "$HOME/.config/herdr/herdr.sock" ]] && return 0
+  local s
+  for s in "$HOME"/.config/herdr/sessions/*/herdr.sock; do
+    [[ -S "$s" ]] && return 0
+  done
+  return 1
+}
+
+# True when config.json configures at least one enabled remote host (tmux, Windows, or Herdr).
 has_remote_hosts() {
   [[ -f "$HOME_DIR/config.json" ]] || return 1
   python3 -c '
@@ -99,7 +113,11 @@ try: d = json.load(open(sys.argv[1]))
 except Exception: d = {}
 r = d.get("remote") if isinstance(d, dict) else None
 h = r.get("hosts") if isinstance(r, dict) else None
-sys.exit(0 if isinstance(h, list) and any(isinstance(x, dict) and x.get("enabled", True) is not False and x.get("name") and x.get("connect") for x in h) else 1)
+def ok(x):
+    if not isinstance(x, dict) or x.get("enabled", True) is False or not x.get("name"):
+        return False
+    return x.get("type") == "herdr" or bool(x.get("connect"))
+sys.exit(0 if isinstance(h, list) and any(ok(x) for x in h) else 1)
 ' "$HOME_DIR/config.json" 2>/dev/null
 }
 
@@ -359,10 +377,10 @@ case "${1:-up}" in
     ok "macOS $(sw_vers -productVersion)"
     TERM_MODE="$(configured_terminal)"
     ITV="$(defaults read /Applications/iTerm.app/Contents/Info CFBundleShortVersionString 2>/dev/null || true)"
-    if [[ "$TERM_MODE" == "wezterm" ]]; then
-      if [[ -n "$ITV" ]]; then note "iTerm2 $ITV (optional: config.json sets \"terminal\": \"wezterm\")"; fi
+    if [[ "$TERM_MODE" == "wezterm" || "$TERM_MODE" == "herdr" ]]; then
+      if [[ -n "$ITV" ]]; then note "iTerm2 $ITV (optional: config.json sets \"terminal\": \"$TERM_MODE\")"; fi
     else
-      if [[ -z "$ITV" ]]; then bad "iTerm2 not found in /Applications" "install iTerm2 3.7 or later from iterm2.com (or set \"terminal\": \"wezterm\" in config.json)"
+      if [[ -z "$ITV" ]]; then bad "iTerm2 not found in /Applications" "install iTerm2 3.7 or later from iterm2.com (or set \"terminal\": \"wezterm\" or \"herdr\" in config.json)"
       elif [[ "$(printf '%s\n3.7\n' "$ITV" | sort -V | head -1)" != "3.7" ]]; then bad "iTerm2 $ITV is older than 3.7" "update iTerm2"
       else ok "iTerm2 $ITV"; fi
       if [[ "$(defaults read com.googlecode.iterm2 EnableAPIServer 2>/dev/null || echo 0)" == 1 ]]; then ok "iTerm2 Python API is on"
@@ -373,6 +391,23 @@ case "${1:-up}" in
       ok "$WZV (local & remote tabs supported)"
     elif [[ "$TERM_MODE" == "wezterm" ]]; then
       bad "WezTerm not found (config.json sets \"terminal\": \"wezterm\")" "install WezTerm from wezfurlong.org/wezterm/"
+    fi
+    HERDR_EXE="$(command -v herdr 2>/dev/null || true)"
+    [[ -z "$HERDR_EXE" && -x "$HOME/.local/bin/herdr" ]] && HERDR_EXE="$HOME/.local/bin/herdr"
+    if [[ -n "$HERDR_EXE" ]]; then
+      HDV="$("$HERDR_EXE" --version 2>/dev/null || echo herdr)"
+      ok "$HDV (local hybrid/standalone & remote --machine supported)"
+    elif [[ "$TERM_MODE" == "herdr" ]]; then
+      bad "herdr CLI not found (config.json sets \"terminal\": \"herdr\")" "install herdr 0.9.5+ from https://herdr.dev"
+    else
+      note "herdr not installed (optional: local/remote Herdr workspace support)"
+    fi
+    BUS_EXE="$(command -v bus 2>/dev/null || true)"
+    [[ -z "$BUS_EXE" && -x "$HOME/.local/bin/bus" ]] && BUS_EXE="$HOME/.local/bin/bus"
+    if [[ -n "$BUS_EXE" ]]; then
+      ok "agent-bus CLI found ($BUS_EXE; optional team integration)"
+    else
+      note "agent-bus not installed (optional: team grouping and cross-device bus actions)"
     fi
     if command -v uv >/dev/null; then ok "uv $(uv --version 2>/dev/null | awk '{print $2}')"
     else bad "uv not found" "install uv: https://docs.astral.sh/uv/"; fi
@@ -507,7 +542,7 @@ PY
         echo "$(date '+%F %T') panel $(cat "$PANEL_PID") is from an older login session: ending it"
         end_process "$(cat "$PANEL_PID")"; rm -f "$PANEL_PID"
       fi
-      if [[ ! -f "$PAUSED" ]] && { pgrep -a -x iTerm2 >/dev/null || { pgrep -a -x wezterm-gui >/dev/null && { has_remote_hosts || uses_wezterm_local; }; }; }; then
+      if [[ ! -f "$PAUSED" ]] && { pgrep -a -x iTerm2 >/dev/null || { pgrep -a -x wezterm-gui >/dev/null && { has_remote_hosts || uses_wezterm_local; }; } || { has_herdr_socket && uses_herdr_local; }; }; then
         # The pause check above is repeated with each lock held, in case "down" runs in between.
         alive || AGENT_HOVER_AUTOSTART=1 "$SELF" start --apply || true
         panel_alive || AGENT_HOVER_AUTOSTART=1 "$SELF" panel || true

@@ -17,6 +17,8 @@ import time
 import unicodedata
 from pathlib import Path
 
+from agent_hover import states
+
 FINAL_TASK_STATES = ("done", "failed", "cancelled", "orphaned")
 NODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 REMOTE_LEAD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}/@[a-z0-9][a-z0-9_-]{0,31}$")
@@ -24,10 +26,63 @@ WEZTERM_SID_RE = re.compile(r"^wz-(\d+)-(\d+)$")
 BUS_ACTIONS = ("bus_rename", "bus_move", "bus_role", "bus_end", "bus_rm", "bus_team")
 
 
+_validated_config_cache: tuple[Path, dict] | None = None
+
+
+def set_validated_config(path: Path | None, config: dict | None) -> None:
+    """Record the daemon's last validated `config.json` snapshot so malformed live edits keep prior bus settings."""
+    global _validated_config_cache
+    if path is None or not isinstance(config, dict):
+        _validated_config_cache = None
+    else:
+        _validated_config_cache = (Path(path), dict(config))
+
+
+def _effective_config(config: dict | None = None) -> dict:
+    if config is not None:
+        return config if isinstance(config, dict) else {}
+    active_path = states.CONFIG_FILE if states.CONFIG_FILE != states._ORIG_CONFIG_FILE else (states.HOME / "config.json")
+    cached = _validated_config_cache
+    if cached is not None and cached[0] == active_path:
+        return cached[1]
+    return states.load_config()
+
+
+def is_enabled(config: dict | None = None) -> bool:
+    """True unless `config.json` explicitly disables `agent-bus` (`"bus": false` or `{"enabled": false}`).
+
+    Enabled by default: when `agent-bus` is absent or `bus.db` does not exist, all reads stay no-ops.
+    """
+    cfg = _effective_config(config)
+    if not isinstance(cfg, dict) or "bus" not in cfg:
+        return True
+    val = cfg["bus"]
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, dict):
+        return val.get("enabled", True) is not False
+    return True
+
+
+def herdr_metadata_enabled(config: dict | None = None) -> bool:
+    """True when `agent-bus` integration is enabled and `pane.report_metadata` sync is not disabled."""
+    cfg = _effective_config(config)
+    if not is_enabled(cfg):
+        return False
+    val = cfg.get("bus") if isinstance(cfg, dict) else None
+    if isinstance(val, dict):
+        return val.get("herdr_metadata", True) is not False
+    return True
+
+
 def term_slot_for(sid: str | None) -> str | None:
-    """agent-bus terminal slot for a local panel session ID (`wezterm:<gui_pid>:<pane_id>` or `iterm:<uuid>`)."""
+    """agent-bus terminal slot for a local panel session ID (`herdr:<server_id>:<pane_id>`,
+    `wezterm:<gui_pid>:<pane_id>`, or `iterm:<uuid>`)."""
     if not isinstance(sid, str) or not sid:
         return None
+    hd = states.parse_herdr_sid(sid)
+    if hd is not None:
+        return f"herdr:{hd[0]}:{hd[1]}"
     m = WEZTERM_SID_RE.fullmatch(sid)
     if m:
         return f"wezterm:{m.group(1)}:{m.group(2)}"
@@ -745,6 +800,8 @@ def node_error(req: dict, nodes: list[dict]) -> str | None:
 
 def run_action(req: dict, cli: str | None = None, db_path: Path | None = None) -> tuple[bool, str]:
     """Run one validated Tier 1 bus action. Returns (ok, error_or_empty)."""
+    if not is_enabled():
+        return False, "agent-bus integration is disabled in config.json"
     cmd, err = build_command(req, cli=cli)
     if err or not cmd:
         return False, err or "invalid request"
@@ -905,6 +962,8 @@ def register_session(req: dict, rec: dict | None, py: str | None = None) -> tupl
     Returns (ok, code, message). code is "" on success/error, or "no_agy_token" when an agy
     conversation needs `bus agy-capture` inside its own shell first.
     """
+    if not is_enabled():
+        return False, "", "agent-bus integration is disabled in config.json"
     payload, err = validate_register(req, rec)
     if err or not payload:
         return False, "", err or "invalid request"
@@ -1276,6 +1335,8 @@ def validate_send_files(req: dict) -> tuple[dict | None, str | None]:
 def _prepare_send_files(req: dict, py: str | None = None,
                         db_path: Path | None = None) -> tuple[str | None, dict | None, str | None]:
     """Validate and bind a file-send request, returning (python_exe, payload, error)."""
+    if not is_enabled():
+        return None, None, "agent-bus integration is disabled in config.json"
     payload, err = validate_send_files(req)
     if err or not payload:
         return None, None, err or "invalid request"

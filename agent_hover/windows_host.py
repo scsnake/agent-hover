@@ -329,8 +329,9 @@ if (Test-Path -LiteralPath $db) {
 WSL_PART = "\"$S wsl $(if (@(wsl.exe --list --running --quiet) -contains 'DISTRO') { 'running' } else { 'stopped' })\"\n"
 
 
-def collect_script(wsl=None, models=()):
+def collect_script(wsl=None, models=(), *, include_bus: bool | None = None):
     """The read-only PowerShell script for one scan. models: as in remote.collect_script."""
+    want_bus = bus.is_enabled() if include_bus is None else bool(include_bus)
     parts = [SCRIPT]
     for agent, sid, _ in models:
         if not states.UUID_RE.fullmatch(str(sid)):
@@ -339,7 +340,8 @@ def collect_script(wsl=None, models=()):
             parts.append(MODEL_PART.replace("SID", sid))
         elif agent == "codex":
             parts.append(CODEX_MODEL_PART.replace("SID", sid))
-    parts.append(BUS_PART)
+    if want_bus:
+        parts.append(BUS_PART)
     if wsl:
         parts.append(WSL_PART.replace("DISTRO", wsl))
     return "".join(parts) + '"$S end"\n' + END_LINE + "\n"
@@ -509,8 +511,9 @@ def build_rows(parsed, linux, now, cpu=None, prev_rows=None, *, include_linux_ro
                                and p["session_attached"] not in ("", "0")}
         mine.append(key)
 
-    for key, info in bus.match_rows(mine, rows, parsed["bus"], slot_for=lambda key: None).items():
-        rows[key]["bus"] = {**info, "scope": "windows"}  # WSL can have its own bus with the same names
+    if bus.is_enabled():
+        for key, info in bus.match_rows(mine, rows, parsed["bus"], slot_for=lambda key: None).items():
+            rows[key]["bus"] = {**info, "scope": "windows"}  # WSL can have its own bus with the same names
     return rows
 
 
@@ -656,8 +659,9 @@ class WindowsHost(remote.Host):
         return "local", False
 
     def collect(self, models, screens, now, *, require_fresh_wsl=False, update_caches=True, include_nodes=False):
+        bus_on = bus.is_enabled()
         t0_mono = time.monotonic()
-        code, out = self._pipe(POWERSHELL, collect_script(self.wsl, models), 30.0)
+        code, out = self._pipe(POWERSHELL, collect_script(self.wsl, models, include_bus=bus_on), 30.0)
         parsed = remote.parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
             return (None, [], {}, code, out) if include_nodes else (None, {}, code, out)
@@ -670,7 +674,10 @@ class WindowsHost(remote.Host):
         wsl_code, wsl_text = 0, ""
         if wsl_is_running:
             wsl_query_ts = float(now) + (time.monotonic() - t0_mono)
-            wsl_script = remote.collect_script(models, screens) if self.wsl_agents else remote.panes_only_script(screens)
+            wsl_script = (
+                remote.collect_script(models, screens, include_bus=bus_on)
+                if self.wsl_agents else remote.panes_only_script(screens)
+            )
             wsl_code, wsl_text = self.run(wsl_script, _wsl_verified=True)
             linux = remote.parse_output(wsl_text) if wsl_code == 0 else None
             if linux and linux["complete"]:
@@ -707,21 +714,28 @@ class WindowsHost(remote.Host):
                 self.cpu_ms = used
         rows = build_rows(parsed, active_linux, now, cpu, prev_rows=prev_rows, include_linux_rows=self.wsl_agents)
         found = {**parsed.get("models", {}), **found}
-        win_nodes = [{**n, "scope": "windows"} for n in parsed["bus"]]
-        linux_nodes = [{**n, "scope": "wsl"} for n in ((active_linux or {}).get("bus") or [])] if self.wsl_agents else []
+        win_nodes = [{**n, "scope": "windows"} for n in parsed["bus"]] if bus_on else []
+        linux_nodes = (
+            [{**n, "scope": "wsl"} for n in ((active_linux or {}).get("bus") or [])]
+            if (bus_on and self.wsl_agents) else []
+        )
         combined_nodes = win_nodes + linux_nodes
         if update_caches:
             with self.lock:
                 self._set_tmux_topology_locked(active_linux, self.wsl_tmux_ts)
-                self.has_bus = bool(
-                    parsed["has_bus"]
-                    or (self.wsl_agents and active_linux and active_linux.get("has_bus"))
-                    or combined_nodes
-                )
-                if parsed.get("bus_device"):
-                    self.bus_device = parsed["bus_device"]
-                self.wsl_bus_device = ((active_linux or {}).get("bus_device") or None) if self.wsl_agents else None
-                self.nodes = combined_nodes
+                if bus_on:
+                    self.has_bus = bool(
+                        parsed["has_bus"]
+                        or (self.wsl_agents and active_linux and active_linux.get("has_bus"))
+                        or combined_nodes
+                    )
+                    if parsed.get("bus_device"):
+                        self.bus_device = parsed["bus_device"]
+                    self.wsl_bus_device = ((active_linux or {}).get("bus_device") or None) if self.wsl_agents else None
+                    self.nodes = combined_nodes
+                else:
+                    self.has_bus = False
+                    self.nodes = []
         return (rows, combined_nodes, found, 0, out) if include_nodes else (rows, found, 0, out)
 
     def look(self, screens=(), *, require_fresh_wsl=True):

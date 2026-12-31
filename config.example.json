@@ -1,4 +1,12 @@
 {
+  "terminal": "iterm2",
+  "herdr": {
+    "enabled": true
+  },
+  "bus": {
+    "enabled": true,
+    "herdr_metadata": true
+  },
   "panel": {
     "font_size": 12,
     "list_width": 440,

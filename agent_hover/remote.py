@@ -47,11 +47,13 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from agent_hover import agents, bus, quota, states, trusted
+from agent_hover import agents, bus, herdr_cli, quota, states, trusted
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 PANE_RE = re.compile(r"%\d+")
-KEY_RE = re.compile(r"tmux-(\d+)-(\d+)|win-(?:(?:claude|codex|agy)-)?(\d+)")  # win-*: Windows session outside tmux
+HERDR_REMOTE_KEY_RE = re.compile(r"herdr-w(\d+)-p(\d+)")
+KEY_RE = re.compile(r"tmux-(\d+)-(\d+)|win-(?:(?:claude|codex|agy)-)?(\d+)|herdr-w(\d+)-p(\d+)")  # win-*: Windows session outside tmux
+HOST_TYPES = ("tmux", "herdr")
 REMOTE_TERMINALS = ("auto", "wezterm", "iterm2")
 MARK = "@@section"
 # The pane title is last: it is split off last, so it can hold any text (also the separator).
@@ -2772,10 +2774,11 @@ def panes_only_script(screens=()):
     return "\n".join(lines) + "\n"
 
 
-def collect_script(models=(), screens=()):
+def collect_script(models=(), screens=(), *, include_bus: bool | None = None):
     """The read-only script for one scan. models: ("claude" | "codex", session ID, file or None)
     whose model line to read this time (once a minute). screens: tmux panes whose last screen
     lines to read (the Codex panes of the last scan)."""
+    want_bus = bus.is_enabled() if include_bus is None else bool(include_bus)
     fmt = SEP.join("#{%s}" % f for f in FIELDS)
     lines = [f"S={MARK}",
              'echo "$S host $(hostname)"',
@@ -2789,9 +2792,12 @@ def collect_script(models=(), screens=()):
              'for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && { echo "$S claude"; cat "$f"; echo; }; done',
              CODEX_PART.replace("TAIL", str(CODEX_TAIL)),
              CODEX_INDEX_PART,
-             AGY_PART,
-             '[ -n "$(PATH="$HOME/.local/bin:$PATH" command -v bus)" ] && echo "$S hasbus"',
-             BUS_PART]
+             AGY_PART]
+    if want_bus:
+        lines.extend([
+            '[ -n "$(PATH="$HOME/.local/bin:$PATH" command -v bus)" ] && echo "$S hasbus"',
+            BUS_PART,
+        ])
     for agent, sid, path in models:
         if not states.UUID_RE.fullmatch(str(sid)):
             continue
@@ -3115,12 +3121,13 @@ def build_rows(parsed, now):
                      "cpu": cpu, "mem_mb": mem,
                      "active": p["pane_active"] == "1" and p["window_active"] == "1"
                                and p["session_attached"] not in ("", "0")}
-    bus_info = bus.match_rows(
-        list(rows), rows, parsed.get("bus") or [],
-        slot_for=lambda k: f"tmux:{rows[k]['tmux_session']}:{rows[k]['window']}.{rows[k]['pane_index']}",
-    )
-    for k, info in bus_info.items():
-        rows[k]["bus"] = info
+    if bus.is_enabled():
+        bus_info = bus.match_rows(
+            list(rows), rows, parsed.get("bus") or [],
+            slot_for=lambda k: f"tmux:{rows[k]['tmux_session']}:{rows[k]['window']}.{rows[k]['pane_index']}",
+        )
+        for k, info in bus_info.items():
+            rows[k]["bus"] = info
     return rows
 
 
@@ -3869,16 +3876,20 @@ class Host:
 
     def collect(self, models, screens, now):
         """Read the host once: (rows, or None without a full answer; models; exit code; output)."""
+        bus_on = bus.is_enabled()
         tmux_query_ts = float(now)
-        code, out = self.run(collect_script(models, screens))
+        code, out = self.run(collect_script(models, screens, include_bus=bus_on))
         parsed = parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
             return None, {}, code, out
         with self.lock:
             self._set_tmux_topology_locked(parsed, tmux_query_ts)
-            self.has_bus, self.nodes = parsed["has_bus"], list(parsed["bus"])
-            if parsed.get("bus_device"):
-                self.bus_device = parsed["bus_device"]
+            if bus_on:
+                self.has_bus, self.nodes = parsed["has_bus"], list(parsed["bus"])
+                if parsed.get("bus_device"):
+                    self.bus_device = parsed["bus_device"]
+            else:
+                self.has_bus, self.nodes = False, []
         return build_rows(parsed, now), parsed["models"], code, out
 
     def scan(self, now=None):
@@ -3984,7 +3995,8 @@ class Host:
     def look(self, screens=()):
         """(rows, agent-bus nodes) of the host right now, for a check before an action; None: no answer."""
         self.touch()
-        code, out = self.run(collect_script((), screens))
+        bus_on = bus.is_enabled()
+        code, out = self.run(collect_script((), screens, include_bus=bus_on))
         parsed = parse_output(out) if code == 0 else None
         if not parsed or not parsed["complete"]:
             return None
@@ -3999,7 +4011,7 @@ class Host:
                         and old.get("agent_session") == r.get("agent_session")
                         and old.get("question") == r.get("question"))
                 r["since"] = old["since"] if same else now
-        return rows, parsed["bus"]
+        return rows, (parsed["bus"] if bus_on else [])
 
     def script(self):
         return collect_script()
@@ -4107,9 +4119,363 @@ class Host:
             return None
 
 
+def herdr_remote_key(pane_id: str | None) -> str | None:
+    """'herdr-w<N>-p<M>' key for remote Herdr pane 'w<N>:p<M>'."""
+    pm = states.HERDR_PANE_ID_RE.fullmatch(str(pane_id or "").strip())
+    return f"herdr-{pm.group(1)}-{pm.group(2)}" if pm else None
+
+
+def build_herdr_remote_rows(
+    snapshot: dict,
+    now: float,
+    *,
+    prev_rows: dict[str, dict] | None = None,
+    bus_nodes: list[dict] | None = None,
+    read_pane_fn=None,
+) -> dict[str, dict]:
+    """Build remote `{key: row}` from a Herdr `SessionSnapshot` (`herdr --machine <label> api snapshot`)."""
+    extra = [a for a in agents.AGENTS if a not in ("claude", "codex", "agy")]
+    panes, focused_sid = herdr_cli.parse_snapshot(
+        snapshot, Path("/remote/herdr.sock"), extra_agents=extra,
+    )
+    rows: dict[str, dict] = {}
+    prev_map = prev_rows if isinstance(prev_rows, dict) else {}
+    nodes = list(bus_nodes or ())
+    slot_by_native: dict[tuple[str, str], str] = {}
+    for n in nodes:
+        if (
+            isinstance(n, dict)
+            and n.get("gone_at") is None
+            and isinstance(n.get("kind"), str)
+            and isinstance(n.get("native_id"), str)
+            and isinstance(n.get("term_slot"), str)
+            and n["term_slot"].startswith("herdr:")
+        ):
+            slot_by_native[(n["kind"], n["native_id"])] = n["term_slot"]
+    for p in panes:
+        if not p.agent:
+            continue
+        key = herdr_remote_key(p.pane_id)
+        pm = states.HERDR_PANE_ID_RE.fullmatch(p.pane_id)
+        if not key or not pm:
+            continue
+        prev = prev_map.get(key) if isinstance(prev_map.get(key), dict) else None
+        raw_st_low = (p.agent_status or "").strip().lower()
+        status_known = raw_st_low in ("idle", "done", "working", "blocked")
+        mapped = herdr_cli.map_agent_status(p.agent_status) or states.IDLE
+        same_session = bool(
+            prev
+            and prev.get("agent") == p.agent
+            and prev.get("agent_session") == p.agent_session_id
+        )
+        prev_seq = prev.get("herdr_completion_seq") if same_session else None
+        seq_bumped = (
+            prev_seq is not None
+            and p.completion_seq is not None
+            and p.completion_seq > prev_seq
+        )
+        force_new_since = False
+        if seq_bumped and mapped in (states.IDLE, states.DONE):
+            mapped = states.DONE
+            force_new_since = True
+        elif same_session and prev.get("state") == states.DONE and not seq_bumped and mapped == states.IDLE:
+            mapped = states.DONE
+        is_blocked = raw_st_low == "blocked"
+        waiting = mapped == states.WAITING
+        question = None
+        if waiting and callable(read_pane_fn):
+            scr_lines = [ln for ln in (read_pane_fn(p.pane_id) or ()) if isinstance(ln, str) and ln.strip()]
+            question = screen_text(scr_lines) if scr_lines else (
+                prev.get("question") if (same_session and prev.get("state") == states.WAITING) else None
+            )
+        row_since = now
+        if (
+            not force_new_since
+            and same_session
+            and prev.get("state") == mapped
+            and (not waiting or prev.get("question") == question)
+            and isinstance(prev.get("since"), (int, float))
+        ):
+            row_since = float(prev["since"])
+        title = agents.clean_name(p.title)
+        if p.agent == "agy" and title in AGY_TITLES:
+            title = ""
+        row_name = title or Path(p.cwd or p.agent).name
+        slot = slot_by_native.get((p.agent, p.agent_session_id)) if p.agent_session_id else None
+        if slot and not slot.endswith(f":{p.pane_id}"):
+            slot = None
+        rows[key] = {
+            "key": key,
+            "pane": p.pane_id,
+            "herdr_workspace_id": p.workspace_id,
+            "herdr_tab_id": p.tab_id,
+            "term_slot": slot,
+            "tmux_session": p.workspace_label or p.workspace_id,
+            "window": str(p.tab_num),
+            "pane_index": pm.group(2)[1:],
+            "window_name": p.tab_label,
+            "name": row_name,
+            "agent": p.agent,
+            "state": mapped,
+            "detail": "blocked" if waiting else "",
+            "cwd": p.cwd,
+            "question": question if waiting else None,
+            "resets_at": None,
+            "since": row_since,
+            "synthetic_since": False,
+            "herdr_completion_seq": p.completion_seq,
+            "agent_session": p.agent_session_id,
+            "path": p.agent_session_path,
+            "blocked": is_blocked,
+            "screen_read": status_known,
+            "status_known": status_known,
+            "screen_state": False,
+            "quota": None,
+            "status": None,
+            "cpu": None,
+            "mem_mb": None,
+            "active": bool(p.focused or (focused_sid and p.sid == focused_sid)),
+        }
+    if bus.is_enabled() and nodes:
+        bus_info = bus.match_rows(
+            list(rows), rows, nodes,
+            slot_for=lambda _k: None,
+        )
+        for k, info in bus_info.items():
+            rows[k]["bus"] = info
+    return rows
+
+
+def valid_herdr_machine(value) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and not value.strip().startswith("-")
+        and not any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in value.strip())
+    )
+
+
+class HerdrRemoteHost(Host):
+    """Remote host backed by `herdr --machine <label> api snapshot` (zero tmux required)."""
+
+    is_herdr = True
+
+    def __init__(self, cfg, log=None, default_terminal="auto", default_trust=False,
+                 default_idle_interval=None, default_trusted_tags=None, default_permissions=None):
+        raw_machine = cfg.get("machine") if cfg.get("machine") is not None else cfg.get("name")
+        if not valid_herdr_machine(raw_machine):
+            raise ValueError(f'invalid Herdr "machine" selector: {raw_machine!r}')
+        self.machine = str(raw_machine).strip()
+        self.host_os = str(cfg.get("os") or "").strip().lower()
+        minfo = herdr_cli.machine_info(self.machine)
+        saved_target = (minfo.get("target") if isinstance(minfo, dict) else None) or ""
+        saved_sess = (minfo.get("session") if isinstance(minfo, dict) else None) or "default"
+        self._herdr_session = saved_sess.strip() if isinstance(saved_sess, str) and saved_sess.strip() else "default"
+        eff_cfg = dict(cfg)
+        raw_conn = eff_cfg.get("connect")
+        self._explicit_connect = bool(
+            isinstance(raw_conn, list) and raw_conn and all(isinstance(x, str) and x for x in raw_conn)
+        )
+        resolved_target = (saved_target.strip() if isinstance(saved_target, str) and saved_target.strip() else "") or self.machine
+        if resolved_target.startswith("-"):
+            raise ValueError(f"invalid Herdr SSH target: {resolved_target!r}")
+        self._ssh_target = resolved_target
+        if not self._explicit_connect:
+            eff_cfg["connect"] = ["ssh", resolved_target]
+        super().__init__(
+            eff_cfg,
+            log=log,
+            default_terminal=default_terminal,
+            default_trust=default_trust,
+            default_idle_interval=default_idle_interval,
+            default_trusted_tags=default_trusted_tags,
+            default_permissions=default_permissions,
+        )
+
+    def config_signature(self):
+        return (*super().config_signature(), self.machine, self.host_os, self._explicit_connect)
+
+    @property
+    def ssh_target_host(self) -> str:
+        return self._ssh_target
+
+    @property
+    def herdr_session(self) -> str:
+        return self._herdr_session
+
+    def _machine_matches_connect(self, machine_target: str) -> bool:
+        """True when `self.user_connect` (explicit or synthesized) targets the exact same endpoint as `machine_target`."""
+        if not machine_target or machine_target.startswith("-"):
+            return False
+        m_dest = ssh_destination(["ssh", machine_target])
+        c_dest = self.ssh_destination()
+        if m_dest is not None and c_dest is not None:
+            return _dest_network_route(m_dest) == _dest_network_route(c_dest) and m_dest[0] == c_dest[0]
+        if (
+            len(self.user_connect) == 2
+            and Path(self.user_connect[0]).name.lower() == "ssh"
+        ):
+            return self.user_connect[1].strip().lower() == machine_target.strip().lower()
+        return False
+
+    def check_trust(self):
+        """Verify trust against BOTH `self.machine`'s live saved Herdr target and `self.user_connect`."""
+        with self.lock:
+            if self._stopped or self.stopped.is_set():
+                self.trusted = False
+                return False
+            rule = self.trust_rule
+            tags = self.trusted_tags
+        minfo = herdr_cli.machine_info(self.machine)
+        live_target = (
+            minfo.get("target").strip()
+            if isinstance(minfo, dict) and isinstance(minfo.get("target"), str) and minfo.get("target").strip()
+            else ""
+        )
+        if isinstance(minfo, dict) and isinstance(minfo.get("session"), str) and minfo.get("session").strip():
+            self._herdr_session = minfo["session"].strip()
+        if not (self.can_act and rule) or not live_target or not self._machine_matches_connect(live_target):
+            now = False
+        elif rule is True:
+            self._ssh_target = live_target
+            now = True
+        else:
+            m_connect = ["ssh", live_target]
+            try:
+                m_ok = bool(trusted.in_tailnet(m_connect, rule=str(rule), trusted_tags=tags))
+            except TypeError:
+                m_ok = bool(trusted.in_tailnet(m_connect))
+            if m_ok and self._explicit_connect:
+                try:
+                    c_ok = bool(trusted.in_tailnet(self.user_connect, rule=str(rule), trusted_tags=tags))
+                except TypeError:
+                    c_ok = bool(trusted.in_tailnet(self.user_connect))
+                now = m_ok and c_ok
+            else:
+                now = m_ok
+            if now:
+                self._ssh_target = live_target
+        ts = time.time()
+        with self.lock:
+            if self._stopped or self.stopped.is_set():
+                self.trusted = False
+                return False
+            changed = now != self.trusted
+            self.trusted, self.trust_ts = now, ts
+        if changed:
+            self.log("remote_trust", host=self.name, trusted=now, rule=rule)
+        return now
+
+    def default_attach(self):
+        cmd = ["herdr", "--remote", self._ssh_target]
+        if self._herdr_session and self._herdr_session != "default" and not self._herdr_session.startswith("-"):
+            cmd.extend(["--session", self._herdr_session])
+        return shlex.join(cmd)
+
+    def attach_command(self, row):
+        if not self.attach or not states.HERDR_PANE_ID_RE.fullmatch(str(row.get("pane", ""))):
+            return None
+        window = str(row.get("window", ""))
+        try:
+            return self.attach.format(
+                host=self.name,
+                machine=shlex.quote(self.machine),
+                pane=row["pane"],
+                window=window if window.isdigit() else "",
+                session=shlex.quote(str(row.get("tmux_session", ""))),
+            )
+        except (KeyError, IndexError, ValueError):
+            return None
+
+    def script(self):
+        return f"herdr --machine {shlex.quote(self.machine)} api snapshot\n"
+
+    def _probe_remote_bus(self) -> tuple[bool, list[dict], str]:
+        """Best-effort read-only `agent-bus` node snapshot over SSH on POSIX hosts (never fails Herdr scan)."""
+        if not bus.is_enabled() or self.host_os == "windows":
+            return False, [], ""
+        probe_sh = "\n".join([
+            f"S={MARK}",
+            '[ -n "$(PATH="$HOME/.local/bin:$PATH" command -v bus)" ] && echo "$S hasbus"',
+            BUS_PART,
+            'echo "$S end"',
+        ])
+        code, out = self.run(probe_sh, timeout=8.0)
+        parsed = parse_output(out) if code == 0 else None
+        if not parsed or not parsed["complete"]:
+            return False, [], ""
+        return bool(parsed["has_bus"]), list(parsed["bus"]), str(parsed.get("bus_device") or "")
+
+    def collect(self, models, screens, now):
+        _ = (models, screens)
+        snap, code, err = herdr_cli.machine_snapshot(self.machine, timeout=15.0)
+        if snap is None:
+            return None, {}, code, err
+        has_bus, bus_nodes, bdev = self._probe_remote_bus()
+        with self.lock:
+            prev_rows = dict(self.rows)
+        rows = build_herdr_remote_rows(
+            snap,
+            now,
+            prev_rows=prev_rows,
+            bus_nodes=bus_nodes,
+            read_pane_fn=lambda pid: herdr_cli.machine_pane_read(self.machine, pid, lines=25, timeout=5.0),
+        )
+        with self.lock:
+            self.has_bus = has_bus
+            self.nodes = bus_nodes
+            if bdev:
+                self.bus_device = bdev
+        return rows, {}, 0, ""
+
+    def look(self, screens=()):
+        _ = screens
+        self.touch()
+        now = time.time()
+        snap, _, _ = herdr_cli.machine_snapshot(self.machine, timeout=15.0)
+        if snap is None:
+            return None
+        _, bus_nodes, _ = self._probe_remote_bus()
+        with self.lock:
+            prev_rows = dict(self.rows)
+        rows = build_herdr_remote_rows(snap, now, prev_rows=prev_rows, bus_nodes=bus_nodes)
+        return rows, bus_nodes
+
+    def peek(self, pane):
+        self.touch()
+        if not states.HERDR_PANE_ID_RE.fullmatch(str(pane or "")):
+            return []
+        self.log("remote_command", host=self.name, command=f"herdr --machine {self.machine} pane read {pane}")
+        return herdr_cli.machine_pane_read(self.machine, str(pane), lines=60, timeout=10.0)
+
+    def select(self, pane):
+        self.touch()
+        p_str = str(pane or "").strip()
+        if not states.HERDR_PANE_ID_RE.fullmatch(p_str):
+            return False
+        ws_id, tab_id, has_ag = "", "", True
+        with self.lock:
+            for r in self.rows.values():
+                if r.get("pane") == p_str:
+                    ws_id = str(r.get("herdr_workspace_id") or "")
+                    tab_id = str(r.get("herdr_tab_id") or "")
+                    has_ag = bool(r.get("agent"))
+                    break
+        self.log("remote_command", host=self.name, command=f"herdr --machine {self.machine} agent focus {p_str}")
+        return herdr_cli.machine_focus_pane(
+            self.machine, p_str, workspace_id=ws_id, tab_id=tab_id, has_agent=has_ag, timeout=10.0,
+        )
+
+    def clients(self):
+        return []
+
+    def client_snapshot(self):
+        return [], set()
+
+
 def load_hosts(config, log=None, start=False):
-    """Hosts from config.json "remote": {"hosts": [...]}. A host needs a "name" and a "connect"
-    command; without them it is skipped, and nothing connects. None by default."""
+    """Hosts from config.json "remote": {"hosts": [...]}. A tmux/Windows host needs a "name" and a "connect"
+    command; a `"type": "herdr"` host needs a "name" (with optional `"machine"` and `"connect"`)."""
     from agent_hover import windows_host  # it imports this module
     remote = config.get("remote") if isinstance(config.get("remote"), dict) else {}
     default_terminal = _norm_terminal(remote.get("terminal"), default="auto")
@@ -4130,21 +4496,37 @@ def load_hosts(config, log=None, start=False):
         if not isinstance(cfg, dict) or cfg.get("enabled", True) is False:
             continue
         name, connect = cfg.get("name"), cfg.get("connect")
+        raw_type = str(cfg.get("type") or "tmux").strip().lower()
+        if raw_type not in HOST_TYPES:
+            say("remote_skip", why="bad host type", name=str(name)[:64])
+            continue
+        is_herdr = raw_type == "herdr"
         if not (isinstance(name, str) and NAME_RE.fullmatch(name) and name not in names):
             say("remote_skip", why="bad or repeated name", name=str(name)[:64])
             continue
-        if not (isinstance(connect, list) and connect and all(isinstance(x, str) and x for x in connect)):
-            say("remote_skip", why="no connect command", name=name)
-            continue  # no connect command, no connection
+        if is_herdr:
+            raw_machine = cfg.get("machine") if cfg.get("machine") is not None else name
+            if not valid_herdr_machine(raw_machine):
+                say("remote_skip", why="bad herdr machine", name=name)
+                continue
+            if connect is not None and not (
+                isinstance(connect, list) and connect and all(isinstance(x, str) and x for x in connect)
+            ):
+                say("remote_skip", why="bad connect command", name=name)
+                continue
+        else:
+            if not (isinstance(connect, list) and connect and all(isinstance(x, str) and x for x in connect)):
+                say("remote_skip", why="no connect command", name=name)
+                continue  # no connect command, no connection
         windows = cfg.get("os") == "windows"
-        if windows and not windows_host.valid_wsl(cfg.get("wsl")):
+        if windows and not is_herdr and not windows_host.valid_wsl(cfg.get("wsl")):
             say("remote_skip", why="bad wsl name", name=name)
             continue
         if "wsl_agents" in cfg and not isinstance(cfg["wsl_agents"], bool):
             say("remote_skip", why="bad wsl_agents value", name=name)
             continue
         names.add(name)
-        kind = windows_host.WindowsHost if windows else Host
+        kind = HerdrRemoteHost if is_herdr else (windows_host.WindowsHost if windows else Host)
         hosts.append(kind(cfg, log=log, default_terminal=default_terminal,
                           default_trust=remote.get("trusted", False),
                           default_idle_interval=default_idle_interval,

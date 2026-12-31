@@ -16,7 +16,7 @@ import socket
 import subprocess
 from pathlib import Path
 
-from agent_hover import bus
+from agent_hover import agents, bus, herdr_cli, states
 
 TAILSCALE = ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale",
              "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
@@ -511,6 +511,10 @@ def _change(host, script: str) -> tuple[int | None, str]:
 
 def run_action(host, req: dict, row: dict | None = None) -> tuple[bool, str]:
     """bus.run_action on the host. The request gives the lead as the host names it. Returns (ok, error)."""
+    if not bus.is_enabled():
+        return False, "agent-bus integration is disabled in config.json"
+    if getattr(host, "is_herdr", False) and getattr(host, "host_os", "") == "windows":
+        return False, "Windows Herdr hosts do not support POSIX sh remote bus actions"
     cmd, err = bus.build_command(req, cli="bus")
     if err or not cmd:
         return False, err or "invalid request"
@@ -532,15 +536,23 @@ def run_action(host, req: dict, row: dict | None = None) -> tuple[bool, str]:
 
 def register(host, req: dict, row: dict) -> tuple[bool, str, str]:
     """bus.register_session on the host, for a session that is not on its bus: (ok, code, message)."""
+    if not bus.is_enabled():
+        return False, "", "agent-bus integration is disabled in config.json"
+    if getattr(host, "is_herdr", False) and getattr(host, "host_os", "") == "windows":
+        return False, "", "Windows Herdr hosts do not support POSIX sh remote bus registration"
     payload, err = bus.validate_register(req, row)
     if err or not payload:
         return False, "", err or "invalid request"
     if payload["lead"] not in (None, "none") and "/" not in payload["lead"] and not payload.get("lead_session"):
         return False, "", f"cannot verify the lead @{payload['lead']}"
-    payload["term_slot"] = (
-        f"tmux:{row['tmux_session']}:{row['window']}.{row['pane_index']}"
-        if row.get("pane") and row.get("tmux_session") else None
-    )
+    if getattr(host, "is_herdr", False):
+        slot = row.get("term_slot")
+        payload["term_slot"] = slot if isinstance(slot, str) and slot.startswith("herdr:") else None
+    else:
+        payload["term_slot"] = (
+            f"tmux:{row['tmux_session']}:{row['window']}.{row['pane_index']}"
+            if row.get("pane") and row.get("tmux_session") else None
+        )
     host.log("remote_command", host=host.name, command=f"agent-bus {payload['action']}",
              agent=payload["agent"], agent_session=payload["agent_session"], lead=payload["lead"])
     if _is_windows_scope(host, req=req, row=row):
@@ -601,8 +613,39 @@ def close_script(row: dict) -> str | None:
         f"'display-message -p {CHANGED}'"])
 
 
+def _close_herdr_pane(host, row: dict) -> str | None:
+    """Close a remote Herdr pane after re-verifying trust, `(agent, agent_session)`, and idle/done status."""
+    if not host.check_trust():
+        return f"{host.name} is not a trusted device"
+    touch = getattr(host, "touch", None)
+    if callable(touch):
+        touch()
+    pane = str(row.get("pane") or "").strip()
+    expected_agent = row.get("agent")
+    expected_sid = str(row.get("agent_session") or "").strip()
+    machine = str(getattr(host, "machine", "") or "").strip()
+    if not (machine and states.HERDR_PANE_ID_RE.fullmatch(pane) and expected_agent and SID_RE.fullmatch(expected_sid)):
+        return "cannot verify the pane"
+    snap, _, _ = herdr_cli.machine_snapshot(machine, timeout=10.0)
+    if snap is None:
+        return f"{host.name} did not answer"
+    extra = [a for a in agents.AGENTS if a not in ("claude", "codex", "agy")]
+    panes, _ = herdr_cli.parse_snapshot(snap, Path("/remote/herdr.sock"), extra_agents=extra)
+    match = next((p for p in panes if p.pane_id == pane), None)
+    if match is None or (match.agent, match.agent_session_id) != (expected_agent, expected_sid):
+        return "another session runs in that pane now; try again"
+    raw_st = (match.agent_status or "").strip().lower()
+    if raw_st not in ("idle", "done"):
+        return f"{row.get('name') or pane} works or waits now"
+    host.log("remote_command", host=host.name, command=f"herdr --machine {machine} pane close {pane}")
+    ok, err = herdr_cli.machine_close_pane(machine, pane, timeout=10.0)
+    return None if ok else (err or "herdr did not close the pane")
+
+
 def close_pane(host, row: dict) -> str | None:
     """Close the pane of a row from a fresh look, with its agent. None, or why not."""
+    if getattr(host, "is_herdr", False):
+        return _close_herdr_pane(host, row)
     if (str(row.get("key") or "").startswith("win-")
             or row.get("win_native") is True
             or (row.get("bus") or {}).get("scope") == "windows"

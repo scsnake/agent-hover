@@ -25,12 +25,18 @@ import threading
 import time
 from pathlib import Path
 
-from agent_hover import activity, agents, bus, commands, marks, quota, remote, reopen, search, sleeps, states, subagents, trusted, wezterm_cli
+from agent_hover import activity, agents, bus, commands, herdr_cli, marks, quota, remote, reopen, search, sleeps, states, subagents, trusted, wezterm_cli
 from agent_hover.agents import (CLAUDE_SESSIONS, CLAUDE_STATUS, CODEX_PIDS, as_pid, child_map,  # noqa: F401
                                claude_session, clean_name, codex_main_rollout, codex_turn_update,
                                agy_conversation, agy_process_info, detect_agent, process_table, seed_record, title_state,
                                tree_usage, with_agy_session, with_claude_session, with_codex_session)
 from agent_hover.backends import iterm2_backend
+from agent_hover.backends.herdr_backend import (
+    HerdrBackend,
+    HerdrError,
+    HybridBackend,
+    is_remote_herdr_client_cmdline,
+)
 from agent_hover.backends.iterm2_backend import ITerm2Backend, connection_closed, iterm2_api_enabled, iterm2_connectable  # noqa: F401
 from agent_hover.backends.wezterm_backend import WezTermBackend, WezTermError
 from agent_hover.rules import Config, Tab, decide
@@ -464,7 +470,8 @@ def write_panel(rows, apply, update=False, reopen_offer=None, asleep=None, bus_l
             r["order"] = _clean_row_order(r["order"])
         if not _is_finite_num(r.get("since")):
             r["since"] = now
-    bus.group_rows(rows)
+    if bus.is_enabled():
+        bus.group_rows(rows)
     rows.sort(key=lambda r: (r.get("order") or [REMOTE_RANK * 2], r.get("name") or ""))  # no order: older callers
     if asleep is not None:
         for r in rows:
@@ -1155,7 +1162,7 @@ async def _agy_live_session(term, sid, expected_conv):
     if term is None:
         return False, None
     try:
-        if getattr(term, "name", "") == "wezterm":
+        if getattr(term, "name", "") in ("wezterm", "herdr") or states.HERDR_ID_RE.fullmatch(str(sid)):
             refresh_fn = getattr(term, "refresh", None)
             if callable(refresh_fn):
                 maybe = refresh_fn()
@@ -1538,6 +1545,8 @@ async def _exec_far_action(host, key, req, hosts=(), notice_ref=None):
                 return "the session is gone", ""
             if row["agent"] in ("codex", "agy") and not row.get("screen_read"):
                 return f"cannot read the screen of {row['name']}", ""
+            if getattr(host, "is_herdr", False) and not row.get("status_known", True):
+                return f"cannot verify the status of {row['name']}", ""
             if row.get("blocked"):
                 return f"{row['name']} waits for you (see the pane)", ""
             if row["state"] not in (states.IDLE, states.DONE):  # done: the last turn of a Codex session ended
@@ -1639,6 +1648,12 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
                 if not authenticated and action not in SAFE_FILE_ACTIONS:
                     log("untrusted_ipc", source="file", peer_pid=None, action=action, session=sid)
                     continue
+                if action in (*bus.BUS_ACTIONS, *bus.BUS_REGISTER_ACTIONS, bus.BUS_DROP_ACTION) and not bus.is_enabled():
+                    msg = "agent-bus integration is disabled in config.json"
+                    log("request_rejected", action=action, session=sid, why=msg)
+                    _set_notice(bus_notice, msg, ok=False)
+                    notify("agent-bus disabled", msg)
+                    continue
                 far = remote.split_sid(sid)
                 host = next((h for h in hosts if far and h.name == far[0]), None)
                 row = host.fresh_rows().get(far[1]) if host else None
@@ -1682,6 +1697,9 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
                     await write_peek(term, sid)
                     continue
                 if action == "hide" and sid and not far:
+                    if states.HERDR_ID_RE.fullmatch(str(sid)):
+                        log("hide", session=sid, ok=False, why="herdr pane")
+                        continue
                     rec = states.read_state(sid) or {}
                     ok = (apply and focus is not None and sid not in buried_now and bool(rec.get("state"))
                           and await bury(term, sid, focus, ours, "hide: by hand", by_hand=True))
@@ -1755,6 +1773,11 @@ async def handle_requests(term, ours, last_focus, hosts=(), remote_tabs=None, hi
                     lag_s=round(time.time() - _num_ts(req.get("ts"), time.time()), 2))
             except WezTermError as e:
                 log("wezterm_request_failed",
+                    action=str((req or {}).get("action") or "")[:64],
+                    session=str((req or {}).get("session") or "")[:64],
+                    error=str(e)[:200])
+            except HerdrError as e:
+                log("herdr_request_failed",
                     action=str((req or {}).get("action") or "")[:64],
                     session=str((req or {}).get("session") or "")[:64],
                     error=str(e)[:200])
@@ -1939,6 +1962,8 @@ async def remote_tag(term, sid, remote_tabs):
 def _host_transports(host):
     """Executable names that can hold a live remote connection for `host` (`ssh`, `mosh-client`, ...)."""
     names = {"ssh"}
+    if getattr(host, "is_herdr", False):
+        names.add("herdr")
     if getattr(host, "user_connect", None):
         names.add(Path(host.user_connect[0]).name)
     attach = getattr(host, "attach", None)
@@ -1963,7 +1988,7 @@ async def _attached_remote_target(term, host, tmux_session, wz_panes, row_pane="
     else:
         clients, unidentified = await asyncio.to_thread(host.clients), set()
     all_attached = None if unidentified is None else ({c[0] for c in clients} | set(unidentified))
-    iterm_term = term if (term is not None and getattr(term, "name", "iterm2") != "wezterm") else None
+    iterm_term = _unwrap_iterm_backend(term)
     iterm_ttys = {}
     iterm_titles = {}
     for s in iterm_term.session_ids(managed=False, minimized=False) if iterm_term is not None else ():
@@ -2348,9 +2373,27 @@ async def wezterm_focus_tag(hosts, remote_tabs, wz_state, now, background=True):
             return ""
         t_hname, _, t_sess = tag.partition(":")
         tag_host = next((h for h in hosts if h.name == t_hname), None)
+        if tag_host is None:
+            return ""
+        if getattr(tag_host, "is_herdr", False) and job in ("herdr", "herdr.exe"):
+            cmds = (await asyncio.to_thread(remote.local_tty_commands, {pane.tty})).get(pane.tty) or []
+            ok_herdr = any(
+                is_remote_herdr_client_cmdline(
+                    c,
+                    target=getattr(tag_host, "ssh_target_host", tag_host.name),
+                    session=getattr(tag_host, "herdr_session", "default"),
+                )
+                for c in cmds
+            )
+            if not ok_herdr:
+                wz_state["verified_pids"].pop(pane.sid, None)
+                remote_tabs.pop(pane.sid, None)
+                wezterm_cli.save_remote_tabs(remote_tabs)
+                return ""
+            return tag
         return (
             tag
-            if (tag_host is not None and job in _paired_host_transports(tag_host, t_sess, hosts, now))
+            if job in _paired_host_transports(tag_host, t_sess, hosts, now)
             else ""
         )
     probe_key = (pane.sid, fg_pid)
@@ -2371,6 +2414,162 @@ async def wezterm_focus_tag(hosts, remote_tabs, wz_state, now, background=True):
     return tag if valid else ""
 
 
+def _unwrap_iterm_backend(term):
+    base = term.primary if isinstance(term, HybridBackend) else term
+    return base if (base is not None and getattr(base, "name", "iterm2") == "iterm2") else None
+
+
+async def _raise_herdr_remote(term, host, row, remote_tabs) -> bool:
+    """Focus `row['pane']` on a remote Herdr server and raise or open a local `herdr --remote` tab."""
+    if await asyncio.to_thread(host.select, row["pane"]) is False:
+        log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="remote select failed")
+        return False
+    tag = f"{host.name}:herdr"
+    target_host = getattr(host, "ssh_target_host", host.name)
+    target_session = getattr(host, "herdr_session", "default")
+    command = host.attach_command(row)
+    pref = getattr(host, "terminal", "auto")
+    sock, gui_pid = wezterm_cli.gui_socket_and_pid()
+    sock_info = (sock, gui_pid) if (sock is not None and gui_pid is not None) else None
+    wz_panes, wz_focused_sid, wz_active_ws, wz_gui_pid = await wezterm_cli.snapshot(sock_info=sock_info)
+    if sock_info is None and wz_gui_pid is not None:
+        sock_info = wezterm_cli.socket_for_sid(wezterm_cli.make_sid(wz_gui_pid, 0))
+    live_wz_sids = {p.sid for p in wz_panes}
+    wezterm_cli.prune_remote_tabs(remote_tabs, live_wz_sids)
+    iterm_term = _unwrap_iterm_backend(term)
+
+    wz_hit = None
+    for p in wz_panes:
+        p_job = await asyncio.to_thread(wezterm_cli.tty_foreground_job, p.tty)
+        p_cmds = (
+            (await asyncio.to_thread(remote.local_tty_commands, {p.tty})).get(p.tty) or []
+            if p.tty and (p_job or "").lower() in ("herdr", "herdr.exe") else []
+        )
+        matches_remote = any(
+            is_remote_herdr_client_cmdline(c, target=target_host, session=target_session) for c in p_cmds
+        )
+        if remote_tabs.get(p.sid) == tag:
+            if (p_job or "").lower() in ("herdr", "herdr.exe"):
+                if matches_remote:
+                    wz_hit = (p, "active")
+                    break
+                remote_tabs.pop(p.sid, None)
+                wezterm_cli.save_remote_tabs(remote_tabs)
+            elif p_job in remote.SHELLS:
+                wz_hit = (p, "reconnect")
+                break
+        if matches_remote:
+            wz_hit = (p, "active")
+            break
+
+    it_hit = None
+    for s in iterm_term.session_ids(managed=False, minimized=False) if iterm_term is not None else ():
+        try:
+            s_tag = await remote_tag(iterm_term, s, remote_tabs)
+            s_job = await iterm_term.get(s, "job_name")
+            s_cmd = ""
+            with contextlib.suppress(Exception):
+                s_cmd = await iterm_term.get(s, "command_line") or ""
+            matches_it_remote = is_remote_herdr_client_cmdline(
+                s_cmd, target=target_host, session=target_session,
+            )
+            if s_tag == tag:
+                if matches_it_remote:
+                    it_hit = (s, "active")
+                    break
+                if s_job in remote.SHELLS and not s_cmd.strip().startswith("herdr"):
+                    it_hit = (s, "reconnect")
+                    break
+                await iterm_term.set_tag(s, "")
+                remote_tabs[s] = ""
+            if matches_it_remote:
+                it_hit = (s, "active")
+                break
+        except Exception:  # noqa: BLE001
+            continue
+
+    picked_kind, picked = None, None
+    if pref == "iterm2" and it_hit is not None:
+        picked_kind, picked = "iterm2", it_hit
+    elif wz_hit is not None:
+        picked_kind, picked = "wezterm", wz_hit
+    elif it_hit is not None:
+        picked_kind, picked = "iterm2", it_hit
+
+    if picked is not None:
+        obj, mode = picked
+        if picked_kind == "wezterm":
+            bound_sock = sock_info if (sock_info and sock_info[1] == obj.gui_pid) else wezterm_cli.socket_for_sid(obj.sid)
+            if bound_sock is None:
+                return False
+            if mode == "reconnect":
+                if not command or not await wezterm_cli.send_text(
+                    obj.pane_id, command + "\n", sock_info=bound_sock, require_socket=True,
+                ):
+                    return False
+            remote_tabs[obj.sid] = tag
+            wezterm_cli.save_remote_tabs(remote_tabs)
+            if not await wezterm_cli.activate_pane(obj.pane_id, sock_info=bound_sock, require_socket=True):
+                return False
+            log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=obj.sid, terminal="wezterm")
+            return True
+        if mode == "reconnect":
+            if not command:
+                return False
+            await iterm_term.send_text(obj, command + "\n")
+        await iterm_term.set_tag(obj, tag)
+        remote_tabs[obj] = tag
+        await iterm_term.activate(obj)
+        log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=obj, terminal="iterm2")
+        return True
+
+    if not command:
+        log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="no attach command")
+        return False
+
+    if pref == "wezterm" or (iterm_term is None and wz_gui_pid):
+        use_wezterm = True
+    elif pref == "iterm2" and iterm_term is not None:
+        use_wezterm = False
+    else:
+        use_wezterm = bool(wz_gui_pid) and (
+            iterm_term is None or await asyncio.to_thread(wezterm_cli.is_frontmost)
+        )
+
+    if use_wezterm and wz_gui_pid:
+        focused_wp = next((p for p in wz_panes if p.sid == wz_focused_sid and p.workspace == wz_active_ws), None)
+        any_vis = focused_wp or next((p for p in wz_panes if p.workspace == wz_active_ws), None)
+        win_id = any_vis.window_id if any_vis is not None else None
+        spawned = await wezterm_cli.spawn_tab(window_id=win_id, workspace=wz_active_ws, sock_info=sock_info)
+        if spawned is not None:
+            new_sid, new_pane_id = spawned
+            await asyncio.sleep(0.5)
+            bound_new = wezterm_cli.socket_for_sid(new_sid) or sock_info
+            if bound_new is None or not await wezterm_cli.send_text(
+                new_pane_id, command + "\n", sock_info=bound_new, require_socket=True,
+            ):
+                return False
+            remote_tabs[new_sid] = tag
+            wezterm_cli.save_remote_tabs(remote_tabs)
+            if not await wezterm_cli.activate_pane(new_pane_id, sock_info=bound_new, require_socket=True):
+                return False
+            log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=new_sid, terminal="wezterm")
+            return True
+
+    target_term = iterm_term or term
+    if target_term is None:
+        log("remote_raise", host=host.name, pane=row["pane"], ok=False, why="no local terminal")
+        return False
+    it_target = await new_front_tab(target_term)
+    await target_term.set_tag(it_target, tag)
+    remote_tabs[it_target] = tag
+    await asyncio.sleep(0.5)
+    await target_term.send_text(it_target, command + "\n")
+    await target_term.activate(it_target)
+    log("remote_raise", host=host.name, pane=row["pane"], ok=True, tab=it_target, terminal=getattr(target_term, "name", "iterm2"))
+    return True
+
+
 async def raise_remote(term, host, row, remote_tabs, *, hosts=()):
     """A click on a remote row. A local tab (WezTerm or iTerm2) already attached to that host and
     tmux session (found by its ssh connection, or opened here before): select the row's window and
@@ -2380,6 +2579,8 @@ async def raise_remote(term, host, row, remote_tabs, *, hosts=()):
     if not row["pane"]:  # a Windows session outside tmux (windows_host.py)
         log("remote_raise", host=host.name, pane="", ok=False, why="not in tmux")
         return False
+    if getattr(host, "is_herdr", False):
+        return await _raise_herdr_remote(term, host, row, remote_tabs)
     tag = f"{host.name}:{row['tmux_session']}"
     now_ts = time.time()
     sibling_hosts = [
@@ -2398,7 +2599,7 @@ async def raise_remote(term, host, row, remote_tabs, *, hosts=()):
         sock_info = wezterm_cli.socket_for_sid(wezterm_cli.make_sid(wz_gui_pid, 0))
     live_wz_sids = {p.sid for p in wz_panes}
     wezterm_cli.prune_remote_tabs(remote_tabs, live_wz_sids)
-    iterm_term = term if (term is not None and getattr(term, "name", "iterm2") != "wezterm") else None
+    iterm_term = _unwrap_iterm_backend(term)
 
     target, host_in_wezterm, all_attached, other_matched = await _attached_remote_target(
         iterm_term, host, row["tmux_session"], wz_panes,
@@ -2643,9 +2844,14 @@ def _device_file_drop_permissions(hosts, host_devices: dict[str, set[str]] | Non
     return out
 
 
-def _owns_tab_id(sid: str, term_name: str) -> bool:
-    """True when local session `sid` belongs to `term_name` (`wz-*` for WezTerm, non-`wz-*` for iTerm2)."""
-    is_wz = bool(states.WEZTERM_ID_RE.fullmatch(str(sid)))
+def _owns_tab_id(sid: str, term_name: str, *, include_herdr: bool = False) -> bool:
+    """True when local session `sid` belongs to the active backend (`wz-*`, `hd-*`, or iTerm2 UUID)."""
+    s = str(sid)
+    if states.HERDR_ID_RE.fullmatch(s):
+        return term_name == "herdr" or include_herdr
+    is_wz = bool(states.WEZTERM_ID_RE.fullmatch(s))
+    if term_name == "herdr":
+        return False
     return is_wz if term_name == "wezterm" else not is_wz
 
 
@@ -2790,7 +2996,8 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                       device_file_drop: dict[str, bool] | None = None):
     """Panel rows of the remote hosts' agents. Claude's status file has no "done": a remote agent
     that went from working to idle shows as done until the person looks at it (focus or click)."""
-    dev_drop = _device_file_drop_permissions(hosts) if device_file_drop is None else device_file_drop
+    bus_on = bus.is_enabled()
+    dev_drop = (_device_file_drop_permissions(hosts) if device_file_drop is None else device_file_drop) if bus_on else {}
     tag_host_name, _, tag_sess = focus_tag.partition(":") if focus_tag else ("", "", "")
     tag_host = next((cand for cand in hosts if cand.name == tag_host_name), None) if tag_host_name else None
     shared_hosts: list = []
@@ -2812,11 +3019,12 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
     for rank, h in enumerate(hosts):
         fresh = h.fresh_rows(now)
         with getattr(h, "lock", None) or contextlib.nullcontext():
-            is_trusted, bus_ok = getattr(h, "trusted", False), getattr(h, "has_bus", False)
+            is_trusted = getattr(h, "trusted", False)
+            bus_ok = bool(bus_on and getattr(h, "has_bus", False))
         caps = sorted(trusted.host_capabilities(h))
-        can_team = trusted.host_allows(h, "team")
+        can_team = bool(bus_on and trusted.host_allows(h, "team"))
         can_close_host = trusted.host_allows(h, "close")
-        can_file_drop = trusted.host_allows(h, "file_drop")
+        can_file_drop = bool(bus_on and trusted.host_allows(h, "file_drop"))
         order = remote_order(rank, fresh)
         in_shared_group = shared_active_keys is not None and any(cand is h for cand in shared_hosts)
         has_fresh_active = (
@@ -2837,10 +3045,15 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                 )
                 focused = bool(r.get("pane") and r.get("tmux_session") == tag_sess and row_tkey in shared_active_keys)
             else:
+                expected_focus_tag = (
+                    f"{h.name}:herdr"
+                    if getattr(h, "is_herdr", False)
+                    else f"{h.name}:{r['tmux_session']}"
+                )
                 focused = (
                     has_fresh_active
                     and bool(focus_tag)
-                    and focus_tag == f"{h.name}:{r['tmux_session']}"
+                    and focus_tag == expected_focus_tag
                     and bool(r["active"])
                 )
             if focused:
@@ -2868,7 +3081,7 @@ def remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, done_at,
                         "since": r["since"], "last": r["since"], "buried": False, "focused": focused,
                         "pinned": sid in pins, "model": r.get("model"), "cpu": r.get("cpu"),
                         "mem_mb": r.get("mem_mb"), "hot": False, "quota": r.get("quota"), "status": r.get("status"),
-                        "bus": r.get("bus"), "trusted": is_trusted, "bus_ok": bus_ok,
+                        "bus": r.get("bus") if bus_on else None, "trusted": is_trusted, "bus_ok": bus_ok,
                         "permissions": caps, "can_team": can_team,
                         "can_close": row_closable,
                         "can_file_drop": row_can_file_drop,
@@ -2907,7 +3120,7 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 _pending_reload = False
 _sigusr1_managed = False
 _stop_requested = False
-VALID_TERMINALS = ("iterm2", "wezterm", "auto")
+VALID_TERMINALS = ("iterm2", "wezterm", "herdr", "auto")
 
 
 def _note_usr1(_signum, _frame):
@@ -2933,6 +3146,43 @@ def wezterm_running() -> bool:
     return sock is not None and gui_pid is not None
 
 
+def herdr_enabled(config=None) -> bool:
+    """True when local Herdr integration is enabled (default True; configurable via `"herdr"`)."""
+    cfg = states.load_config() if config is None else config
+    if configured_terminal(cfg) == "herdr":
+        return True
+    if not isinstance(cfg, dict) or "herdr" not in cfg:
+        return True
+    val = cfg["herdr"]
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, dict):
+        return val.get("enabled", True) is not False
+    return True
+
+
+def herdr_running(*, verify_rpc: bool = True) -> bool:
+    """True when a local Herdr server socket exists (and answers `session.snapshot` when `verify_rpc=True`)."""
+    if verify_rpc:
+        return herdr_cli.probe_live_socket()
+    return bool(herdr_cli.discover_sockets(use_cli_fallback=False))
+
+
+def _higher_priority_gui_ready(rt: dict | None, *, now_mono: float | None = None) -> bool:
+    """True when iTerm2 or WezTerm is ready and past its retry cooldown in `rt`."""
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    it_after = float((rt or {}).get("iterm_retry_after", 0.0))
+    wz_after = float((rt or {}).get("wz_retry_after", 0.0))
+    return (now_m >= it_after and iterm2_connectable()) or (now_m >= wz_after and wezterm_running())
+
+
+def _maybe_wrap_hybrid(primary, config=None):
+    """Compose a real `ITerm2Backend` or `WezTermBackend` with `HerdrBackend` when enabled."""
+    if type(primary) in (ITerm2Backend, WezTermBackend) and herdr_enabled(config):
+        return HybridBackend(primary, HerdrBackend())
+    return primary
+
+
 def validate_config(data) -> None:
     """Validate types and bounds of `config.json` before applying live edits or passing `--check`."""
     if not isinstance(data, dict):
@@ -2940,7 +3190,23 @@ def validate_config(data) -> None:
     if "terminal" in data:
         t = data["terminal"]
         if not isinstance(t, str) or t.strip().lower() not in VALID_TERMINALS:
-            raise ValueError('"terminal" must be "iterm2", "wezterm", or "auto"')
+            raise ValueError('"terminal" must be "iterm2", "wezterm", "herdr", or "auto"')
+    if "herdr" in data:
+        hd = data["herdr"]
+        if isinstance(hd, dict):
+            if "enabled" in hd and not isinstance(hd["enabled"], bool):
+                raise TypeError('"herdr.enabled" must be a boolean')
+        elif not isinstance(hd, bool):
+            raise TypeError('"herdr" must be a boolean or an object')
+    if "bus" in data:
+        bs = data["bus"]
+        if isinstance(bs, dict):
+            if "enabled" in bs and not isinstance(bs["enabled"], bool):
+                raise TypeError('"bus.enabled" must be a boolean')
+            if "herdr_metadata" in bs and not isinstance(bs["herdr_metadata"], bool):
+                raise TypeError('"bus.herdr_metadata" must be a boolean')
+        elif not isinstance(bs, bool):
+            raise TypeError('"bus" must be a boolean or an object')
     if "update_check" in data and not isinstance(data["update_check"], bool):
         raise TypeError('"update_check" must be a boolean')
     if "panel" in data and not isinstance(data["panel"], dict):
@@ -3016,8 +3282,20 @@ def validate_config(data) -> None:
                     dev = h["device"]
                     if not isinstance(dev, str) or not remote.NAME_RE.fullmatch(dev.strip()):
                         raise ValueError(f'"remote.hosts[{i}].device" is invalid')
+                htype = "tmux"
+                if "type" in h and h["type"] is not None:
+                    if not isinstance(h["type"], str) or h["type"].strip().lower() not in remote.HOST_TYPES:
+                        raise ValueError(f'"remote.hosts[{i}].type" must be "tmux" or "herdr"')
+                    htype = h["type"].strip().lower()
+                if "machine" in h and h["machine"] is not None:
+                    if not remote.valid_herdr_machine(h["machine"]):
+                        raise ValueError(f'"remote.hosts[{i}].machine" is invalid')
                 conn = h.get("connect")
-                if not isinstance(conn, list) or not conn or not all(isinstance(x, str) and x for x in conn):
+                if htype == "herdr" and conn is None:
+                    eff_machine = h.get("machine") if h.get("machine") is not None else raw_name
+                    if not remote.valid_herdr_machine(eff_machine):
+                        raise ValueError(f'"remote.hosts[{i}].machine" is invalid')
+                elif not isinstance(conn, list) or not conn or not all(isinstance(x, str) and x for x in conn):
                     raise TypeError(f'"remote.hosts[{i}].connect" must be a non-empty list of strings')
                 if "share_connection" in h and not isinstance(h["share_connection"], bool):
                     raise TypeError(f'"remote.hosts[{i}].share_connection" must be a boolean')
@@ -3073,6 +3351,7 @@ class ConfigWatcher:
                 self.bad_sig = self.sig
                 self.log("config_error", path=str(self.path), error=str(e)[:200])
                 self.config = {}
+        bus.set_validated_config(self.path, self.config)
 
     @staticmethod
     def _stat_sig(path: Path):
@@ -3097,6 +3376,7 @@ class ConfigWatcher:
             self.sig = None
             self.bad_sig = None
             self.config = {}
+            bus.set_validated_config(self.path, self.config)
             return changed, self.config
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -3111,6 +3391,7 @@ class ConfigWatcher:
         self.sig = sig
         self.bad_sig = None
         self.config = data
+        bus.set_validated_config(self.path, self.config)
         return changed, self.config
 
 
@@ -3370,6 +3651,7 @@ def new_remote_runtime(shared_hosts=False, initial_ipc: list[dict] | None = None
         "ipc_queue": list(initial_ipc) if initial_ipc else [],
         "iterm_retry_after": 0.0,
         "wz_retry_after": 0.0,
+        "hd_retry_after": 0.0,
     }
 
 
@@ -3412,6 +3694,7 @@ async def run(conn, args, remote_rt=None, term=None):
     if not isinstance(cfg_watcher, ConfigWatcher):
         cfg_watcher = ConfigWatcher(log_fn=log)
         rt["cfg_watcher"] = cfg_watcher
+    term = _maybe_wrap_hybrid(term, cfg_watcher.config)
     apply_config(args, cfg_watcher.config)
     cfg = Config(n_active=args.n, idle_park_s=args.idle_min * 60, working_park_s=args.working_park_s,
                  cap_grace_s=args.cap_grace_min * 60)
@@ -3511,8 +3794,12 @@ async def run(conn, args, remote_rt=None, term=None):
     remote_done, remote_notified = rt["done"], rt["notified"]
     wz_focus = new_wz_focus_state()
     bus_notice = [None]
+    live_cfg = init_cfg
     term_name = getattr(term, "name", "iterm2")
-    log("start", apply=args.apply, terminal=term_name, n=cfg.n_active, cap_grace_s=cfg.cap_grace_s,
+    log("start", apply=args.apply, terminal=term_name,
+        herdr=isinstance(term, (HerdrBackend, HybridBackend)),
+        bus=bus.is_enabled(init_cfg),
+        n=cfg.n_active, cap_grace_s=cfg.cap_grace_s,
         idle_park_s=cfg.idle_park_s, working_park_s=cfg.working_park_s, remote=[h.name for h in hosts])
     try:
         while not stop.is_set():
@@ -3543,7 +3830,21 @@ async def run(conn, args, remote_rt=None, term=None):
                     idle_park_s=cfg.idle_park_s, working_park_s=cfg.working_park_s,
                     remote=[h.name for h in hosts])
                 want_term = configured_terminal(live_cfg)
-                if want_term in ("iterm2", "wezterm") and want_term != term_name and rt.get("shared_hosts"):
+                want_hybrid = term_name in ("iterm2", "wezterm") and herdr_enabled(live_cfg)
+                cur_hybrid = isinstance(term, HybridBackend)
+                raw_primary = term.primary if cur_hybrid else term
+                can_toggle_hybrid = type(raw_primary) in (ITerm2Backend, WezTermBackend)
+                need_term_switch = (
+                    (want_term in ("iterm2", "wezterm", "herdr") and want_term != term_name)
+                    or (want_term == "auto" and term_name == "herdr" and _higher_priority_gui_ready(rt))
+                )
+                if can_toggle_hybrid and want_hybrid != cur_hybrid and not need_term_switch:
+                    if want_hybrid:
+                        term = HybridBackend(raw_primary, HerdrBackend())
+                    else:
+                        await term.close_streams()
+                        term = raw_primary
+                if need_term_switch and rt.get("shared_hosts"):
                     if not switch_requested_at[0]:
                         switch_requested_at[0] = time.monotonic()
                     if not _has_active_bus_tasks(bus_tasks):
@@ -3558,12 +3859,31 @@ async def run(conn, args, remote_rt=None, term=None):
             await term.refresh()
             await focus.refresh(term)
             parts["refresh"] = time.monotonic() - t0
+            has_herdr_panes = (
+                term_name == "herdr"
+                or (isinstance(term, HybridBackend) and bool(term.herdr.session_ids()))
+            )
             if now - seed_ts > SEED_SCAN_S:
+                if (
+                    term_name == "herdr"
+                    and configured_terminal(live_cfg) == "auto"
+                    and rt.get("shared_hosts")
+                    and _higher_priority_gui_ready(rt)
+                ):
+                    if not switch_requested_at[0]:
+                        switch_requested_at[0] = time.monotonic()
+                    if not _has_active_bus_tasks(bus_tasks):
+                        switch_terminal_ev.set()
+                        stop.set()
+                        break
                 t = time.monotonic()
                 await seed_agents(term, states.read_states(), seed_checked)
                 live = {*term.session_ids(managed=False), *term.buried()}
                 if live:  # an empty list may be an iTerm2 hiccup: delete nothing then
-                    keep = live | {k for k in states.read_states() if not _owns_tab_id(k, term_name)}
+                    keep = live | {
+                        k for k in states.read_states()
+                        if not _owns_tab_id(k, term_name, include_herdr=has_herdr_panes)
+                    }
                     for sid in states.prune_states(keep):
                         log("state_pruned", session=sid)
                 parts["seed"] = time.monotonic() - t
@@ -3586,6 +3906,9 @@ async def run(conn, args, remote_rt=None, term=None):
             # The person unburied one of ours by hand: pin it until its state changes.
             # Preserve entries belonging to the other local terminal backend (`wz-*` vs iTerm2 UUID).
             for sid in list(ours):
+                if states.HERDR_ID_RE.fullmatch(str(sid)):
+                    ours.pop(sid, None)
+                    continue
                 if not _owns_tab_id(sid, term_name):
                     continue
                 if sid not in buried_now:
@@ -3602,11 +3925,16 @@ async def run(conn, args, remote_rt=None, term=None):
             # A restored tab has a new ID: move its marks to it (by agent session).
             live = set(where) | buried_now
             if live:  # an empty list may be an iTerm2 hiccup: move or drop nothing then
-                pins.sync(real, live, now, keep=lambda k: bool(remote.split_sid(k)) or not _owns_tab_id(k, term_name))
-                hidden.sync(real, live, now, moved=rest_state_moved,
-                            keep=lambda k: not _owns_tab_id(k, term_name))
+                pins.sync(
+                    real, live, now,
+                    keep=lambda k: bool(remote.split_sid(k)) or not _owns_tab_id(k, term_name, include_herdr=has_herdr_panes),
+                )
+                hidden.sync(
+                    real, live, now, moved=rest_state_moved,
+                    keep=lambda k: not _owns_tab_id(k, term_name, include_herdr=has_herdr_panes),
+                )
             for sid in list(hidden):
-                if not _owns_tab_id(sid, term_name) or sid not in live or sid not in real:
+                if not _owns_tab_id(sid, term_name, include_herdr=has_herdr_panes) or sid not in live or sid not in real:
                     continue  # other backend, gone, or not found again yet; no record yet (reopen)
                 state = real.get(sid, {}).get("state")
                 if state != hidden[sid]:
@@ -3635,6 +3963,11 @@ async def run(conn, args, remote_rt=None, term=None):
                 if sid not in recs or recs[sid].get("state") == states.ENDED:
                     release.append(sid)  # agent gone or state unknown: give the tab back
             for sid, r in recs.items():
+                if states.HERDR_ID_RE.fullmatch(str(sid)):
+                    # Herdr manages workspaces/tabs in its own sidebar (no iTerm2/WezTerm parking).
+                    if sid in where:
+                        rule_times(sid, r, since, last_focus, known, False, started)
+                    continue
                 if not _owns_tab_id(sid, term_name) or r.get("state") == states.ENDED or sid in release:
                     continue
                 selected = False
@@ -3894,6 +4227,20 @@ async def run(conn, args, remote_rt=None, term=None):
                     focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
                 elif focus.session and focus.app_active and term.exists(focus.session):
                     focus_tag = await remote_tag(term, focus.session, remote_tabs)
+                    if focus_tag.endswith(":herdr"):
+                        f_hname = focus_tag.partition(":")[0]
+                        f_host = next((h for h in hosts if h.name == f_hname and getattr(h, "is_herdr", False)), None)
+                        it_base = _unwrap_iterm_backend(term)
+                        f_cmd = ""
+                        if f_host is not None and it_base is not None and it_base.exists(focus.session):
+                            with contextlib.suppress(Exception):
+                                f_cmd = await it_base.get(focus.session, "command_line") or ""
+                        if f_host is not None and not is_remote_herdr_client_cmdline(
+                            f_cmd,
+                            target=getattr(f_host, "ssh_target_host", f_host.name),
+                            session=getattr(f_host, "herdr_session", "default"),
+                        ):
+                            focus_tag = ""
                 elif not focus.app_active:
                     focus_tag = await wezterm_focus_tag(hosts, remote_tabs, wz_focus, now)
                 else:
@@ -3904,17 +4251,37 @@ async def run(conn, args, remote_rt=None, term=None):
             orders = tab_order(term.window_ids(), {sid: (p.window_id, p.tab_index, p.pane_index) for sid, p in where.items()}, owned_ours)
             far_rows = remote_panel_rows(hosts, now, started, focus_tag, last_focus, pins, remote_done,
                                          remote_notified, notify_reset)
-            bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
-            bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
-            bus_info = bus.match_rows(listed, recs, bus_nodes)
-            host_devs = _authorized_host_devices(hosts)
-            bus.attach_remote_presence(far_rows, bus_remote_raw, host_devices=host_devs)
-            bus_remote = bus.panel_remote_sessions(
-                bus_remote_raw, far_rows,
-                device_file_drop=_device_file_drop_permissions(hosts, host_devs),
-            )
-            bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
-            bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
+            bus_on = bus.is_enabled(live_cfg)
+            if bus_on:
+                bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
+                bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
+                bus_info = bus.match_rows(listed, recs, bus_nodes)
+                host_devs = _authorized_host_devices(hosts)
+                bus.attach_remote_presence(far_rows, bus_remote_raw, host_devices=host_devs)
+                bus_remote = bus.panel_remote_sessions(
+                    bus_remote_raw, far_rows,
+                    device_file_drop=_device_file_drop_permissions(hosts, host_devs),
+                )
+                bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
+                bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
+                bus_lead_bindings = bus.live_lead_bindings(bus_nodes)
+                bus_host_leads = trusted.host_leads(hosts or ())
+                bus_team_names = bus.live_team_names(bus_nodes)
+                bus_avail = bool(bus.bus_cli())
+            else:
+                bus_root = None
+                bus_info = {}
+                bus_remote = []
+                bus_leads = []
+                bus_lead_bindings = {}
+                bus_host_leads = []
+                bus_team_names = {}
+                bus_avail = False
+            if hasattr(term, "sync_bus_metadata"):
+                await term.sync_bus_metadata(
+                    bus_info,
+                    enabled=bus_on and bus.herdr_metadata_enabled(live_cfg),
+                )
             write_panel([{"session": sid, "name": names.get(sid) or Path(recs[sid].get("cwd") or "?").name,
                           "agent": recs[sid].get("agent", ""), "state": recs[sid]["state"],
                           "cwd": recs[sid].get("cwd") or "",
@@ -3929,16 +4296,16 @@ async def run(conn, args, remote_rt=None, term=None):
                           "model": models.get(sid, (0, None))[1] or (statuses.get(sid) or {}).get("model"),
                           "cpu": usage.get(sid, (None, None))[0], "mem_mb": usage.get(sid, (None, None))[1],
                           "hot": hot.get(sid, False), "quota": quotas.get(sid), "status": statuses.get(sid),
-                          "subagents": subs.get(sid), "bus": bus_info.get(sid),
+                          "subagents": subs.get(sid), "bus": bus_info.get(sid) if bus_on else None,
                           "order": orders.get(sid) or [LOCAL_END, 0, 0],
                           "unseen": recs[sid]["state"] == states.DONE and not focus.has(sid)
                                     and last_focus.get(sid, 0) < recs[sid]["ts"]} for sid in listed] + far_rows,
                         args.apply, update=bool(update_on and update.get("available")),
                         reopen_offer=offer.panel() if reopen_on else None, asleep=slept.asleep,
-                        bus_leads=bus_leads, bus_lead_bindings=bus.live_lead_bindings(bus_nodes),
-                        bus_host_leads=trusted.host_leads(hosts or ()),
-                        bus_team_names=bus.live_team_names(bus_nodes),
-                        bus_available=bool(bus.bus_cli()),
+                        bus_leads=bus_leads, bus_lead_bindings=bus_lead_bindings,
+                        bus_host_leads=bus_host_leads,
+                        bus_team_names=bus_team_names,
+                        bus_available=bus_avail,
                         bus_remote=bus_remote, bus_root=bus_root,
                         bus_notice=bus_notice[0])
 
@@ -4015,9 +4382,17 @@ async def run(conn, args, remote_rt=None, term=None):
                 ):
                     reload_ev.set()
                     stop.set()
-                if stop.is_set() or ipc_server.has_pending() or pending_requests():
+                if (
+                    stop.is_set()
+                    or ipc_server.has_pending()
+                    or pending_requests()
+                    or (hasattr(term, "consume_dirty_events") and term.consume_dirty_events(min_interval_s=0.5))
+                ):
                     break
     finally:  # also when run_watched cancels this task: iTerm2 went away
+        if hasattr(term, "close_streams"):
+            with contextlib.suppress(Exception):
+                await term.close_streams()
         if hasattr(signal, "SIGUSR1"):
             with contextlib.suppress(Exception):
                 loop.remove_signal_handler(signal.SIGUSR1)
@@ -4055,10 +4430,10 @@ async def run(conn, args, remote_rt=None, term=None):
     reloading = reload_ev.is_set() and not is_explicit_stop
     switching = switch_terminal_ev.is_set() and not is_explicit_stop
     keep_buried = reloading or bool(getattr(args, "keep_buried", False))
-    if args.apply and not keep_buried:
+    if args.apply and not keep_buried and term_name != "herdr":
         await restore_all(term, filter_fn=(
             (lambda k: bool(states.WEZTERM_ID_RE.fullmatch(str(k)))) if term_name == "wezterm"
-            else (lambda k: not states.WEZTERM_ID_RE.fullmatch(str(k)))
+            else (lambda k: not states.WEZTERM_ID_RE.fullmatch(str(k)) and not states.HERDR_ID_RE.fullmatch(str(k)))
         ))
     if reloading:
         log("reload", reason=reload_reason[0], keep_buried=True)
@@ -4180,26 +4555,34 @@ def _remote_only_backend_handoff(
     config,
     check_iterm=None,
     check_wezterm=None,
+    check_herdr=None,
     *,
     now_mono: float | None = None,
     iterm_retry_after: float = 0.0,
     wz_retry_after: float = 0.0,
+    hd_retry_after: float = 0.0,
 ) -> str | None:
-    """Return `'iterm2-ready'` or `'wezterm-ready'` when the live configured local terminal backend
-    is ready and past its own independent retry cooldown."""
+    """Return `'iterm2-ready'`, `'wezterm-ready'`, or `'herdr-ready'` when the live configured local
+    terminal backend is ready and past its own independent retry cooldown."""
     now_m = time.monotonic() if now_mono is None else now_mono
     it_fn = iterm2_connectable if check_iterm is None else check_iterm
     wz_fn = wezterm_running if check_wezterm is None else check_wezterm
+    hd_fn = herdr_running if check_herdr is None else check_herdr
     it_allowed = now_m >= iterm_retry_after
     wz_allowed = now_m >= wz_retry_after
+    hd_allowed = now_m >= hd_retry_after
     term_pref = configured_terminal(config)
     if term_pref == "wezterm":
         return "wezterm-ready" if (wz_allowed and wz_fn()) else None
+    if term_pref == "herdr":
+        return "herdr-ready" if (hd_allowed and hd_fn()) else None
     if term_pref == "auto":
         if it_allowed and it_fn():
             return "iterm2-ready"
         if wz_allowed and wz_fn():
             return "wezterm-ready"
+        if hd_allowed and herdr_enabled(config) and hd_fn():
+            return "herdr-ready"
         return None
     return "iterm2-ready" if (it_allowed and it_fn()) else None
 
@@ -4328,13 +4711,17 @@ async def run_remote_only(
                 now_mono=now_m,
                 iterm_retry_after=eff_it_retry,
                 wz_retry_after=eff_wz_retry,
+                hd_retry_after=float(rt.get("hd_retry_after", 0.0)),
             )
             if handoff:
                 if not handoff_started_at[0]:
                     handoff_started_at[0] = now_m
                 if not _has_active_bus_tasks(bus_tasks) or (now_m - handoff_started_at[0] >= RELOAD_BUS_DRAIN_TIMEOUT_S):
                     clean_handoff[0] = True
-                    log("iterm2_detected" if handoff == "iterm2-ready" else "wezterm_detected")
+                    log(
+                        "iterm2_detected" if handoff == "iterm2-ready"
+                        else ("herdr_detected" if handoff == "herdr-ready" else "wezterm_detected")
+                    )
                     return handoff
             else:
                 handoff_started_at[0] = 0.0
@@ -4353,22 +4740,36 @@ async def run_remote_only(
                     activity.save(last_focus, saved_since, now)
                 except OSError:
                     pass
-            bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
-            bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
-            host_devs = _authorized_host_devices(hosts)
-            bus.attach_remote_presence(far_rows, bus_remote_raw, host_devices=host_devs)
-            bus_remote = bus.panel_remote_sessions(
-                bus_remote_raw, far_rows,
-                device_file_drop=_device_file_drop_permissions(hosts, host_devs),
-            )
-            bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
-            bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
+            bus_on = bus.is_enabled(cfg_watcher.config)
+            if bus_on:
+                bus_root = bus.bus_root()  # once: AGENT_BUS_DIR can be a symlink that moves
+                bus_nodes, bus_remote_raw = bus.load_snapshot(Path(bus_root) / "bus.db", now=now)
+                host_devs = _authorized_host_devices(hosts)
+                bus.attach_remote_presence(far_rows, bus_remote_raw, host_devices=host_devs)
+                bus_remote = bus.panel_remote_sessions(
+                    bus_remote_raw, far_rows,
+                    device_file_drop=_device_file_drop_permissions(hosts, host_devs),
+                )
+                bus_leads = bus.live_leads(bus_nodes, bus_remote_raw)
+                bus.attach_join_leads(far_rows, bus_remote, bus_leads, Path(bus_root) / "bus.db")
+                bus_lead_bindings = bus.live_lead_bindings(bus_nodes)
+                bus_host_leads = trusted.host_leads(hosts or ())
+                bus_team_names = bus.live_team_names(bus_nodes)
+                bus_avail = bool(bus.bus_cli())
+            else:
+                bus_root = None
+                bus_remote = []
+                bus_leads = []
+                bus_lead_bindings = {}
+                bus_host_leads = []
+                bus_team_names = {}
+                bus_avail = False
             write_panel(far_rows, args.apply, update=bool(update_on and update.get("available")),
                         asleep=slept.asleep,
-                        bus_leads=bus_leads, bus_lead_bindings=bus.live_lead_bindings(bus_nodes),
-                        bus_host_leads=trusted.host_leads(hosts or ()),
-                        bus_team_names=bus.live_team_names(bus_nodes),
-                        bus_available=bool(bus.bus_cli()),
+                        bus_leads=bus_leads, bus_lead_bindings=bus_lead_bindings,
+                        bus_host_leads=bus_host_leads,
+                        bus_team_names=bus_team_names,
+                        bus_available=bus_avail,
                         bus_remote=bus_remote, bus_root=bus_root,
                         bus_notice=bus_notice[0])
             if not stop_requested[0] and reload_requested_at[0] and (
@@ -4451,12 +4852,34 @@ def try_run_wezterm_once(args, remote_rt=None):
         install_sigusr1_fallback()
 
 
+async def _run_herdr_once(args, remote_rt=None):
+    """Connect standalone `HerdrBackend` and run the main daemon loop until Herdr stops or switches."""
+    try:
+        hd_term = await HerdrBackend.connect(ONLY_WINDOWS)
+    except HerdrError as e:
+        log("herdr_connect_deferred", error=repr(e)[:160])
+        return False, None
+    try:
+        return True, await run(None, args, remote_rt=remote_rt, term=hd_term)
+    except HerdrError as e:
+        log("herdr_lost_error", error=repr(e)[:200])
+        return True, LOST
+
+
+def try_run_herdr_once(args, remote_rt=None):
+    try:
+        return asyncio.run(_run_herdr_once(args, remote_rt=remote_rt))
+    finally:
+        install_sigusr1_fallback()
+
+
 def run_reconnecting(args, *, inherited_ipc: list[dict] | None = None, reload_ipc_out: list[dict] | None = None):
     """Connect to the configured local terminal (`"iterm2"`, `"wezterm"`, or `"auto"`), or serve
     remote hosts while the terminal is closed, keeping `config.json` and `SIGUSR1`/auto-reload watched."""
     global _pending_reload, _stop_requested
     iterm_retry_after = 0.0
     wz_retry_after = 0.0
+    hd_retry_after = 0.0
     remote_rt = new_remote_runtime(shared_hosts=True, initial_ipc=inherited_ipc)
     cfg_watcher = ConfigWatcher(log_fn=log)
     remote_rt["cfg_watcher"] = cfg_watcher
@@ -4479,6 +4902,64 @@ def run_reconnecting(args, *, inherited_ipc: list[dict] | None = None, reload_ip
             now_mono = time.monotonic()
             iterm_ready = (now_mono >= iterm_retry_after) and iterm2_connectable()
             wz_ready = (now_mono >= wz_retry_after) and wezterm_running()
+            hd_ready = (now_mono >= hd_retry_after) and herdr_enabled(live_cfg) and herdr_running()
+            want_herdr = term_pref == "herdr" or (
+                term_pref == "auto" and not iterm_ready and not wz_ready and hd_ready
+            )
+            if want_herdr:
+                if hd_ready:
+                    remote_rt["iterm_retry_after"] = iterm_retry_after
+                    remote_rt["wz_retry_after"] = wz_retry_after
+                    remote_rt["hd_retry_after"] = hd_retry_after
+                    connected, res = try_run_herdr_once(args, remote_rt=remote_rt)
+                    if not connected:
+                        if _pending_reload:
+                            _pending_reload = False
+                            outcome = RELOAD
+                            return outcome
+                        hd_retry_after = time.monotonic() + ITERM_RETRY_COOLDOWN_S
+                        continue
+                    if res == "terminal-switched":
+                        hd_retry_after = 0.0
+                        continue
+                    if res != LOST:
+                        outcome = res
+                        return outcome
+                    if _pending_reload:
+                        _pending_reload = False
+                        outcome = RELOAD
+                        return outcome
+                    log("herdr_lost")
+                    time.sleep(WATCH_S)
+                    continue
+                if hosts:
+                    remote_rt["iterm_retry_after"] = iterm_retry_after
+                    remote_rt["wz_retry_after"] = wz_retry_after
+                    remote_rt["hd_retry_after"] = hd_retry_after
+                    try:
+                        ended = asyncio.run(
+                            run_remote_only(args, retry_after=hd_retry_after, remote_rt=remote_rt)
+                        )
+                    finally:
+                        install_sigusr1_fallback()
+                    if ended in ("stopped", RELOAD):
+                        outcome = ended
+                        return outcome
+                    if ended == "no-hosts":
+                        time.sleep(WATCH_S)
+                        continue
+                    if ended == "iterm2-ready":
+                        iterm_retry_after = 0.0
+                    elif ended == "wezterm-ready":
+                        wz_retry_after = 0.0
+                    else:
+                        hd_retry_after = 0.0
+                    continue
+                if code_watcher.poll():
+                    outcome = RELOAD
+                    return outcome
+                time.sleep(WATCH_S)
+                continue
             want_wezterm = term_pref == "wezterm" or (
                 term_pref == "auto" and not iterm_ready and wz_ready
             )
@@ -4584,6 +5065,7 @@ def run_reconnecting(args, *, inherited_ipc: list[dict] | None = None, reload_ip
             if not iterm_ready:
                 remote_rt["iterm_retry_after"] = iterm_retry_after
                 remote_rt["wz_retry_after"] = wz_retry_after
+                remote_rt["hd_retry_after"] = hd_retry_after
                 eff_retry = (
                     min(iterm_retry_after, wz_retry_after)
                     if term_pref == "auto" and wezterm_running()
@@ -4598,10 +5080,13 @@ def run_reconnecting(args, *, inherited_ipc: list[dict] | None = None, reload_ip
                 if ended in ("stopped", RELOAD):
                     outcome = ended
                     return outcome
-                if ended in ("terminal-switched", "wezterm-ready"):
+                if ended in ("terminal-switched", "wezterm-ready", "herdr-ready"):
                     if ended == "terminal-switched":
                         iterm_retry_after = 0.0
-                    wz_retry_after = 0.0
+                    if ended == "herdr-ready":
+                        hd_retry_after = 0.0
+                    else:
+                        wz_retry_after = 0.0
                     continue
                 if ended == "no-hosts":  # never loop without a pause
                     time.sleep(WATCH_S)
@@ -4723,10 +5208,10 @@ def build_parser():
 
 
 def run_startup_check() -> int:
-    """Dry-run startup imports (`windows_host`, `wezterm_backend`) and config validation for `--check`."""
+    """Dry-run startup imports (`windows_host`, `wezterm_backend`, `herdr_backend`) and config validation for `--check`."""
     try:
-        from agent_hover import windows_host as _wh  # noqa: F401
-        from agent_hover.backends import wezterm_backend as _wb  # noqa: F401
+        from agent_hover import herdr_cli as _hc, windows_host as _wh  # noqa: F401
+        from agent_hover.backends import herdr_backend as _hb, wezterm_backend as _wb  # noqa: F401
         cfg_path = _active_config_path()
         if cfg_path.exists():
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -4749,8 +5234,18 @@ def restore_buried(args) -> int:
     buried = load_buried()
     if not buried:
         return 0
+    hd_keys = [k for k in buried if states.HERDR_ID_RE.fullmatch(str(k))]
+    if hd_keys:
+        for k in hd_keys:
+            buried.pop(k, None)
+        save_buried(buried)
+        if not buried:
+            return 0
     wz_keys = [k for k in buried if states.WEZTERM_ID_RE.fullmatch(str(k))]
-    it_keys = [k for k in buried if not states.WEZTERM_ID_RE.fullmatch(str(k))]
+    it_keys = [
+        k for k in buried
+        if not states.WEZTERM_ID_RE.fullmatch(str(k)) and not states.HERDR_ID_RE.fullmatch(str(k))
+    ]
     failed = False
     if wz_keys:
         async def _restore_wz():
@@ -4778,7 +5273,7 @@ def restore_buried(args) -> int:
                     it_term = await ITerm2Backend.connect(conn, ONLY_WINDOWS)
                     it_ok[0] = bool(await restore_all(
                         it_term,
-                        filter_fn=lambda k: not states.WEZTERM_ID_RE.fullmatch(str(k)),
+                        filter_fn=lambda k: not states.WEZTERM_ID_RE.fullmatch(str(k)) and not states.HERDR_ID_RE.fullmatch(str(k)),
                     ))
 
                 iterm2_backend.run_until_complete(_restore_it)
