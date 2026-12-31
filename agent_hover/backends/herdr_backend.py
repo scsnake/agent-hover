@@ -51,6 +51,17 @@ _TERMINAL_PROCS: tuple[tuple[str, str], ...] = (
 METADATA_RENEW_S = 30.0
 MAX_TRANSIENT_SOCK_FAILURES = 2
 MAX_STANDALONE_LOSS_FAILURES = 3
+BLOCKER_SCREEN_COOLDOWN_S = 3.0
+_BLOCKER_LINES = 12
+
+
+def _screen_question(lines: list[str] | tuple[str, ...]) -> str | None:
+    """Extract compact question preview from the bottom non-empty lines of a blocked Herdr pane."""
+    non_empty = [ln.rstrip() for ln in (lines or ()) if isinstance(ln, str) and ln.strip()]
+    if not non_empty:
+        return None
+    text = "\n".join(re.sub(r" {3,}", "  ", ln) for ln in non_empty[-_BLOCKER_LINES:])[-1500:].strip()
+    return text or None
 
 
 class HerdrError(RuntimeError):
@@ -408,6 +419,7 @@ class HerdrBackend:
         self._tags: dict[str, str] = {}
         self._completion_seen: dict[str, int] = {}
         self._metadata_cache: dict[str, tuple[tuple[tuple[str, str | None], ...], float]] = {}
+        self._blocker_q_ts: dict[str, float] = {}
         self._streams: dict[str, herdr_cli.EventStream] = {}
 
     @classmethod
@@ -567,7 +579,45 @@ class HerdrBackend:
             self._completion_seen.pop(dead, None)
         for dead in [k for k in self._metadata_cache if k not in live_sids]:
             self._metadata_cache.pop(dead, None)
+        for dead in [k for k in self._blocker_q_ts if k not in live_sids]:
+            self._blocker_q_ts.pop(dead, None)
         self._sync_states(only_sids=fresh_sids, req_started_ts=req_started_ts)
+        await self._populate_waiting_questions(fresh_sids)
+
+    async def _populate_waiting_questions(self, only_sids: set[str] | None = None) -> None:
+        """Read pane screen text for local Herdr `herdr_sync` WAITING panes (refreshed after cooldown)."""
+        now_m = time.monotonic()
+        targets: list[tuple[str, dict[str, Any]]] = []
+        for sid in (self._panes if only_sids is None else (s for s in only_sids if s in self._panes)):
+            rec = states.read_state(sid)
+            if not isinstance(rec, dict) or rec.get("state") != states.WAITING:
+                self._blocker_q_ts.pop(sid, None)
+                continue
+            if rec.get("event") != "herdr_sync":
+                continue
+            last_try = self._blocker_q_ts.get(sid)
+            if last_try is not None and (now_m - last_try) < BLOCKER_SCREEN_COOLDOWN_S:
+                continue
+            self._blocker_q_ts[sid] = now_m
+            targets.append((sid, rec))
+        if not targets:
+            return
+        screens = await asyncio.gather(*(self.screen(sid) for sid, _ in targets), return_exceptions=True)
+        for (sid, rec), scr in zip(targets, screens):
+            if isinstance(scr, BaseException) or not isinstance(scr, list):
+                continue
+            question = _screen_question(scr)
+            if not question:
+                continue
+            latest = states.read_state(sid)
+            if (
+                isinstance(latest, dict)
+                and latest.get("ts") == rec.get("ts")
+                and latest.get("event") == "herdr_sync"
+                and latest.get("state") == states.WAITING
+                and latest.get("question") != question
+            ):
+                states.write_state(sid, {**latest, "question": question})
 
     def _sync_states(
         self,
@@ -642,14 +692,22 @@ class HerdrBackend:
                 updated["cwd"] = p.cwd
                 changed = True
 
-            # Preserve authoritative hook states (e.g. long-lived PermissionRequest with question text),
-            # while propagating completion_seq bumps, unhooked TUI blockers, and herdr_sync transitions.
+            # Preserve authoritative hook states (e.g. Claude PermissionRequest with question text),
+            # while treating Herdr's real-time PTY/OSC detection as authoritative for Codex panes
+            # (where `codex app-server` hooks frequently drop or mis-route) and propagating
+            # completion_seq bumps, unhooked TUI blockers, and herdr_sync transitions.
             herdr_owned = updated.get("event") in (None, "seed", "herdr_sync")
+            herdr_authoritative = herdr_owned or p.agent == "codex"
+            codex_limit_wait = (
+                p.agent == "codex"
+                and updated.get("event") == "codex_turn_end"
+                and updated.get("state") == states.WAITING
+            )
             prev_ts = updated.get("ts") if isinstance(updated.get("ts"), (int, float)) else 0.0
             hook_fresh = not herdr_owned and (ts - prev_ts) < 3.0
             active_now = (
                 mapped_state == states.WORKING
-                or (hook_fresh and updated.get("state") == states.WORKING)
+                or (hook_fresh and updated.get("state") == states.WORKING and p.agent != "codex")
             )
             if (
                 seq_bumped
@@ -659,13 +717,27 @@ class HerdrBackend:
             ):
                 updated.update(state=states.DONE, detail="", event="herdr_sync", ts=ts)
                 updated.pop("question", None)
+                updated.pop("resets_at", None)
+                updated.pop("reset_notified", None)
                 changed = True
             elif mapped_state == states.WAITING and updated.get("state") != states.WAITING and not hook_fresh:
                 updated.update(state=states.WAITING, detail="blocked", event="herdr_sync", ts=ts)
+                updated.pop("question", None)
                 changed = True
-            elif herdr_owned and mapped_state and mapped_state != updated.get("state"):
-                # Do not downgrade an unseen DONE back to IDLE just because Herdr reports idle.
-                if not (updated.get("state") == states.DONE and mapped_state == states.IDLE):
+            elif herdr_authoritative and mapped_state and mapped_state != updated.get("state"):
+                # Do not downgrade an unseen DONE back to IDLE, do not clear a Codex rollout
+                # usage-limit/error wait until Herdr observes a new WORKING turn, and do not
+                # clobber a fresh hook WAITING prompt with a conflicting snapshot.
+                keep_done = updated.get("state") == states.DONE and mapped_state == states.IDLE
+                keep_limit_wait = codex_limit_wait and (mapped_state != states.WORKING or hook_fresh or prev_hook_newer)
+                keep_fresh_hook_wait = (
+                    (not codex_limit_wait)
+                    and (hook_fresh or prev_hook_newer)
+                    and updated.get("state") == states.WAITING
+                )
+                if keep_fresh_hook_wait and seq_bumped and prev_seq is not None:
+                    self._completion_seen[sid] = prev_seq
+                if not (keep_done or keep_limit_wait or keep_fresh_hook_wait):
                     updated.update(
                         state=mapped_state,
                         detail="blocked" if mapped_state == states.WAITING else "",
@@ -674,6 +746,8 @@ class HerdrBackend:
                     )
                     if mapped_state != states.WAITING:
                         updated.pop("question", None)
+                        updated.pop("resets_at", None)
+                        updated.pop("reset_notified", None)
                     changed = True
             if changed:
                 states.write_state(sid, updated)

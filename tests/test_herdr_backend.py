@@ -1098,5 +1098,159 @@ def test_iterm2_hd_ssh_herdr_client_reuse_reconnect_sleep_and_focus_tag(monkeypa
     assert len(ps_calls) == 1
 
 
+def test_herdr_codex_authoritative_status_and_blocker_question(tmp_path, monkeypatch):
+    """Local Herdr Codex panes stay authoritative over stale Codex hooks, preserve usage-limit waits,
+    and populate hover `question` text from `pane.read` when blocked."""
+    import time
+
+    monkeypatch.setattr(states, "STATE_DIR", tmp_path / "state")
+    states.STATE_DIR.mkdir(parents=True)
+    sock = tmp_path / "herdr.sock"
+    sock.write_text("", encoding="utf-8")
+    srv_id = states.herdr_server_id(sock)
+    sid = states.make_herdr_sid(srv_id, "w1:p1")
+    sess_id = "01a26801-e92e-79f0-904a-a76e013c6f35"
+
+    cur_status = {"agent_status": "working", "completion_seq": 1}
+    screen_reads: list[str] = []
+
+    async def fake_rpc(_sock, method, params=None, **_kw):
+        if method == "session.snapshot":
+            return {
+                "snapshot": {
+                    "protocol": 22,
+                    "focused_pane_id": "w1:p1",
+                    "workspaces": [{"workspace_id": "w1", "number": 1, "label": "proj", "active_tab_id": "w1:t1"}],
+                    "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "number": 1, "label": "codex", "focused": True}],
+                    "panes": [{
+                        "pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "focused": True,
+                        "agent": "codex", "agent_status": cur_status["agent_status"],
+                        "cwd": "/tmp/proj", "terminal_title_stripped": "codex",
+                    }],
+                    "agents": [{
+                        "pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1", "agent": "codex",
+                        "agent_status": cur_status["agent_status"],
+                        "completion_seq": cur_status["completion_seq"],
+                        "agent_session": {"agent": "codex", "kind": "id", "source": "herdr:codex", "value": sess_id},
+                    }],
+                }
+            }
+        if method == "pane.read":
+            screen_reads.append(str((params or {}).get("pane_id")))
+            return {"read": {"text": "Run rm -rf build?\nallow command?   [y/n]\n"}}
+        return {}
+
+    monkeypatch.setattr(herdr_cli, "discover_sockets", lambda **_kw: [sock])
+    monkeypatch.setattr(herdr_cli, "socket_rpc", fake_rpc)
+
+    hb = HerdrBackend(home=tmp_path)
+    # 1. Seed a stale Codex hook record (`event="UserPromptSubmit"`, `state="working"`, 10s old) —
+    #    previously this locked out `herdr_sync` forever!
+    states.write_state(sid, {
+        "iterm": sid, "agent": "codex", "state": states.WORKING, "detail": "",
+        "event": "UserPromptSubmit", "ts": time.time() - 10.0, "agent_session": sess_id, "cwd": "/tmp/proj",
+    })
+    cur_status["agent_status"] = "idle"
+    asyncio.run(hb.refresh())
+    st1 = states.read_state(sid)
+    assert st1["state"] == states.IDLE and st1["event"] == "herdr_sync"
+
+    # 2. Herdr detects `blocked` -> state flips to WAITING and `pane.read` populates hover `question`,
+    #    and refreshes `question` after cooldown if a second prompt replaces it.
+    prompt_text = {"val": "Run rm -rf build?\nallow command?   [y/n]\n"}
+
+    async def fake_rpc_dyn(_sock, method, params=None, **_kw):
+        if method == "pane.read":
+            screen_reads.append(str((params or {}).get("pane_id")))
+            return {"read": {"text": prompt_text["val"]}}
+        return await fake_rpc(_sock, method, params=params, **_kw)
+
+    monkeypatch.setattr(herdr_cli, "socket_rpc", fake_rpc_dyn)
+    cur_status["agent_status"] = "blocked"
+    asyncio.run(hb.refresh())
+    st2 = states.read_state(sid)
+    assert st2["state"] == states.WAITING and st2["detail"] == "blocked"
+    assert "allow command?" in (st2.get("question") or "")
+    assert len(screen_reads) == 1
+
+    prompt_text["val"] = "Delete temp?\nallow command?   [y/n]\n"
+    hb._blocker_q_ts[sid] = 0.0  # expire cooldown
+    asyncio.run(hb.refresh())
+    st2b = states.read_state(sid)
+    assert "Delete temp?" in (st2b.get("question") or "")
+    assert len(screen_reads) == 2
+
+    # 3. Fresh Codex PermissionRequest hook WAITING prompt is NOT overwritten by a conflicting Herdr `working` snapshot!
+    states.write_state(sid, {
+        "iterm": sid, "agent": "codex", "state": states.WAITING, "detail": "approve Bash",
+        "event": "PermissionRequest", "ts": time.time() + 0.5, "agent_session": sess_id,
+        "cwd": "/tmp/proj", "question": "Allow Bash: pytest",
+    })
+    cur_status["agent_status"] = "working"
+    asyncio.run(hb.refresh())
+    st_hook = states.read_state(sid)
+    assert st_hook["state"] == states.WAITING and st_hook.get("question") == "Allow Bash: pytest"
+
+    # Once hook ages past 3s, Herdr `working` clears WAITING and `question`.
+    states.write_state(sid, {**st_hook, "ts": time.time() - 5.0})
+    asyncio.run(hb.refresh())
+    st3 = states.read_state(sid)
+    assert st3["state"] == states.WORKING and "question" not in st3
+
+    # 4. Rollout usage-limit wait (`codex_turn_end`) is preserved while Herdr reports `idle`, on a
+    #    `completion_seq` bump for that aborted turn, AND against a lagging `working` snapshot (<3s);
+    #    cleared once aged past 3s and Herdr sees a real new `working` turn!
+    states.write_state(sid, {
+        "iterm": sid, "agent": "codex", "state": states.WAITING, "detail": "usage limit",
+        "event": "codex_turn_end", "ts": time.time(), "agent_session": sess_id,
+        "cwd": "/tmp/proj", "question": "5h limit reached", "resets_at": time.time() + 300,
+    })
+    cur_status["agent_status"] = "idle"
+    cur_status["completion_seq"] = 2
+    asyncio.run(hb.refresh())
+    st4 = states.read_state(sid)
+    assert st4["state"] == states.WAITING and st4["detail"] == "usage limit" and st4.get("resets_at")
+
+    cur_status["agent_status"] = "working"
+    asyncio.run(hb.refresh())
+    st4b = states.read_state(sid)
+    assert st4b["state"] == states.WAITING and st4b["detail"] == "usage limit"
+
+    states.write_state(sid, {**st4b, "ts": time.time() - 5.0})
+    asyncio.run(hb.refresh())
+    st5 = states.read_state(sid)
+    assert st5["state"] == states.WORKING and "resets_at" not in st5 and "question" not in st5
+
+    # 5. Daemon `_scan_codex_turn` works for both iTerm2 UUIDs and Herdr `hd-*` IDs, requires real
+    #    `completed_at` for Herdr IDLE/DONE/blocked promotion, and deduplicates via `codex_limit_seen`.
+    now_t = 1_800_000_000.0
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text("", encoding="utf-8")
+    seen_limits: set[tuple[str, float]] = set()
+    monkeypatch.setattr(states, "codex_last_turn", lambda _p: {"completed_at": now_t - 10.0})
+    monkeypatch.setattr(states, "codex_turn_state", lambda _t: (states.WAITING, "usage limit", "limit hit"))
+    monkeypatch.setattr(states, "codex_resets_at", lambda _p: now_t + 3600.0)
+
+    # Plain iTerm2 UUID in IDLE is ignored (no AttributeError!), WORKING is updated:
+    iterm_idle = {"agent": "codex", "state": states.IDLE, "event": "Stop", "ts": now_t - 20.0, "agent_session": sess_id}
+    assert daemon._scan_codex_turn("11111111-1111-1111-1111-111111111111", iterm_idle, rollout, now_t, seen_limits) == (None, None)
+
+    # Herdr `hd-*` pane in `herdr_sync` IDLE promotes fresh usage-limit wait and returns dedup key:
+    hd_idle = {"agent": "codex", "state": states.IDLE, "event": "herdr_sync", "ts": now_t - 5.0, "agent_session": sess_id}
+    new_rec, sk = daemon._scan_codex_turn(sid, hd_idle, rollout, now_t, seen_limits)
+    assert new_rec is not None and new_rec["state"] == states.WAITING and new_rec["resets_at"] == now_t + 3600.0
+    assert sk == (sess_id, round(now_t - 10.0, 3))
+    # Caller only adds `sk` after write succeeds; once added, both IDLE and WORKING scans skip the same limit:
+    seen_limits.add(sk)
+    assert daemon._scan_codex_turn(sid, hd_idle, rollout, now_t, seen_limits) == (None, None)
+    hd_work = {**hd_idle, "state": states.WORKING}
+    assert daemon._scan_codex_turn(sid, hd_work, rollout, now_t, seen_limits) == (None, None)
+
+    # Missing `completed_at` is rejected on Herdr IDLE promotion (never re-triggers stale limit):
+    monkeypatch.setattr(states, "codex_last_turn", lambda _p: {"completed_at": None})
+    assert daemon._scan_codex_turn(sid, hd_idle, rollout, now_t, set()) == (None, None)
+
+
+
 
 

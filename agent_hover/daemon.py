@@ -162,6 +162,60 @@ def agy_waiting_update(rec, step, asker, root, status, idle, now):
     return None
 
 
+def _scan_codex_turn(sid, rec, path, now, codex_limit_seen):
+    """Check one Codex rollout for an unhooked turn end (usage limit/error); returns `(new_rec, seen_key)` or `(None, None)`.
+
+    For local Herdr Codex panes, also checks `herdr_sync` IDLE/DONE/blocked rows (since Herdr flips
+    Codex out of WORKING within 1 s when a turn aborts on a usage limit), requiring a real numeric
+    `completed_at` within 300 s and deduplicating per `(session_id, completed_at)` across both paths.
+    """
+    if rec.get("agent") != "codex" or not rec.get("agent_session") or not path:
+        return None, None
+    is_herdr = bool(states.HERDR_ID_RE.fullmatch(str(sid or "")))
+    is_herdr_follow = (
+        is_herdr
+        and rec.get("event") == "herdr_sync"
+        and (
+            rec.get("state") in (states.IDLE, states.DONE)
+            or (rec.get("state") == states.WAITING and rec.get("detail") == "blocked" and not rec.get("resets_at"))
+        )
+    )
+    if rec.get("state") != states.WORKING and not is_herdr_follow:
+        return None, None
+    aid = rec["agent_session"]
+    turn = states.codex_last_turn(path)
+    end = states.codex_turn_state(turn)
+    if not end:
+        return None, None
+    state, detail, question = end
+    completed_at = turn.get("completed_at") if isinstance(turn, dict) else None
+    valid_completed = (
+        isinstance(completed_at, (int, float))
+        and not isinstance(completed_at, bool)
+        and completed_at <= now
+    )
+    if is_herdr_follow:
+        if state != states.WAITING or not valid_completed or (now - float(completed_at)) > 300.0:
+            return None, None
+    seen_key = None
+    if is_herdr and state == states.WAITING and valid_completed:
+        seen_key = (aid, round(float(completed_at), 3))
+        if seen_key in codex_limit_seen:
+            return None, None
+    new = {
+        **rec,
+        "state": state,
+        "detail": detail,
+        "event": "codex_turn_end",
+        "ts": float(completed_at) if valid_completed else now,
+    }
+    if question:
+        new["question"] = question
+    if detail == "usage limit":
+        new["resets_at"] = states.codex_resets_at(path)
+    return new, seen_key
+
+
 def row_quotas(listed, recs, statuses, models, codex_q):
     """session -> usage limits for its row. Claude and agy rows use the account that their status
     file names (none: the default account); agy also the row's model. Codex rows share codex_q."""
@@ -4015,6 +4069,7 @@ async def run(conn, args, remote_rt=None, term=None):
     commands_ts, job_pids = 0.0, {}  # iTerm2 session -> its foreground job (from the usage scan)
     usage, hot, hot_since, usage_ts = {}, {}, {}, 0.0  # session -> (cpu, MB) / bool / time hot began
     codex_paths, codex_ts = {}, 0.0  # Codex session ID -> its session file
+    codex_limit_seen: set[tuple[str, float]] = set()
     agy_ts, claude_ts = 0.0, 0.0
     quotas, quota_ts = {}, 0.0  # session -> usage limits of its agent (quota.py)
     subs, agy_tasks, subs_ts, held, listed = {}, {}, 0.0, set(), []  # session -> its subagents / agy tasks (subagents.py)
@@ -4310,18 +4365,23 @@ async def run(conn, args, remote_rt=None, term=None):
                 log("update_check", ok=found is not None, available=bool(found and found["available"]))
             if now - codex_ts > CODEX_SCAN_S:
                 codex_ts = now
+                scan_now = time.time()
                 for sid in listed:
                     rec = real.get(sid, recs[sid])
-                    if rec.get("agent") != "codex" or rec.get("state") != states.WORKING or not rec.get("agent_session"):
+                    if rec.get("agent") != "codex" or not rec.get("agent_session"):
                         continue
                     aid = rec["agent_session"]
                     if not codex_paths.get(aid):
                         codex_paths[aid] = states.codex_rollout(aid)
-                    new = codex_turn_update(rec, codex_paths[aid], now)
+                    new, seen_key = _scan_codex_turn(sid, rec, codex_paths[aid], scan_now, codex_limit_seen)
+                    if not new:
+                        continue
                     latest = states.read_state(sid) or {}
-                    if new and latest.get("ts") == rec.get("ts"):  # no newer hook event meanwhile
+                    if latest.get("ts") == rec.get("ts"):  # no newer hook event meanwhile
                         states.write_state(sid, new)
                         recs[sid] = new
+                        if seen_key is not None:
+                            codex_limit_seen.add(seen_key)
                         log("codex_turn_end", session=sid, state=new["state"], detail=new["detail"],
                             resets_at=new.get("resets_at"))
                 # The usage limit is over: tell the person once (the agent does not go on by itself).
