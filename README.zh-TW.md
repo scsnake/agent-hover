@@ -10,7 +10,7 @@
 - **需要時分頁會自己回來。** 代理等你回覆或完成工作時，它的分頁會回到原本的位置。但你打字時不會。
 - **一眼看到所有代理。** 螢幕右上角的小膠囊顯示最近活動的代理。滑鼠移上去，就會列出所有代理分頁：工作中、等你回覆、已完成、閒置。點一下就會把該分頁和 iTerm2 帶到最前面。
 
-> **狀態：概念驗證（POC）。** 作者每天在一台 Mac 上使用。可能還有不完善的地方。測試環境：macOS 15.8、iTerm2 3.7.3、Claude Code 2.1、Codex CLI。只支援 macOS 與 iTerm2。
+> **狀態：v0.2.0。** 作者每日於 macOS 搭配 iTerm2 使用（支援本機分頁、iTerm2 內的本機與遠端 Linux／WSL／Windows **Herdr `0.9.5` TUI** 工作區，以及選用 `agent-bus` 整合）。測試環境：macOS 15.8、iTerm2 3.7.3、Herdr 0.9.5、Claude Code 2.1、Codex CLI 與 `agy`。浮動面板與分頁管理執行於 macOS 與 iTerm2。
 
 ## 功能
 
@@ -33,8 +33,8 @@
 | 邊緣細條 | 把膠囊拖到螢幕右邊緣，再往外推一點並停一下（出現藍框），然後放開，它會變成一條細條，顏色代表最緊急的狀態。滑鼠移上去就會展開面板；把它拖離邊緣即可還原 |
 | 模型 | 滑鼠停在某列，會顯示代理與所用的模型（也包含自訂供應商，例如 Codex 接本機模型） |
 | 安全輸入 | 自動叫回分頁前，會等你停止打字 3 秒，避免按鍵送到錯的代理 |
-| 遠端主機 | 其他機器（SSH）上 tmux 窗格或 [Herdr](https://herdr.dev) 工作區裡的代理，也會列在同一個面板，並帶伺服器標記。除了[信任的裝置](#信任的裝置)以外都是唯讀。見[遠端主機](#遠端主機) |
-| 本機 Herdr 工作區（選用） | 當本機執行 [Herdr](https://herdr.dev)（`0.9.5+`，在 iTerm2、WezTerm 內執行，或設定 `"terminal": "herdr"`／`"auto"`）時，`agent-hover` 會直接透過 Herdr 的 Unix socket（`session.snapshot` 與 `events.subscribe`）讀取窗格、自動隱藏宿主終端機中重複的 `herdr` 分頁、將 `completion_seq` 對應為藍色「新」圓點，並在點擊時同時聚焦 Herdr 窗格與宿主終端機分頁。可在 `config.json` 設 `"herdr": false` 關閉 |
+| 遠端主機 | 其他機器（Linux、WSL 或 Windows，經 SSH）上 tmux 窗格或 [Herdr](https://herdr.dev)（`0.9.5` TUI）工作區裡的代理，也會列在同一個面板，並帶伺服器標記。除了[信任的裝置](#信任的裝置)以外都是唯讀。見[遠端主機](#遠端主機) |
+| 本機與遠端 Herdr（iTerm2 內 `0.9.5` TUI，選用） | 建議配置：在 iTerm2 開一個分頁跑本機 `herdr`，每台遠端主機各開一個分頁跑 `hd-ssh <主機>` 或 `herdr --remote <主機>`。`agent-hover` 直接透過 Herdr 的 Unix socket（`session.snapshot` 與 `events.subscribe`）讀取窗格、自動隱藏宿主終端機中重複的 `herdr` 分頁、將 `completion_seq` 對應為藍色「新」圓點，並在點擊時聚焦遠端或本機 Herdr 窗格，同時重用既有的 iTerm2 `hd-ssh`／`herdr client` 分頁（絕不對斷線重連等待中的分頁輸入指令）。可在 `config.json` 設 `"herdr": false` 關閉。（`herdr-app`／`herdr-core` `hc` 使用獨立伺服器，目前不在支援範圍。） |
 | 代理團隊（`agent-bus`，選用） | 選用整合 [agent-bus](https://github.com/scsnake/agent-bus)（預設啟用；可在 `config.json` 設 `"bus": false` 或 `{"enabled": false, "herdr_metadata": false}` 關閉）。當 `~/.agent-bus/bus.db` 存在時（唯讀；沒有安裝時自動略過），同團隊的分頁會以細框群組在一起，組長在最上方、成員以樹狀線（`├─`／`└─`）連接；只要任一成員仍在活動中就不會被收進陳舊折疊列，也會同步至本機 Herdr 窗格資訊（`pane.report_metadata`），並支援遠端 tmux 與 Herdr 主機。自訂團隊名稱會在滑鼠移到該團隊時顯示；在本機列按右鍵可操作團隊（設為組長、加入團隊、重新命名、命名團隊、移動成員、切換角色、結束團隊、移除節點）；啟用[跨裝置模式](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md)時，遠端工作階段會顯示於唯讀的 **Remote** 區塊。`agent-bus` 的安裝與細節請見 [agent-bus](https://github.com/scsnake/agent-bus) |
 | 設定 | `~/.agent-hover/config.json`：字型大小、面板寬度、N、閒置時間 |
 
@@ -120,13 +120,16 @@
 
 ```json
 {
+  "terminal": "iterm2",
+  "herdr":  {"enabled": true},
+  "bus":    {"enabled": true, "herdr_metadata": true},
   "panel":  {"font_size": 12, "list_width": 440, "hover_ms": 120,
              "hotkey": "ctrl+opt+space", "fold_idle_h": 12, "fold_waiting_h": 24, "closed_days": 7,
              "dock_px": 4, "dock_delay_ms": 500, "magnet_px": 24},
   "daemon": {"n_active": 5, "cap_grace_min": 5, "idle_min": 20, "working_park_s": 0,
              "cpu_hot_pct": 50, "cpu_hot_min": 2, "notify_limit_reset": true, "reopen": true},
   "agents": {"extra": []},
-  "remote": {"hosts": []},
+  "remote": {"terminal": "auto", "trusted": false, "hosts": []},
   "update_check": false
 }
 ```
@@ -149,6 +152,8 @@
 - `update_check`：設為 `true` 時每天檢查一次新版本。有新版時膠囊會顯示 **↑ update**，`./run.sh doctor` 也會提示。執行 `./run.sh update` 即可更新。預設關閉。
 - `~/.agent-hover/log/` 裡的紀錄檔超過 5 MB 會改名為 `<名稱>.1`，只保留一個舊檔。
 - `agents.extra`：要額外辨識的程式名稱（例如 `qwen`）。這類代理也需要設定 hook，以 Claude 格式的事件呼叫 `agent_hover/hook.py <名稱>`。
+- `herdr`：`{"enabled": true}`（設為 `false` 可停用本機 Herdr socket 探索）。
+- `bus`：`{"enabled": true, "herdr_metadata": true}`（設為 `false` 可停用所有 `agent-bus` 整合；設 `herdr_metadata: false` 則保留面板團隊分組而不寫入本機 Herdr 窗格資訊）。
 - 代理標記：`~/.agent-hover/agents.json`，例如 `{"codex": {"mark": "◇", "color": "#10A37F"}}`。
 - `remote.hosts`：見[遠端主機](#遠端主機)。預設為空：不會連線。
 
@@ -205,6 +210,25 @@
 - Codex：工作中、完成、錯誤、中斷與用量上限（含重設時間）來自 session 檔的結尾。Codex 等待核准時可能顯示為工作中（未驗證）。
 - 只顯示 tmux 窗格裡的代理（Windows 電腦也會顯示 tmux 外的 Claude）。Codex 的 session 檔透過 `/proc`（Linux）或 `lsof` 找到。
 - 遠端列不會被隱藏或移動：本機沒有可以隱藏的分頁。
+
+### Herdr 遠端主機（`"type": "herdr"`）
+
+遠端機器（Linux、WSL 或 Windows）安裝 [Herdr](https://herdr.dev)（`0.9.5` TUI）後，加入 `"type": "herdr"` 即可由 `agent-hover` 直接輪詢 `herdr --machine <名稱> api snapshot`，Windows 上也不再需要 tmux 或 WSL／PowerShell 橋接：
+
+```json
+"remote": {
+  "terminal": "iterm2",
+  "trusted": "tailscale",
+  "hosts": [
+    {"name": "gpu-box", "type": "herdr", "machine": "gpu-box", "device": "gpu-box"},
+    {"name": "office-win", "type": "herdr", "machine": "office-win", "os": "windows", "device": "office-win"}
+  ]
+}
+```
+
+- **iTerm2 工作流（每台主機一個分頁）：** 在 iTerm2 保持一個本機 `herdr` 分頁，以及每台遠端主機各一個執行 `hd-ssh <主機>`（自動重連的 `herdr --remote <主機>` 包裝腳本）或 `herdr --remote <主機>` 的分頁。
+- **點擊聚焦：** 點擊遠端 Herdr 列時，背景程式會執行 `herdr --machine <名稱> pane focus` 並喚起該主機既有的 iTerm2 分頁（優先順序：已連線的 `herdr client` 分頁 > 包裝腳本分頁 > 斷線重連等待中的分頁；完全找不到時才開新分頁）。
+- **不依賴 tmux：** Herdr 在每台主機上各自執行獨立伺服器，因此新機器（Linux、WSL 或 Windows）只需安裝 Herdr 即可同時具備多工器與 `agent-hover` 監控能力。
 
 ### 信任的裝置
 
@@ -343,7 +367,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<分頁>.json
 | `agent_hover/reopen.py` | 保存開著的工作階段，供重新啟動後還原（`sessions.json`、`reopen.json`） |
 | `agent_hover/sleeps.py` | Mac 睡眠（闔上螢幕）的時間，不計入閒置時間（`sleeps.json`） |
 | `agent_hover/daemon.py` | iTerm2 背景程式 |
-| `agent_hover/backends/` | 背景程式需要的終端機介面（`base.py`），以及 iTerm2（`iterm2_backend.py`）與 WezTerm（`wezterm_backend.py`，尚未啟用）的實作 |
+| `agent_hover/backends/` | 終端機介面（`base.py`）、iTerm2（`iterm2_backend.py`）、本機與遠端 Herdr `0.9.5`（`herdr_backend.py`、`herdr_cli.py`、`herdr_remote.py`）以及 WezTerm（`wezterm_backend.py`）的實作 |
 | `agent_hover/bus.py` | 選用的 `agent-bus` 讀取、團隊分組與右鍵操作（未安裝 `agent-bus` 時自動略過） |
 | `agent_hover/search.py` | 依名稱、資料夾、對話搜尋；從對話紀錄讀出模型 |
 | `agent_hover/config_edit.py` | 安裝、移除、還原 hook 項目 |
@@ -358,7 +382,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<分頁>.json
 - 遠端列不顯示子代理。子代理結束時 agy 不一定更新狀態列，所以 15 秒後，「執行中」的 agy 子代理只在 agy 摘要資料庫列出執行中子代理時才算執行中。agy 子代理的開始與結束時間是背景程式第一次看到的時間。Codex 子代理來自它的 SubagentStart 與 SubagentStop hook，所以只顯示衍生的子代理，不顯示內部子代理（例如審查執行緒）。加入這兩個 hook 之前啟動的子代理不會顯示。
 - 預設只支援 Claude Code、Codex 與 agy。
 - agy 沒有「詢問權限」的 hook 事件。背景程式每 2 秒讀取每個工作中 agy 分頁的對話資料庫（`~/.gemini/antigravity-cli/conversations/<id>.db`，唯讀）：若有步驟標記為等待，該列會顯示為**等待中**，並以指令作為問題。這依賴 agy 的內部格式，日後可能改變。`agy -p` 的執行（例如另一個代理在它的分頁裡啟動的審查）會被忽略。
-- 遠端代理只在 tmux 裡執行、且主機列在 `remote.hosts` 時才顯示。它們的狀態用輪詢取得，不如 hook 精確（見[遠端主機](#遠端主機)）。
+- 遠端代理來自 `remote.hosts` 中設定的 tmux 或 Herdr（`"type": "herdr"`）主機。它們的狀態用輪詢取得，不如本機 hook 精確（見[遠端主機](#遠端主機)）。
 - 有分割窗格的分頁會列出，但不會被隱藏或移動。
 - 面板與背景程式依賴 iTerm2 與 macOS 的行為，未來版本可能改變。例如空間檢查使用 macOS 私有呼叫；若失敗，面板就會在每個空間顯示。
 

@@ -10,7 +10,7 @@ Keep only a few AI coding agent tabs visible in **iTerm2**. The other agent tabs
 - **Get the tab back when it matters.** When an agent waits for you or finishes, its tab comes back to its old place, but never while you type.
 - **See every agent at a glance.** A small pill in the top-right corner shows the most recently active agent. Hover it to see all agent tabs: working, waiting for you, done, idle. A click brings that tab and iTerm2 to the front.
 
-> **Status: proof of concept (POC).** It works for the author every day, on one Mac. Expect rough edges. Tested on macOS 15.8, iTerm2 3.7.3, Claude Code 2.1, Codex CLI. macOS and iTerm2 only.
+> **Status: v0.2.0.** Used daily on macOS with iTerm2 (local tabs plus optional **Herdr `0.9.5` TUI** workspaces inside iTerm2 for local and remote Linux/WSL/Windows hosts, and optional `agent-bus` integration). Tested on macOS 15.8, iTerm2 3.7.3, Herdr 0.9.5, Claude Code 2.1, Codex CLI, and `agy`. The floating panel and tab manager run on macOS with iTerm2.
 
 ## Features
 
@@ -33,8 +33,8 @@ Keep only a few AI coding agent tabs visible in **iTerm2**. The other agent tabs
 | Edge bar | Drag the pill against the right edge of the screen, push a little past it and hold for a moment (a blue border appears), then release. It becomes a thin bar in the color of the most urgent state. Hover it to see the panel; drag it away from the edge to undock |
 | Model | Hover a row to see the agent and its model (also a custom provider, for example Codex with a local model) |
 | Safe typing | An automatic unbury waits until you stop typing for 3 s, so your keys never go to the wrong agent |
-| Remote hosts | Agents in tmux panes or [Herdr](https://herdr.dev) workspaces on other machines (SSH) show in the same panel, with a server mark. Read-only, except on a [trusted device](#trusted-devices). See [Remote hosts](#remote-hosts-tmux-over-ssh) |
-| Local Herdr workspaces (optional) | When [Herdr](https://herdr.dev) (`0.9.5+`) runs locally inside iTerm2 or WezTerm (or with `"terminal": "herdr"` / `"auto"`), `agent-hover` talks directly to Herdr's Unix socket (`session.snapshot` and `events.subscribe`), hides the duplicate host `herdr` client tab, maps Herdr's `completion_seq` to the blue "New" dot, and focuses both the Herdr pane and the host terminal tab on click. Disable with `"herdr": false` in `config.json` |
+| Remote hosts | Agents in tmux panes or [Herdr](https://herdr.dev) (`0.9.5` TUI) workspaces on other machines (Linux, WSL, or Windows over SSH) show in the same panel, with a server mark. Read-only, except on a [trusted device](#trusted-devices). See [Remote hosts](#remote-hosts-tmux-over-ssh) |
+| Local & remote Herdr (`0.9.5` TUI in iTerm2, optional) | Recommended setup: run one iTerm2 tab for local `herdr` and one iTerm2 tab per remote host (`hd-ssh <host>` or `herdr --remote <host>`). `agent-hover` talks directly to Herdr's Unix socket (`session.snapshot` and `events.subscribe`), hides duplicate host `herdr` client tabs, maps `completion_seq` to the blue "New" dot, and on click focuses the Herdr pane while reusing the matching iTerm2 `hd-ssh` / `herdr client` tab (never typing into a reconnect-sleeping wrapper). Disable with `"herdr": false` in `config.json`. (`herdr-app` / `herdr-core` `hc` uses a separate server and is not targeted.) |
 | Agent teams (`agent-bus`, optional) | Optional integration with [agent-bus](https://github.com/scsnake/agent-bus) (enabled by default; disable with `"bus": false` or `{"enabled": false, "herdr_metadata": false}` in `config.json`). When `~/.agent-bus/bus.db` is present (read-only; ignored when absent), teamed tabs are grouped in a thin frame with the lead at the top and tree connectors (`├─` / `└─`) for workers, kept out of the stale fold while any teammate is active, mirrored onto local Herdr pane metadata (`pane.report_metadata`), and matched on remote tmux and Herdr hosts too. Custom team names appear on team hover, right-clicking local rows adds team actions (make lead, join team, rename, name team, move worker, switch role, end group, remove), dragging a local row to another row joins that row's team, and optional [cross-device](https://github.com/scsnake/agent-bus/blob/main/CROSS_DEVICE.md) remote sessions appear in a read-only **Remote** section. For `agent-bus` setup and details, see [agent-bus](https://github.com/scsnake/agent-bus) |
 | Settings | `~/.agent-hover/config.json`: font size, panel width, N, idle time |
 
@@ -120,13 +120,16 @@ Copy `config.example.json` to `~/.agent-hover/config.json` and change what you n
 
 ```json
 {
+  "terminal": "iterm2",
+  "herdr":  {"enabled": true},
+  "bus":    {"enabled": true, "herdr_metadata": true},
   "panel":  {"font_size": 12, "list_width": 440, "hover_ms": 120,
              "hotkey": "ctrl+opt+space", "fold_idle_h": 12, "fold_waiting_h": 24, "closed_days": 7,
              "dock_px": 4, "dock_delay_ms": 500, "magnet_px": 24},
   "daemon": {"n_active": 5, "cap_grace_min": 5, "idle_min": 20, "working_park_s": 0,
              "cpu_hot_pct": 50, "cpu_hot_min": 2, "notify_limit_reset": true, "reopen": true},
   "agents": {"extra": []},
-  "remote": {"hosts": []},
+  "remote": {"terminal": "auto", "trusted": false, "hosts": []},
   "update_check": false
 }
 ```
@@ -149,6 +152,8 @@ Copy `config.example.json` to `~/.agent-hover/config.json` and change what you n
 - `update_check`: `true` checks once a day for a newer version. The pill then shows **↑ update**, and `./run.sh doctor` says so. Run `./run.sh update` to get it. Off by default.
 - Logs in `~/.agent-hover/log/` move to `<name>.1` at 5 MB; one old file is kept.
 - `agents.extra`: more job names to find (for example `qwen`). Such an agent also needs hooks that call `agent_hover/hook.py <name>` with Claude-style events.
+- `herdr`: `{"enabled": true}` (or `false` to disable local Herdr socket discovery).
+- `bus`: `{"enabled": true, "herdr_metadata": true}` (or `false` to disable all `agent-bus` integration; set `herdr_metadata: false` to keep panel teams without writing metadata to local Herdr panes).
 - Agent marks: `~/.agent-hover/agents.json`, for example `{"codex": {"mark": "◇", "color": "#10A37F"}}`.
 - `remote.hosts`: see [Remote hosts](#remote-hosts-tmux-over-ssh). Empty by default: nothing connects.
 
@@ -205,6 +210,25 @@ Hover Peek runs `tmux capture-pane -p`. Only a click changes something. If a loc
 - Codex: working, done, error, interrupted and the usage limit (with its reset time) come from the end of its session file. A Codex approval wait may show as working (not verified).
 - Only agents in tmux panes show (on a Windows PC, also Claude outside tmux). A Codex session file is found through `/proc` (Linux) or `lsof`.
 - Remote rows are not hidden or moved: there is no local tab to bury.
+
+### Herdr remote hosts (`"type": "herdr"`)
+
+When a remote machine (Linux, WSL, or Windows) runs [Herdr](https://herdr.dev) (`0.9.5` TUI), add it with `"type": "herdr"` so `agent-hover` polls `herdr --machine <label> api snapshot` directly—no tmux and no WSL/PowerShell bridge needed on Windows:
+
+```json
+"remote": {
+  "terminal": "iterm2",
+  "trusted": "tailscale",
+  "hosts": [
+    {"name": "gpu-box", "type": "herdr", "machine": "gpu-box", "device": "gpu-box"},
+    {"name": "office-win", "type": "herdr", "machine": "office-win", "os": "windows", "device": "office-win"}
+  ]
+}
+```
+
+- **iTerm2 workflow (one tab per host):** keep one iTerm2 tab for local `herdr` and one tab per remote host running `hd-ssh <host>` (an auto-reconnecting wrapper around `herdr --remote <host>`) or `herdr --remote <host>`.
+- **Click-to-focus:** clicking a remote Herdr row focuses the remote pane via `herdr --machine <label> pane focus` and raises the existing iTerm2 tab for that host (ranking connected `herdr client` tabs above wrapper tabs and reconnect-sleeping tabs, and opening a new tab only when none exists).
+- **No tmux dependency:** Herdr runs its own independent session server on each machine, so a new Linux, WSL, or Windows host needs only Herdr installed for both multiplexing and `agent-hover` visibility.
 
 ### Trusted devices
 
@@ -352,7 +376,7 @@ Claude Code / Codex hooks ──► ~/.agent-hover/state/<tab>.json
 | `agent_hover/reopen.py` | Open sessions saved for a reopen after a restart (`sessions.json`, `reopen.json`) |
 | `agent_hover/sleeps.py` | Time the Mac slept (lid closed), left out of idle times (`sleeps.json`) |
 | `agent_hover/daemon.py` | The iTerm2 daemon |
-| `agent_hover/backends/` | What the daemon needs from a terminal (`base.py`), and its versions for iTerm2 (`iterm2_backend.py`) and WezTerm (`wezterm_backend.py`, not in use yet) |
+| `agent_hover/backends/` | Terminal backend interface (`base.py`), iTerm2 (`iterm2_backend.py`), local & remote Herdr `0.9.5` (`herdr_backend.py`, `herdr_cli.py`, `herdr_remote.py`), and WezTerm (`wezterm_backend.py`) |
 | `agent_hover/bus.py` | Optional `agent-bus` reader, team grouping and right-click bus actions (no-op when `agent-bus` is absent) |
 | `agent_hover/search.py` | Search by name, folder, chat text; model from the transcript |
 | `agent_hover/config_edit.py` | Install, uninstall and restore of the hook entries |
@@ -367,7 +391,7 @@ Tests: `uv run pytest`. The end-to-end test `tests/e2e_sandbox.py` opens a test 
 - Subagents are not shown for remote rows. agy does not always refresh its status line when a subagent ends, so after 15 s a "running" agy subagent counts only while agy's summary database lists a running subagent. The start and end times of agy subagents are when the daemon first saw them. Codex subagents come from its SubagentStart and SubagentStop hooks, so only spawned subagents show, not internal ones such as a review thread. Subagents that started before you added these hooks do not show.
 - Claude Code, Codex and agy only, out of the box.
 - agy has no hook event for a permission prompt. Every 2 s the daemon reads each working agy tab's conversation database (`~/.gemini/antigravity-cli/conversations/<id>.db`, read-only): a step marked waiting shows the row as **waiting**, with the command as the question. This uses agy's internal format, which may change. `agy -p` runs (for example a review that another agent starts in its tab) are ignored.
-- Remote agents show only when they run in tmux, and only from the hosts in `remote.hosts`. Their state is polled, so it is less exact than with hooks (see [Remote hosts](#remote-hosts-tmux-over-ssh)).
+- Remote agents show from tmux or Herdr (`"type": "herdr"`) hosts listed in `remote.hosts`. Their state is polled, so it is less exact than with local hooks (see [Remote hosts](#remote-hosts-tmux-over-ssh)).
 - Split-pane tabs are listed, but not hidden or moved.
 - The panel and the daemon use iTerm2 and macOS behavior that may change in later versions. For example, the Space check uses a private macOS call; if it fails, the panel simply shows on every Space.
 
